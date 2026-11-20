@@ -342,29 +342,16 @@ struct TBPopoverView: View {
                     .buttonStyle(GardenPrimaryButtonStyle())
                     .disabled(timer.storageError != nil)
 
-                    Menu {
-                        ForEach([15, 25, 35, 45, 60], id: \.self) { minutes in
-                            Button {
-                                timer.workIntervalLength = minutes
-                            } label: {
-                                if timer.workIntervalLength == minutes {
-                                    Label("\(minutes) 分钟", systemImage: "checkmark")
-                                } else {
-                                    Text("\(minutes) 分钟")
-                                }
-                            }
-                        }
-                        Divider()
-                        Button("自定义时长…") {
+                    WorkDurationMenuButton(
+                        selection: timer.workIntervalLength,
+                        presets: [15, 25, 35, 45, 60],
+                        onSelectPreset: { minutes in
+                            timer.workIntervalLength = minutes
+                        },
+                        onCustom: {
                             withAnimation(.easeInOut(duration: 0.16)) { route = .intervals }
                         }
-                    } label: {
-                        Color.clear
-                            .frame(width: 86, height: 42)
-                            .contentShape(RoundedRectangle(cornerRadius: Garden.cornerMedium))
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
+                    )
                     .frame(width: 86, height: 42)
                     .overlay {
                         HStack(spacing: 3) {
@@ -385,9 +372,8 @@ struct TBPopoverView: View {
                                 .stroke(Garden.line.opacity(0.85), lineWidth: 1)
                         )
                         .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                     }
-                    .help("切换专注时长")
-                    .accessibilityLabel("专注时长：\(timer.workIntervalLength)分钟")
                 }
             }
 
@@ -1050,6 +1036,70 @@ private struct CategoryMenuButton: NSViewRepresentable {
         @objc func selectCategory(_ sender: NSPopUpButton) {
             guard let category = sender.selectedItem?.representedObject as? String else { return }
             onSelect(category)
+        }
+    }
+}
+
+private struct WorkDurationMenuButton: NSViewRepresentable {
+    let selection: Int
+    let presets: [Int]
+    let onSelectPreset: (Int) -> Void
+    let onCustom: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onSelectPreset: onSelectPreset, onCustom: onCustom)
+    }
+
+    func makeNSView(context: Context) -> NSPopUpButton {
+        let button = NSPopUpButton(frame: .zero, pullsDown: true)
+        button.isBordered = false
+        button.isTransparent = true
+        (button.cell as? NSPopUpButtonCell)?.arrowPosition = .noArrow
+        button.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        button.setContentHuggingPriority(.defaultLow, for: .vertical)
+        button.target = context.coordinator
+        button.action = #selector(Coordinator.selectItem(_:))
+        return button
+    }
+
+    func updateNSView(_ button: NSPopUpButton, context: Context) {
+        context.coordinator.onSelectPreset = onSelectPreset
+        context.coordinator.onCustom = onCustom
+        button.setAccessibilityLabel("专注时长：\(selection)分钟")
+        button.toolTip = "切换专注时长"
+
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.addItem(NSMenuItem(title: "\(selection)分钟", action: nil, keyEquivalent: ""))
+        for minutes in presets {
+            let item = NSMenuItem(title: "\(minutes) 分钟", action: nil, keyEquivalent: "")
+            item.tag = minutes
+            item.state = (minutes == selection) ? .on : .off
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        let customItem = NSMenuItem(title: "自定义时长…", action: nil, keyEquivalent: "")
+        customItem.tag = -1
+        menu.addItem(customItem)
+        button.menu = menu
+    }
+
+    final class Coordinator: NSObject {
+        var onSelectPreset: (Int) -> Void
+        var onCustom: () -> Void
+
+        init(onSelectPreset: @escaping (Int) -> Void, onCustom: @escaping () -> Void) {
+            self.onSelectPreset = onSelectPreset
+            self.onCustom = onCustom
+        }
+
+        @objc func selectItem(_ sender: NSPopUpButton) {
+            guard let item = sender.selectedItem else { return }
+            if item.tag > 0 {
+                onSelectPreset(item.tag)
+            } else if item.tag == -1 {
+                onCustom()
+            }
         }
     }
 }
