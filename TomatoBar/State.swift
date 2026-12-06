@@ -1,6 +1,7 @@
 import Foundation
 
 enum FocusPhase: String, Codable { case idle, work, rest, workFinished, restFinished }
+enum FocusRestKind: String, Codable, Equatable { case short, long }
 
 struct FocusSegment: Codable, Equatable {
     let start: Date
@@ -269,11 +270,15 @@ struct FocusState: Codable {
     /// original bare-SF-Symbol format and may also carry a colour palette index, so old
     /// sessions.json files remain compatible while icon and colour can be edited separately.
     var categoryStyles: [String: String] = [:]
+    /// Distinguishes short vs long rest for the active break so menu-bar icon semantics stay
+    /// stable across pause, recovery, and mid-break setting edits. Nil outside `.rest` and
+    /// for pre-existing `.rest` saves (which treat nil as `.short`).
+    var restKind: FocusRestKind?
 
     private enum CodingKeys: String, CodingKey {
         case phase, paused, name, startedAt, segmentStart, deadline, remaining, planned,
              segments, rounds, records, todos, projects, activeTodoID, seriesTodoID, currentTodoID,
-             draftTags, activeTags, checkpoint, categoryStyles
+             draftTags, activeTags, checkpoint, categoryStyles, restKind
     }
 
     /// Declaring any init suppresses the implicit memberwise one, and every property has
@@ -314,6 +319,7 @@ struct FocusState: Codable {
         activeTags = FocusRecord.normalizedTags(try v.decodeIfPresent([String].self, forKey: .activeTags) ?? [])
         checkpoint = try v.decode(Date.self, forKey: .checkpoint)
         categoryStyles = try v.decodeIfPresent([String: String].self, forKey: .categoryStyles) ?? [:]
+        restKind = try v.decodeIfPresent(FocusRestKind.self, forKey: .restKind)
     }
 
     /// Every tag the user has ever typed: records, task tags and the free-focus draft.
@@ -719,14 +725,16 @@ struct FocusState: Codable {
             known.first { FocusRecord.sameTag($0, tag) } ?? tag
         }
         phase = .work
+        restKind = nil
         startedAt = now
         segments = []
         begin(seconds: seconds, at: now)
     }
 
-    mutating func startRest(seconds: TimeInterval, at now: Date) {
+    mutating func startRest(seconds: TimeInterval, kind: FocusRestKind = .short, at now: Date) {
         guard phase == .workFinished else { return }
         phase = .rest
+        restKind = kind
         begin(seconds: seconds, at: now)
     }
 
@@ -737,6 +745,7 @@ struct FocusState: Codable {
     mutating func skipRest(at now: Date) {
         guard phase == .rest || phase == .workFinished else { return }
         phase = .restFinished
+        restKind = nil
         deadline = nil
         segmentStart = nil
         remaining = 0
@@ -762,6 +771,7 @@ struct FocusState: Codable {
             phase = .workFinished
         } else {
             phase = .restFinished
+            restKind = nil
         }
         remaining = 0
         deadline = nil
@@ -791,6 +801,7 @@ struct FocusState: Codable {
             addRecord(completed: false, at: now)
         }
         phase = .idle
+        restKind = nil
         deadline = nil
         segmentStart = nil
         remaining = 0
@@ -808,6 +819,7 @@ struct FocusState: Codable {
     mutating func cancel(at now: Date) {
         guard phase == .work else { return }
         phase = .idle
+        restKind = nil
         startedAt = nil
         segments = []
         activeTodoID = nil

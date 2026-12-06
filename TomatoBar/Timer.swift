@@ -163,11 +163,14 @@ final class TBTimer: ObservableObject {
     var todayCount: Int {
         state.records.filter { $0.completed && Calendar.current.isDate($0.endedAt, inSameDayAs: now) }.count
     }
-    var restMinutes: Int {
+    var isLongRestNext: Bool {
         let groupSize = Self.clamped(workIntervalsInSet, to: 1...10)
+        return state.rounds % groupSize == 0
+    }
+    var restMinutes: Int {
         let short = Self.clamped(shortRestIntervalLength, to: 1...60)
         let long = Self.clamped(longRestIntervalLength, to: 1...60)
-        return state.rounds % groupSize == 0 ? long : short
+        return isLongRestNext ? long : short
     }
 
     /// The event field mirrors the selected task's *display* name, which carries the
@@ -396,8 +399,9 @@ final class TBTimer: ObservableObject {
         // completed record — it keeps it in memory and retries the write, and
         // hasUnsavedChanges still guards quitting until the record lands on disk.
         guard storageError == nil else { return }
+        let kind: FocusRestKind = isLongRestNext ? .long : .short
         let seconds = Double(max(1, restMinutes) * 60)
-        change { $0.startRest(seconds: seconds, at: $1) }
+        change { $0.startRest(seconds: seconds, kind: kind, at: $1) }
     }
     func skipRest() {
         guard storageError == nil else { return }
@@ -595,13 +599,19 @@ final class TBTimer: ObservableObject {
         state.isTiming && state.paused
     }
 
+    var statusIcon: TBStatusItem.StatusIcon {
+        if state.phase == .rest && smokeBreakEasterEgg { return .emoji("🚬") }
+        switch state.phase {
+        case .work: return .asset(.work)
+        case .rest: return .asset(state.restKind == .long ? .longRest : .shortRest)
+        case .idle, .workFinished, .restFinished: return .asset(.idle)
+        }
+    }
+
     func updateStatus() {
         if windowActivity.paused != state.paused { windowActivity.paused = state.paused }
-        let icon: TBStatusItem.StatusIcon = (state.phase == .rest && smokeBreakEasterEgg)
-            ? .emoji("🚬")
-            : .asset(state.phase == .work ? .work : (state.phase == .rest ? .shortRest : .idle))
         TBStatusItem.shared?.setStatus(
-            icon: icon,
+            icon: statusIcon,
             title: statusTitle,
             paused: isStatusPaused,
             phaseLabel: phaseLabel

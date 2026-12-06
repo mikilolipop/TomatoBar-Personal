@@ -586,6 +586,81 @@ let headlessButton = NSStatusBarButton()
 check(TBStatusItem.trailingAnchorScreenRect(for: headlessButton) == nil,
       "trailingAnchorScreenRect returns nil before the status button has a window")
 
+// B2-3: Long rest status bar icon & FocusRestKind bridge checks
+do {
+    let savedShort = UserDefaults.standard.object(forKey: "shortRestIntervalLength")
+    let savedLong = UserDefaults.standard.object(forKey: "longRestIntervalLength")
+    let savedGroup = UserDefaults.standard.object(forKey: "workIntervalsInSet")
+    let savedSmoke = UserDefaults.standard.object(forKey: "smokeBreakEasterEgg")
+    defer {
+        if let v = savedShort { UserDefaults.standard.set(v, forKey: "shortRestIntervalLength") }
+        else { UserDefaults.standard.removeObject(forKey: "shortRestIntervalLength") }
+        if let v = savedLong { UserDefaults.standard.set(v, forKey: "longRestIntervalLength") }
+        else { UserDefaults.standard.removeObject(forKey: "longRestIntervalLength") }
+        if let v = savedGroup { UserDefaults.standard.set(v, forKey: "workIntervalsInSet") }
+        else { UserDefaults.standard.removeObject(forKey: "workIntervalsInSet") }
+        if let v = savedSmoke { UserDefaults.standard.set(v, forKey: "smokeBreakEasterEgg") }
+        else { UserDefaults.standard.removeObject(forKey: "smokeBreakEasterEgg") }
+    }
+    UserDefaults.standard.set(false, forKey: "smokeBreakEasterEgg")
+
+    let restIconDir = scratch.appendingPathComponent("long-rest-icon")
+    let restIconStore = FocusStore(url: restIconDir.appendingPathComponent("sessions.json"))
+
+    // 1) Round 4 of 4 with equal short & long durations still selects .longRest
+    var longSeed = FocusState()
+    longSeed.phase = .workFinished
+    longSeed.rounds = 4
+    try restIconStore.save(longSeed)
+    let restTimer = TBTimer(store: restIconStore)
+    restTimer.workIntervalsInSet = 4
+    restTimer.shortRestIntervalLength = 10
+    restTimer.longRestIntervalLength = 10
+    check(restTimer.isLongRestNext, "rounds % groupSize == 0 signals long rest next")
+    restTimer.startRest()
+    check(restTimer.state.phase == .rest && restTimer.state.restKind == .long &&
+          restTimer.statusIcon == .asset(.longRest),
+          "long rest sets restKind == .long and statusIcon == .asset(.longRest) even when short==long")
+
+    // Changing groupSize mid-rest must NOT flip active status icon
+    restTimer.workIntervalsInSet = 3
+    check(!restTimer.isLongRestNext && restTimer.statusIcon == .asset(.longRest),
+          "changing groupSize mid-rest does not flip active longRest status icon")
+
+    // Smoke break easter egg still overrides rest icon, then restores .longRest
+    check(restTimer.toggleSmokeBreakEasterEgg() && restTimer.statusIcon == .emoji("🚬"),
+          "smokeBreakEasterEgg overrides longRest icon during rest")
+    check(!restTimer.toggleSmokeBreakEasterEgg() && restTimer.statusIcon == .asset(.longRest),
+          "toggling smokeBreakEasterEgg off restores longRest icon")
+
+    restTimer.skipRest()
+    check(restTimer.state.phase == .restFinished && restTimer.state.restKind == nil &&
+          restTimer.statusIcon == .asset(.idle),
+          "skipRest clears restKind and returns statusIcon to .idle")
+
+    // 2) Round 1 of 4 selects .shortRest
+    var shortSeed = FocusState()
+    shortSeed.phase = .workFinished
+    shortSeed.rounds = 1
+    try restIconStore.save(shortSeed)
+    let shortTimer = TBTimer(store: restIconStore)
+    shortTimer.workIntervalsInSet = 4
+    check(!shortTimer.isLongRestNext, "rounds % groupSize != 0 signals short rest next")
+    shortTimer.startRest()
+    check(shortTimer.state.phase == .rest && shortTimer.state.restKind == .short &&
+          shortTimer.statusIcon == .asset(.shortRest),
+          "short rest sets restKind == .short and statusIcon == .asset(.shortRest)")
+
+    // 3) Legacy .rest save with restKind == nil falls back to .shortRest
+    var legacyRestSeed = FocusState()
+    legacyRestSeed.phase = .rest
+    legacyRestSeed.restKind = nil
+    try restIconStore.save(legacyRestSeed)
+    let legacyRestTimer = TBTimer(store: restIconStore)
+    check(legacyRestTimer.statusIcon == .asset(.shortRest),
+          "legacy .rest state with nil restKind falls back to .shortRest icon")
+}
+
 // Tomy Desktop Pet native Retina atlas, O(1) hit-mask orientation, drawing & cancel-hook bridge checks
 do {
     let atlas = TomySpriteAtlas.shared

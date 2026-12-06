@@ -1195,6 +1195,70 @@ do {
           "valid active seriesTodoID still continues across rest when continuing the task")
 }
 
+// B2-3 regression: FocusRestKind persistence, backward compatibility, and lifecycle clearing
+do {
+    var restState = FocusState()
+    restState.startWork(name: "长休测试", seconds: 60, at: base)
+    restState.tick(at: base.addingTimeInterval(60))
+    restState.startRest(seconds: 900, kind: .long, at: base.addingTimeInterval(61))
+    check(restState.phase == .rest && restState.restKind == .long,
+          "startRest stores explicit .long restKind")
+
+    // Survives pause, resume, encode/decode, and recover while in .rest
+    restState.pause(at: base.addingTimeInterval(120))
+    check(restState.phase == .rest && restState.paused && restState.restKind == .long,
+          "pausing an active rest preserves restKind")
+    restState.resume(at: base.addingTimeInterval(150))
+    restState.checkpoint = base.addingTimeInterval(200)
+    let restEncoded = try JSONEncoder().encode(restState)
+    var restDecoded = try JSONDecoder().decode(FocusState.self, from: restEncoded)
+    check(restDecoded.restKind == .long, "restKind persists across Codable round-trip")
+    restDecoded.recover()
+    check(restDecoded.phase == .rest && restDecoded.paused && restDecoded.restKind == .long,
+          "recover() preserves restKind when resuming paused at checkpoint inside rest")
+
+    // Backward compatibility: legacy .rest JSON without restKind decodes cleanly with nil
+    var legacyRestObj = try JSONSerialization.jsonObject(with: restEncoded) as! [String: Any]
+    legacyRestObj.removeValue(forKey: "restKind")
+    let legacyRestDecoded = try JSONDecoder().decode(FocusState.self, from: JSONSerialization.data(withJSONObject: legacyRestObj))
+    check(legacyRestDecoded.phase == .rest && legacyRestDecoded.restKind == nil,
+          "legacy .rest state without restKind decodes safely as nil")
+
+    // Clearing on natural completion (tick)
+    var completeRest = restState
+    completeRest.tick(at: base.addingTimeInterval(1200))
+    check(completeRest.phase == .restFinished && completeRest.restKind == nil,
+          "completing rest via tick clears restKind")
+
+    // Clearing on recover() when checkpoint already passed deadline
+    var expiredRecover = restState
+    expiredRecover.checkpoint = base.addingTimeInterval(1200)
+    expiredRecover.recover()
+    check(expiredRecover.phase == .restFinished && expiredRecover.restKind == nil,
+          "recover() past rest deadline completes rest and clears restKind")
+
+    // Clearing on skipRest
+    var skippedRest = restState
+    skippedRest.skipRest(at: base.addingTimeInterval(200))
+    check(skippedRest.phase == .restFinished && skippedRest.restKind == nil,
+          "skipRest clears restKind")
+
+    // Clearing on stop
+    var stoppedRest = restState
+    stoppedRest.stop(at: base.addingTimeInterval(200))
+    check(stoppedRest.phase == .idle && stoppedRest.restKind == nil,
+          "stop clears restKind")
+
+    // Clearing on startWork and cancel
+    skippedRest.startWork(name: "下一轮", seconds: 60, at: base.addingTimeInterval(210))
+    check(skippedRest.phase == .work && skippedRest.restKind == nil,
+          "startWork keeps restKind cleared")
+    skippedRest.restKind = .short // defensive guard check
+    skippedRest.cancel(at: base.addingTimeInterval(220))
+    check(skippedRest.phase == .idle && skippedRest.restKind == nil,
+          "cancel clears restKind")
+}
+
 print("PASS: \(checks) total checks including project moves and Unicode category identity")
 
 // MARK: - Tomy Desktop Pet Pure Engine & Ergonomics Checks
