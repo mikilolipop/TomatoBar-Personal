@@ -1142,6 +1142,55 @@ do {
     finishedTimer.skipRest()
     check(!finishedTimer.isTickerRunning, "skipRest invalidates 1Hz wakeup timer")
     NotificationCenter.default.post(name: .NSCalendarDayChanged, object: nil)
+
+    // B3: FocusHistory caches todaySeconds/todayCount and invalidates only on records or day change
+    let todayDir = scratch.appendingPathComponent("b3-today-cache")
+    let todayStore = FocusStore(url: todayDir.appendingPathComponent("sessions.json"))
+    var todaySeed = FocusState()
+    let todayBase = Calendar.current.startOfDay(for: Date()).addingTimeInterval(60)
+    let todayRec = FocusRecord(id: UUID(), name: "今日缓存", startedAt: todayBase,
+                               endedAt: todayBase.addingTimeInterval(60), plannedSeconds: 60, completed: true,
+                               segments: [FocusSegment(start: todayBase, end: todayBase.addingTimeInterval(60))],
+                               tags: ["学习"])
+    todaySeed.records = [todayRec]
+    try todayStore.save(todaySeed)
+    let todayTimer = TBTimer(store: todayStore)
+    check(todayTimer.todaySeconds == 60 && todayTimer.todayCount == 1,
+          "cached todaySeconds/todayCount match initial today totals")
+    let buildsAfterFirstRead = todayTimer.history.todayRecomputeCount
+    _ = todayTimer.todaySeconds
+    _ = todayTimer.todayCount
+    _ = todayTimer.history.todayTotals(at: todayTimer.now)
+    check(todayTimer.history.todayRecomputeCount == buildsAfterFirstRead,
+          "repeated todaySeconds/todayCount reads hit FocusHistory cache without recomputation")
+
+    // Starting/pausing without changing records preserves the today cache
+    todayTimer.startWork()
+    todayTimer.pause()
+    _ = todayTimer.todaySeconds
+    _ = todayTimer.todayCount
+    check(todayTimer.history.todayRecomputeCount == buildsAfterFirstRead,
+          "timer transitions without record changes preserve today cache")
+
+    // Stopping work writes a new record and invalidates the today cache
+    todayTimer.stop()
+    check(todayTimer.todayCount == 1 && todayTimer.todaySeconds >= 60,
+          "stopped incomplete work updates todaySeconds without inflating completed todayCount")
+    check(todayTimer.history.todayRecomputeCount == buildsAfterFirstRead + 1,
+          "record list change invalidates and recomputes today cache once")
+
+    // Different day query recomputes cleanly for that day
+    let tomorrowTotals = todayTimer.history.todayTotals(at: todayBase.addingTimeInterval(86_400))
+    check(tomorrowTotals.seconds == 0 && tomorrowTotals.count == 0,
+          "todayTotals recomputes cleanly on calendar day change")
+
+    // B3: TBStatusItem keeps popover contentViewController unmounted before show / after close
+    let lazyStatusItem = TBStatusItem()
+    check(!lazyStatusItem.hasPopoverContentController,
+          "TBStatusItem does not eagerly mount TBPopoverView before showPopover")
+    lazyStatusItem.popoverDidClose(Notification(name: NSPopover.didCloseNotification))
+    check(!lazyStatusItem.hasPopoverContentController,
+          "popoverDidClose tears down popover contentViewController to stop hidden tick recomputation")
 }
 
 print("PASS: \(checks) actual TBTimer bridge checks; isolated QA13 IO, no UI interaction")

@@ -24,6 +24,7 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
     private var popover = NSPopover()
     private let popoverSizingContext = PopoverSizingContext()
     private var popoverSizeSyncPending = false
+    var hasPopoverContentController: Bool { popover.contentViewController != nil }
     private var anchorWindow: NSWindow?
     private var statusBarItem: NSStatusItem?
     private var model: TBTimer!
@@ -61,13 +62,6 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
         popover.behavior = .transient
         popover.animates = false
         popover.delegate = self
-        let popoverController = PopoverHostingController(
-            rootView: TBPopoverView(timer: model, sizingContext: popoverSizingContext)
-        )
-        popoverController.onLayout = { [weak self] in
-            self?.schedulePopoverSizeSync()
-        }
-        popover.contentViewController = popoverController
         statusBarItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusBarItem?.button?.imagePosition = .imageLeft
         statusBarItem?.button?.target = self
@@ -288,11 +282,27 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
         }
     }
 
+    @discardableResult
+    private func ensurePopoverController() -> PopoverHostingController {
+        if let existing = popover.contentViewController as? PopoverHostingController {
+            return existing
+        }
+        let controller = PopoverHostingController(
+            rootView: TBPopoverView(timer: model, sizingContext: popoverSizingContext)
+        )
+        controller.onLayout = { [weak self] in
+            self?.schedulePopoverSizeSync()
+        }
+        popover.contentViewController = controller
+        return controller
+    }
+
     func showPopover(_ sender: AnyObject?) {
         guard let button = statusBarItem?.button,
               let anchor = syncAnchorWindow(for: button),
               let anchorView = anchor.contentView else { return }
         suppressNextStatusButtonToggle = false
+        ensurePopoverController()
         if popover.isShown {
             anchor.orderFrontRegardless()
             popover.contentViewController?.view.window?.makeKey()
@@ -329,6 +339,8 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
     func popoverDidClose(_ notification: Notification) {
         stopObservingStatusWindow()
         anchorWindow?.orderOut(nil)
+        popoverSizeSyncPending = false
+        popover.contentViewController = nil
     }
 
     @objc func togglePopover(_ sender: AnyObject?) {

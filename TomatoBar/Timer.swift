@@ -3,7 +3,12 @@ import SwiftUI
 
 final class FocusHistory: ObservableObject {
     @Published var records: [FocusRecord] = [] {
-        didSet { if records != oldValue { summaries.removeAll(keepingCapacity: true) } }
+        didSet {
+            if records != oldValue {
+                summaries.removeAll(keepingCapacity: true)
+                todayCache = nil
+            }
+        }
     }
     /// Coarse session state the main window's row controls gate on. The deadline itself
     /// stays out: a per-second tick must not publish to the statistics parent.
@@ -41,6 +46,14 @@ final class FocusHistory: ObservableObject {
     }
     private var summaries: [SummaryKey: FocusSummary] = [:]
     private(set) var summaryBuildCount = 0
+    private struct TodayCache {
+        let day: Date
+        let calendar: Calendar
+        let seconds: TimeInterval
+        let count: Int
+    }
+    private var todayCache: TodayCache?
+    private(set) var todayRecomputeCount = 0
 
     func update(from state: FocusState, storageError: String? = nil) {
         if records != state.records { records = state.records }
@@ -58,6 +71,20 @@ final class FocusHistory: ObservableObject {
     func updateCalendar(at date: Date, calendar: Calendar = .current) {
         let next = CalendarContext(at: date, calendar: calendar)
         if next != calendarContext { calendarContext = next }
+    }
+
+    func todayTotals(at date: Date, calendar: Calendar = .current) -> (seconds: TimeInterval, count: Int) {
+        let day = calendar.startOfDay(for: date)
+        if let cache = todayCache, cache.day == day, cache.calendar == calendar {
+            return (cache.seconds, cache.count)
+        }
+        let seconds = records.reduce(0) { $0 + $1.seconds(on: day, calendar: calendar) }
+        let count = records.reduce(0) { total, record in
+            total + ((record.completed && calendar.isDate(record.endedAt, inSameDayAs: day)) ? 1 : 0)
+        }
+        todayCache = TodayCache(day: day, calendar: calendar, seconds: seconds, count: count)
+        todayRecomputeCount += 1
+        return (seconds, count)
     }
 
     func summary(period: FocusPeriod, date: Date, category: String? = nil,
@@ -169,10 +196,8 @@ final class TBTimer: ObservableObject {
         case .restFinished: return "休息结束"
         }
     }
-    var todaySeconds: TimeInterval { state.records.reduce(0) { $0 + $1.seconds(on: now) } }
-    var todayCount: Int {
-        state.records.filter { $0.completed && Calendar.current.isDate($0.endedAt, inSameDayAs: now) }.count
-    }
+    var todaySeconds: TimeInterval { history.todayTotals(at: now).seconds }
+    var todayCount: Int { history.todayTotals(at: now).count }
     var isLongRestNext: Bool {
         let groupSize = Self.clamped(workIntervalsInSet, to: 1...10)
         return state.rounds % groupSize == 0
