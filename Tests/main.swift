@@ -1056,6 +1056,125 @@ do {
           "clearCompletedLooseTodos removes only completed loose todos")
 }
 
+// B1-1 regression: switching currentTodoID during .work and completing/deleting B (or B's project)
+// must never leave old A as a ghost seriesTodoID for the next round.
+do {
+    var ghost = FocusState()
+    let projB = ghost.addProject(name: "项目B", tags: ["工程"], at: base)!
+    let todoA = ghost.addTodo(title: "任务 A", tags: ["学习"], at: base)!
+    let todoB = ghost.addTodo(title: "任务 B", projectID: projB, at: base)!
+    let todoC = ghost.addTodo(title: "任务 C", at: base)!
+
+    // 1) Switch A -> B during .work, then complete B
+    ghost.selectCurrentTodo(todoA)
+    ghost.startWork(name: "任务 A", seconds: 60, todoID: todoA, at: base)
+    ghost.selectCurrentTodo(todoB)
+    check(ghost.activeTodoID == todoA && ghost.currentTodoID == todoB,
+          "selecting B during work A keeps activeTodoID on A and moves currentTodoID to B")
+    ghost.toggleTodo(id: todoB, at: base.addingTimeInterval(10))
+    check(ghost.currentTodoID == nil && ghost.seriesTodoID == nil && ghost.activeTodoID == todoA,
+          "completing switched task B during work clears seriesTodoID without touching activeTodoID")
+    ghost.tick(at: base.addingTimeInterval(60))
+    check(ghost.records.first?.todoID == todoA && ghost.seriesTodoID == nil,
+          "completed work A still attributes to A while next-round series stays clear")
+    ghost.startRest(seconds: 10, at: base.addingTimeInterval(61))
+    ghost.tick(at: base.addingTimeInterval(71))
+    ghost.startWork(name: "", seconds: 60, todoID: nil, tags: [], at: base.addingTimeInterval(72))
+    ghost.tick(at: base.addingTimeInterval(132))
+    check(ghost.records.first?.name == "未命名专注" && ghost.records.first?.todoID == nil,
+          "next round with empty name after B completion does not ghost-bind to A")
+    ghost.stop(at: base.addingTimeInterval(133))
+
+    // 2) Switch A -> C during .work, then delete C
+    ghost.selectCurrentTodo(todoA)
+    ghost.startWork(name: "任务 A", seconds: 60, todoID: todoA, at: base.addingTimeInterval(200))
+    ghost.selectCurrentTodo(todoC)
+    ghost.deleteTodo(id: todoC)
+    check(ghost.currentTodoID == nil && ghost.seriesTodoID == nil && ghost.activeTodoID == todoA,
+          "deleting switched task C during work clears seriesTodoID while keeping activeTodoID")
+    ghost.tick(at: base.addingTimeInterval(260))
+    ghost.startRest(seconds: 10, at: base.addingTimeInterval(261))
+    ghost.tick(at: base.addingTimeInterval(271))
+    ghost.startWork(name: "自由手写", seconds: 60, todoID: nil, tags: [], at: base.addingTimeInterval(272))
+    ghost.tick(at: base.addingTimeInterval(332))
+    check(ghost.records.first?.name == "自由手写" && ghost.records.first?.todoID == nil,
+          "next round after deleting switched task C stays free focus")
+    ghost.stop(at: base.addingTimeInterval(333))
+
+    // 3) Switch A -> B (reopened) during .work, then complete projB
+    ghost.toggleTodo(id: todoB, at: base.addingTimeInterval(400)) // uncomplete B
+    ghost.selectCurrentTodo(todoA)
+    ghost.startWork(name: "任务 A", seconds: 60, todoID: todoA, at: base.addingTimeInterval(410))
+    ghost.selectCurrentTodo(todoB)
+    ghost.toggleProjectCompleted(id: projB, at: base.addingTimeInterval(420))
+    check(ghost.currentTodoID == nil && ghost.seriesTodoID == nil && ghost.activeTodoID == todoA,
+          "completing switched task B's project during work clears seriesTodoID while keeping activeTodoID")
+    ghost.tick(at: base.addingTimeInterval(470))
+    ghost.startRest(seconds: 10, at: base.addingTimeInterval(471))
+    ghost.tick(at: base.addingTimeInterval(481))
+    ghost.startWork(name: "", seconds: 60, todoID: nil, tags: [], at: base.addingTimeInterval(482))
+    check(ghost.activeTodoID == nil && ghost.seriesTodoID == nil,
+          "next round after project completion does not inherit A")
+    ghost.stop(at: base.addingTimeInterval(500))
+
+    // 4) Switching to free focus (nil) during .work clears carried series without breaking running work
+    ghost.selectCurrentTodo(todoA)
+    ghost.startWork(name: "任务 A", seconds: 60, todoID: todoA, at: base.addingTimeInterval(600))
+    ghost.selectCurrentTodo(nil)
+    check(ghost.currentTodoID == nil && ghost.seriesTodoID == nil && ghost.activeTodoID == todoA,
+          "selecting free focus mid-work clears seriesTodoID while preserving activeTodoID")
+    ghost.tick(at: base.addingTimeInterval(660))
+    ghost.startRest(seconds: 10, at: base.addingTimeInterval(661))
+    ghost.tick(at: base.addingTimeInterval(671))
+    ghost.startWork(name: "", seconds: 60, todoID: nil, tags: [], at: base.addingTimeInterval(672))
+    check(ghost.activeTodoID == nil && ghost.records.first?.todoID == todoA,
+          "after mid-work switch to free focus, running round keeps A and next round is free")
+    ghost.stop(at: base.addingTimeInterval(680))
+
+    // 5) startWork fallback ignores stale/completed/completed-project seriesTodoID and explicit manual/empty free focus
+    var stale = FocusState()
+    let staleProj = stale.addProject(name: "归档项目", at: base)!
+    let staleTodo = stale.addTodo(title: "完成任务", projectID: staleProj, at: base)!
+    stale.phase = .restFinished
+    stale.seriesTodoID = staleTodo
+    stale.toggleProjectCompleted(id: staleProj, at: base) // clears seriesTodoID normally
+    stale.seriesTodoID = staleTodo // simulate legacy decoded state with completed project
+    stale.startWork(name: "[归档项目] · 完成任务", seconds: 60, todoID: nil, at: base.addingTimeInterval(10))
+    check(stale.activeTodoID == nil && stale.seriesTodoID == nil,
+          "startWork ignores seriesTodoID belonging to a completed project")
+    stale.stop(at: base.addingTimeInterval(20))
+
+    stale.toggleProjectCompleted(id: staleProj, at: base.addingTimeInterval(30))
+    let deletedID = UUID()
+    stale.phase = .restFinished
+    stale.seriesTodoID = deletedID
+    stale.startWork(name: "已删任务", seconds: 60, todoID: nil, at: base.addingTimeInterval(40))
+    check(stale.activeTodoID == nil && stale.seriesTodoID == nil,
+          "startWork ignores nonexistent seriesTodoID")
+    stale.stop(at: base.addingTimeInterval(50))
+
+    // Valid seriesTodoID still continues across rest when name matches, but NOT for empty/manual free focus
+    stale.phase = .restFinished
+    stale.seriesTodoID = staleTodo
+    stale.startWork(name: "", seconds: 60, todoID: nil, tags: [], at: base.addingTimeInterval(60))
+    check(stale.activeTodoID == nil && stale.seriesTodoID == nil && stale.name == "未命名专注",
+          "explicit empty free focus never inherits seriesTodoID")
+    stale.stop(at: base.addingTimeInterval(70))
+
+    stale.phase = .restFinished
+    stale.seriesTodoID = staleTodo
+    stale.startWork(name: "临时手写", seconds: 60, todoID: nil, tags: [], at: base.addingTimeInterval(80))
+    check(stale.activeTodoID == nil && stale.seriesTodoID == nil,
+          "explicit manual free focus never inherits seriesTodoID")
+    stale.stop(at: base.addingTimeInterval(90))
+
+    stale.phase = .restFinished
+    stale.seriesTodoID = staleTodo
+    stale.startWork(name: "[归档项目] · 完成任务", seconds: 60, todoID: nil, at: base.addingTimeInterval(100))
+    check(stale.activeTodoID == staleTodo && stale.seriesTodoID == staleTodo,
+          "valid active seriesTodoID still continues across rest when continuing the task")
+}
+
 print("PASS: \(checks) total checks including project moves and Unicode category identity")
 
 // MARK: - Tomy Desktop Pet Pure Engine & Ergonomics Checks

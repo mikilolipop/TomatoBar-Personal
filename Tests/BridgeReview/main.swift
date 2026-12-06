@@ -746,6 +746,85 @@ do {
     uxTimer.relocateTodo(id: t3, toProject: proj2)
     check(uxTimer.eventName == "[新课程] · 第三章" && uxTimer.state.todos.first { $0.id == t3 }?.projectID == proj2,
           "relocating current task updates project ownership and refreshes eventName prefix")
+
+    // 3. B1-1 bridge regression: switching A -> B during .work then completing/deleting B
+    // clears seriesTodoID + eventName so the next round never ghost-attributes to A.
+    uxTimer.stop()
+    uxTimer.addTodo("任务A")
+    let todoA = uxTimer.state.todos.last!.id
+    uxTimer.addTodo("任务B", projectID: proj2)
+    let todoB = uxTimer.state.todos.last!.id
+    uxTimer.addTodo("任务C")
+    let todoC = uxTimer.state.todos.last!.id
+
+    uxTimer.selectCurrentTodo(todoA)
+    uxTimer.startWork()
+    uxTimer.selectCurrentTodo(todoB)
+    uxTimer.toggleTodo(id: todoB)
+    check(uxTimer.state.activeTodoID == todoA && uxTimer.state.currentTodoID == nil &&
+          uxTimer.state.seriesTodoID == nil && uxTimer.eventName == "",
+          "bridge completing switched task B during work A clears seriesTodoID and eventName")
+    uxTimer.stop()
+    check(uxTimer.state.records.first?.todoID == todoA, "stopped work A still attributes to A")
+
+    uxTimer.selectCurrentTodo(todoA)
+    uxTimer.startWork()
+    uxTimer.selectCurrentTodo(todoC)
+    uxTimer.deleteTodo(id: todoC)
+    check(uxTimer.state.activeTodoID == todoA && uxTimer.state.currentTodoID == nil &&
+          uxTimer.state.seriesTodoID == nil && uxTimer.eventName == "",
+          "bridge deleting switched task C during work A clears seriesTodoID and eventName")
+    uxTimer.cancel()
+
+    // Completing switched task's project during work A
+    uxTimer.toggleTodo(id: todoB) // uncomplete B
+    uxTimer.selectCurrentTodo(todoA)
+    uxTimer.startWork()
+    uxTimer.selectCurrentTodo(todoB)
+    uxTimer.toggleProjectCompleted(id: proj2)
+    check(uxTimer.state.activeTodoID == todoA && uxTimer.state.currentTodoID == nil &&
+          uxTimer.state.seriesTodoID == nil && uxTimer.eventName == "",
+          "bridge completing switched project during work A clears seriesTodoID and eventName")
+    uxTimer.cancel()
+
+    // Stale seriesTodoID in .restFinished is ignored, and empty eventName stays free focus
+    let ghostStore = FocusStore(url: scratch.appendingPathComponent("b1-1-ghost/sessions.json"))
+    var ghostSeed = FocusState()
+    let validTodo = ghostSeed.addTodo(title: "有效任务", tags: ["学习"], at: now)!
+    let doneTodo = ghostSeed.addTodo(title: "已完成任务", at: now)!
+    ghostSeed.toggleTodo(id: doneTodo, at: now)
+    ghostSeed.phase = .restFinished
+    ghostSeed.rounds = 1
+    ghostSeed.seriesTodoID = doneTodo
+    try ghostStore.save(ghostSeed)
+    let ghostTimer = TBTimer(store: ghostStore)
+    ghostTimer.setEventName("已完成任务")
+    ghostTimer.startWork()
+    check(ghostTimer.state.activeTodoID == nil && ghostTimer.state.seriesTodoID == nil,
+          "bridge ignores completed seriesTodoID on restFinished startWork")
+    ghostTimer.cancel()
+
+    ghostSeed.phase = .restFinished
+    ghostSeed.seriesTodoID = validTodo
+    try ghostStore.save(ghostSeed)
+    let emptyNameTimer = TBTimer(store: ghostStore)
+    emptyNameTimer.setEventName("")
+    emptyNameTimer.startWork()
+    check(emptyNameTimer.state.name == "未命名专注" &&
+          emptyNameTimer.state.activeTodoID == nil &&
+          emptyNameTimer.state.seriesTodoID == nil,
+          "bridge empty eventName never inherits a ghost todo")
+    emptyNameTimer.cancel()
+
+    try ghostStore.save(ghostSeed)
+    let continueTimer = TBTimer(store: ghostStore)
+    continueTimer.setEventName("有效任务")
+    continueTimer.startWork()
+    check(continueTimer.state.activeTodoID == validTodo &&
+          continueTimer.state.seriesTodoID == validTodo &&
+          continueTimer.state.activeTags == ["学习"],
+          "bridge continues valid seriesTodoID with task tags when eventName matches")
+    continueTimer.cancel()
 }
 
 print("PASS: \(checks) actual TBTimer bridge checks; isolated QA13 IO, no UI interaction")

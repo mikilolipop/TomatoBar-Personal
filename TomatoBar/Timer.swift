@@ -179,22 +179,24 @@ final class TBTimer: ObservableObject {
 
     func setEventName(_ value: String) {
         eventName = value
-        if let id = state.currentTodoID,
-           let todo = state.todos.first(where: { $0.id == id }),
-           !eventNameMatches(todo) {
-            change { state, _ in
-                state.selectCurrentTodo(nil)
+        if let id = state.currentTodoID {
+            let todo = state.todos.first(where: { $0.id == id })
+            if todo == nil || !eventNameMatches(todo!) {
+                change { state, _ in
+                    state.selectCurrentTodo(nil)
+                }
             }
         }
-        // During the gap after a rest, editing away from the current task is an explicit
-        // switch to manual work. Clear the persisted series context immediately so the
-        // next round cannot be attributed to the previous Todo by accident.
-        if state.phase == .restFinished,
-           let id = state.seriesTodoID,
-           let todo = state.todos.first(where: { $0.id == id }),
-           !eventNameMatches(todo) {
-            change { state, _ in
-                if state.seriesTodoID == id { state.seriesTodoID = nil }
+        // During an active set (work, rest, or between rounds), editing away from the
+        // carried task is an explicit switch to manual work. Clear the persisted series
+        // context immediately so the next round cannot be attributed to the previous Todo.
+        if state.phase != .idle,
+           let id = state.seriesTodoID {
+            let todo = state.todos.first(where: { $0.id == id })
+            if todo == nil || !eventNameMatches(todo!) {
+                change { state, _ in
+                    if state.seriesTodoID == id { state.seriesTodoID = nil }
+                }
             }
         }
     }
@@ -364,9 +366,18 @@ final class TBTimer: ObservableObject {
     }
     func startWork() {
         guard storageError == nil else { return }
-        let todoID = state.currentTodoID
+        let todoID: UUID?
+        if let current = state.currentTodo {
+            todoID = current.id
+        } else if state.phase == .restFinished,
+                  let seriesTodo = state.validTodo(for: state.seriesTodoID),
+                  state.matchesTodoName(eventName, todo: seriesTodo) {
+            todoID = seriesTodo.id
+        } else {
+            todoID = nil
+        }
         let minutes = Self.clamped(workIntervalLength, to: 1...180)
-        if todoID != nil {
+        if let todoID {
             change { $0.startWork(name: eventName, seconds: Double(minutes * 60),
                                   todoID: todoID, tags: nil, at: $1) }
         } else {

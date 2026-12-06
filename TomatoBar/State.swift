@@ -328,10 +328,19 @@ struct FocusState: Codable {
         return project(for: projectID)?.isCompleted ?? false
     }
 
+    func validTodo(for id: UUID?) -> FocusTodo? {
+        guard let id else { return nil }
+        return todos.first { $0.id == id && !$0.isCompleted && !isProjectCompleted($0.projectID) }
+    }
+
+    func matchesTodoName(_ rawName: String, todo: FocusTodo) -> Bool {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return FocusRecord.sameTag(trimmed, displayName(for: todo)) || FocusRecord.sameTag(trimmed, todo.title)
+    }
+
     /// The selected task, if it still exists, is unfinished, and its parent project is active.
     var currentTodo: FocusTodo? {
-        guard let id = currentTodoID else { return nil }
-        return todos.first { $0.id == id && !$0.isCompleted && !isProjectCompleted($0.projectID) }
+        validTodo(for: currentTodoID)
     }
 
     var allTags: [String] {
@@ -415,17 +424,20 @@ struct FocusState: Codable {
         draftTags = FocusRecord.normalizedTags(tags)
     }
 
-    /// Choose the task later rounds focus on, or nil for free focus. Choosing free focus
-    /// between rounds also drops the set's carried task, otherwise 「开始下一轮」 would
-    /// silently attribute the next round to the task the user just stepped away from.
+    /// Choose the task later rounds focus on, or nil for free focus. Selecting a different
+    /// task or free focus during an active set updates `seriesTodoID` too, so deleting or
+    /// completing the newly picked task never falls back to an earlier task in the set.
     /// The running work keeps its own `activeTodoID`, so its record is never rewritten.
     mutating func selectCurrentTodo(_ id: UUID?) {
         if let id = id {
-            guard let todo = todos.first(where: { $0.id == id && !$0.isCompleted }),
-                  !isProjectCompleted(todo.projectID) else { return }
+            guard let todo = validTodo(for: id) else { return }
+            currentTodoID = todo.id
+        } else {
+            currentTodoID = nil
         }
-        currentTodoID = id
-        if id == nil, phase != .work { seriesTodoID = nil }
+        if phase != .idle {
+            seriesTodoID = currentTodoID
+        }
     }
 
     /// Reorder by identity so drag/drop remains stable even when completion state changes.
@@ -681,11 +693,20 @@ struct FocusState: Codable {
     mutating func startWork(name: String, seconds: TimeInterval, todoID: UUID? = nil,
                             tags: [String]? = nil, at now: Date) {
         guard phase == .idle || phase == .restFinished else { return }
-        self.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        if self.name.isEmpty { self.name = "未命名专注" }
-        // An explicit task selection wins. Otherwise continuation follows the active series
-        // or sticky current task. A fresh idle start with no task stays free focus.
-        let resolvedTodoID = todoID ?? (phase == .restFinished ? (seriesTodoID ?? currentTodoID) : currentTodoID)
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.name = trimmedName.isEmpty ? "未命名专注" : trimmedName
+        // An explicit task selection wins. Otherwise continuation only follows a still-valid
+        // active series or sticky current task when the name is not empty or manually changed.
+        let resolvedTodoID: UUID?
+        if let explicitID = todoID {
+            resolvedTodoID = validTodo(for: explicitID)?.id
+        } else if !trimmedName.isEmpty,
+                  let fallback = validTodo(for: phase == .restFinished ? (seriesTodoID ?? currentTodoID) : currentTodoID),
+                  matchesTodoName(trimmedName, todo: fallback) {
+            resolvedTodoID = fallback.id
+        } else {
+            resolvedTodoID = nil
+        }
         activeTodoID = resolvedTodoID
         seriesTodoID = resolvedTodoID
         let todo = resolvedTodoID.flatMap { id in todos.first { $0.id == id } }
