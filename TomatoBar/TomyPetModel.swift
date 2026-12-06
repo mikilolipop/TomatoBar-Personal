@@ -427,6 +427,9 @@ struct TomyPetEngine {
         }
 
         if !animationsEnabled || reducedMotion {
+            if transient == .sad && uptime >= stepDeadline {
+                onBatchCompleted(at: uptime)
+            }
             let row = staticRowForCurrentState()
             return TomyPose(row: row, col: row.staticFrame)
         }
@@ -472,7 +475,11 @@ struct TomyPetEngine {
     }
 
     func nextWakeDelay(at uptime: TimeInterval, isVisible: Bool) -> TimeInterval? {
-        guard isVisible, animationsEnabled, !reducedMotion else { return nil }
+        guard isVisible else { return nil }
+        if !animationsEnabled || reducedMotion {
+            guard transient == .sad else { return nil }
+            return max(0.02, stepDeadline - uptime)
+        }
         if let start = landingStart, uptime - start < Self.totalLandingDuration {
             return 1.0 / 60.0
         }

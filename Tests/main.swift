@@ -1460,3 +1460,56 @@ do {
           "hover HUD surfaces set-completion tomato badge on workFinished")
 }
 print("PASS: \(checks) total checks including Tomy desktop pet engine and ergonomics")
+
+// MARK: - Phase 0.5B Pet Regression Tests
+
+do {
+    // B2-4: Cancelling work with animations disabled or Reduce Motion enabled must hold .sad
+    // for 1.8s via a single-shot wake delay, then settle back to .idle and stop waking.
+    var noAnimEngine = TomyPetEngine(seed: 7, now: 200.0)
+    noAnimEngine.sync(phase: .work, paused: false, animationsEnabled: false, reducedMotion: false, at: 200.0)
+    check(noAnimEngine.nextWakeDelay(at: 200.0, isVisible: true) == nil,
+          "disabled animations emit no wake timer during normal work")
+    noAnimEngine.triggerCancelSad(at: 200.0)
+    noAnimEngine.sync(phase: .idle, paused: false, animationsEnabled: false, reducedMotion: false, at: 200.0)
+    let sadPoseStart = noAnimEngine.advance(to: 200.0)
+    let sadDelayStart = noAnimEngine.nextWakeDelay(at: 200.0, isVisible: true)
+    check(sadPoseStart == TomyPose(row: .sad, col: TomyAtlasRow.sad.staticFrame) &&
+          sadDelayStart != nil && sadDelayStart! > 1.7 && sadDelayStart! <= 1.81 &&
+          noAnimEngine.nextWakeDelay(at: 200.0, isVisible: false) == nil,
+          "cancel sad holds static sad frame and schedules single 1.8s wake when visible with animations disabled")
+    let sadPoseMid = noAnimEngine.advance(to: 201.0)
+    let sadDelayMid = noAnimEngine.nextWakeDelay(at: 201.0, isVisible: true)
+    check(sadPoseMid == TomyPose(row: .sad, col: TomyAtlasRow.sad.staticFrame) &&
+          sadDelayMid != nil && sadDelayMid! > 0.7 && sadDelayMid! <= 0.85,
+          "cancel sad remains on static sad frame before 1.8s deadline")
+    let idleAfterSad = noAnimEngine.advance(to: 201.8)
+    check(idleAfterSad == TomyPose(row: .idle, col: TomyAtlasRow.idle.staticFrame) &&
+          noAnimEngine.nextWakeDelay(at: 201.8, isVisible: true) == nil,
+          "cancel sad settles back to idle at 1.8s and stops wake timers with animations disabled")
+
+    var rmEngine = TomyPetEngine(seed: 8, now: 210.0)
+    rmEngine.sync(phase: .work, paused: false, animationsEnabled: true, reducedMotion: true, at: 210.0)
+    rmEngine.triggerCancelSad(at: 210.0)
+    rmEngine.sync(phase: .idle, paused: false, animationsEnabled: true, reducedMotion: true, at: 210.0)
+    let rmSadPose = rmEngine.advance(to: 210.5)
+    let rmSadDelay = rmEngine.nextWakeDelay(at: 210.5, isVisible: true)
+    check(rmSadPose == TomyPose(row: .sad, col: TomyAtlasRow.sad.staticFrame) &&
+          rmSadDelay != nil && rmSadDelay! > 1.2 && rmSadDelay! <= 1.35,
+          "Reduce Motion cancel sad holds static sad frame and schedules wake before 1.8s")
+    let rmIdleAfter = rmEngine.advance(to: 211.85)
+    check(rmIdleAfter == TomyPose(row: .idle, col: TomyAtlasRow.idle.staticFrame) &&
+          rmEngine.nextWakeDelay(at: 211.85, isVisible: true) == nil,
+          "Reduce Motion cancel sad transitions back to idle after 1.8s and returns nil wake delay")
+
+    // Mid-sad switch into Reduce Motion must also expire instead of sticking on .sad.
+    var midSwitchEngine = TomyPetEngine(seed: 9, now: 220.0)
+    midSwitchEngine.sync(phase: .work, paused: false, animationsEnabled: true, reducedMotion: false, at: 220.0)
+    midSwitchEngine.triggerCancelSad(at: 220.0)
+    midSwitchEngine.sync(phase: .idle, paused: false, animationsEnabled: true, reducedMotion: true, at: 220.05)
+    let midSwitchAfter = midSwitchEngine.advance(to: 222.0)
+    check(midSwitchAfter == TomyPose(row: .idle, col: TomyAtlasRow.idle.staticFrame) &&
+          midSwitchEngine.nextWakeDelay(at: 222.0, isVisible: true) == nil,
+          "switching into Reduce Motion mid-sad still expires back to idle")
+}
+print("PASS: \(checks) total checks including Phase 0.5B pet regression tests")
