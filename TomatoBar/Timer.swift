@@ -96,7 +96,7 @@ final class FocusHistory: ObservableObject {
         // is read by several panels in one body evaluation (heading, sidebar, record list)
         // while the chart reads the filtered one, so clearing the whole map on every
         // category switch forced a second full aggregation in the same render pass.
-        if summaries.count >= 2 {
+        if summaries.count >= 16 {
             summaries = summaries.filter { $0.key.category == nil }
         }
         let result = FocusSummary(records: records, period: period, date: date, category: category, calendar: calendar)

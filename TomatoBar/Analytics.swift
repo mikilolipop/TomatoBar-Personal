@@ -49,8 +49,8 @@ struct FocusSummary {
         let categoryIdentity = category.map(FocusRecord.tagIdentity)
         self.interval = interval
         self.records = records.filter {
-            (categoryIdentity == nil || FocusRecord.tagIdentity($0.category) == categoryIdentity)
-            && $0.seconds(in: interval) > 0
+            $0.seconds(in: interval) > 0
+            && (categoryIdentity == nil || FocusRecord.tagIdentity($0.category) == categoryIdentity)
         }.sorted { $0.startedAt < $1.startedAt }
         categories = Self.totals(records: self.records, interval: interval)
         var days: [FocusDay] = []

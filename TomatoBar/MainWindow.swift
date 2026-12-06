@@ -17,7 +17,6 @@ struct MainWindowView: View {
     @State private var search = ""
     @State private var editing: FocusRecord?
     @State private var pendingDelete: FocusRecord?
-    @State private var hoverDelete: UUID?
     @State private var deleteError: String?
     @State private var settings = false
     @State private var expandedTimer = false
@@ -94,9 +93,10 @@ struct MainWindowView: View {
                             .background(Garden.red.opacity(0.08)).cornerRadius(6)
                     }
                     if historyTab {
+                        let rows = visibleRecords
                         VStack(alignment: .leading, spacing: 10) {
-                            recordHeader
-                            recordList
+                            recordHeader(count: rows.count)
+                            recordList(rows: rows)
                         }
                         .padding(14)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -365,8 +365,9 @@ struct MainWindowView: View {
                         .stroke(Garden.line.opacity(0.34), lineWidth: 1)
                 )
             VStack(alignment: .leading, spacing: 10) {
-                recordHeader
-                recordList
+                let rows = visibleRecords
+                recordHeader(count: rows.count)
+                recordList(rows: rows)
             }
             .padding(14)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -933,13 +934,13 @@ struct MainWindowView: View {
         newTodoTitle = ""
     }
 
-    private var recordHeader: some View {
+    private func recordHeader(count: Int) -> some View {
         HStack {
             Text(historyTab ? "所有专注记录" : "专注记录").font(.system(size: 17, weight: .semibold))
             if let category = selectedCategory {
                 Button { selectedCategory = nil } label: { Label(category, systemImage: "xmark.circle.fill") }.buttonStyle(.plain).font(.caption).foregroundColor(Garden.red)
             }
-            Text("\(visibleRecords.count) 段").font(.caption).foregroundColor(Garden.muted)
+            Text("\(count) 段").font(.caption).foregroundColor(Garden.muted)
             Spacer()
             if historyTab {
                 Menu(selectedCategory ?? "所有标签") {
@@ -950,9 +951,9 @@ struct MainWindowView: View {
             }
         }
     }
-    private var recordList: some View {
+    private func recordList(rows: [FocusRecord]) -> some View {
         ZStack(alignment: .bottomTrailing) {
-            if visibleRecords.isEmpty {
+            if rows.isEmpty {
                 VStack(spacing: 10) {
                     Text(historyTab ? "没有匹配的记录" : "暂无专注记录").font(.headline)
                     if historyTab && (selectedCategory != nil || !search.isEmpty) {
@@ -963,31 +964,16 @@ struct MainWindowView: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(visibleRecords) { record in
-                            HStack(spacing: 10) {
-                                Circle().fill(Garden.color(record.category, styles: timer.state.categoryStyles)).frame(width: 8, height: 8)
-                                recordInformation(record).frame(maxWidth: .infinity, alignment: .leading)
-                                Text(focusDuration(historyTab ? record.seconds : record.seconds(in: summary.interval)))
-                                    .font(.system(size: 13).monospacedDigit()).frame(width: 72, alignment: .trailing)
-                                Button { pendingDelete = record } label: {
-                                    GardenActionIcon(name: "trash", color: Garden.red)
-                                }.buttonStyle(.plain)
-                                    .opacity(hoverDelete == record.id ? 1 : 0)
-                                    .allowsHitTesting(hoverDelete == record.id)
-                                    .help("删除记录").accessibilityLabel("删除记录：\(record.name)")
-                                Menu {
-                                    Button("编辑记录") { editing = record }
-                                    Button("删除记录", role: .destructive) { pendingDelete = record }
-                                } label: {
-                                    Color.clear.frame(width: 24, height: 24).contentShape(Rectangle())
-                                }.menuStyle(.borderlessButton).menuIndicator(.hidden).frame(width: 24, height: 24)
-                                    .overlay(GardenActionIcon(name: "ellipsis.circle").allowsHitTesting(false))
-                                    .help("编辑或删除").accessibilityLabel("更多操作：\(record.name)")
-                            }.padding(.vertical, 10)
-                            .onHover { inside in
-                                if inside { hoverDelete = record.id }
-                                else if hoverDelete == record.id { hoverDelete = nil }
-                            }
+                        ForEach(rows) { record in
+                            RecordRowView(
+                                record: record,
+                                historyTab: historyTab,
+                                period: period,
+                                summaryInterval: summary.interval,
+                                categoryStyles: timer.state.categoryStyles,
+                                onEdit: { editing = record },
+                                onDelete: { pendingDelete = record }
+                            )
                             Rectangle().fill(Garden.line.opacity(0.55)).frame(height: 1)
                         }
                     }.padding(.trailing, 12)
@@ -995,15 +981,50 @@ struct MainWindowView: View {
             }
         }.frame(maxHeight: .infinity)
     }
+}
+
+private struct RecordRowView: View {
+    let record: FocusRecord
+    let historyTab: Bool
+    let period: FocusPeriod
+    let summaryInterval: DateInterval
+    let categoryStyles: [String: String]
+    let onEdit: () -> Void
+    let onDelete: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Circle().fill(Garden.color(record.category, styles: categoryStyles)).frame(width: 8, height: 8)
+            recordInformation.frame(maxWidth: .infinity, alignment: .leading)
+            Text(focusDuration(historyTab ? record.seconds : record.seconds(in: summaryInterval)))
+                .font(.system(size: 13).monospacedDigit()).frame(width: 72, alignment: .trailing)
+            Button(action: onDelete) {
+                GardenActionIcon(name: "trash", color: Garden.red)
+            }.buttonStyle(.plain)
+                .opacity(isHovered ? 1 : 0)
+                .allowsHitTesting(isHovered)
+                .help("删除记录").accessibilityLabel("删除记录：\(record.name)")
+            Menu {
+                Button("编辑记录", action: onEdit)
+                Button("删除记录", role: .destructive, action: onDelete)
+            } label: {
+                Color.clear.frame(width: 24, height: 24).contentShape(Rectangle())
+            }.menuStyle(.borderlessButton).menuIndicator(.hidden).frame(width: 24, height: 24)
+                .overlay(GardenActionIcon(name: "ellipsis.circle").allowsHitTesting(false))
+                .help("编辑或删除").accessibilityLabel("更多操作：\(record.name)")
+        }.padding(.vertical, 10)
+        .onHover { isHovered = $0 }
+    }
 
     @ViewBuilder
-    private func recordInformation(_ record: FocusRecord) -> some View {
+    private var recordInformation: some View {
         if historyTab {
             HStack(spacing: 12) {
-                recordTimestamp(record).frame(width: 115, alignment: .leading)
+                recordTimestamp.frame(width: 115, alignment: .leading)
                 Text(record.name).font(.system(size: 15)).lineLimit(1).help(record.name)
                 Spacer(minLength: 8)
-                recordTags(record).frame(maxWidth: 140, alignment: .trailing)
+                recordTags.frame(maxWidth: 140, alignment: .trailing)
                 if !record.completed { Text("提前结束").font(.caption2).foregroundColor(Garden.muted) }
             }
         } else {
@@ -1012,8 +1033,8 @@ struct MainWindowView: View {
             VStack(alignment: .leading, spacing: 5) {
                 Text(record.name).font(.system(size: 14, weight: .medium)).lineLimit(1).help(record.name)
                 HStack(spacing: 8) {
-                    recordTimestamp(record).fixedSize()
-                    recordTags(record)
+                    recordTimestamp.fixedSize()
+                    recordTags
                     if !record.completed {
                         Text("提前结束").font(.caption2).foregroundColor(Garden.muted).fixedSize()
                     }
@@ -1021,12 +1042,14 @@ struct MainWindowView: View {
             }
         }
     }
-    private func recordTags(_ record: FocusRecord) -> some View {
+
+    private var recordTags: some View {
         Text(record.tags.isEmpty ? "未分类" : record.tags.joined(separator: " · "))
-            .font(.caption).foregroundColor(Garden.color(record.category, styles: timer.state.categoryStyles))
+            .font(.caption).foregroundColor(Garden.color(record.category, styles: categoryStyles))
             .lineLimit(1).help(record.tags.isEmpty ? "未分类" : record.tags.joined(separator: " · "))
     }
-    private func recordTimestamp(_ record: FocusRecord) -> some View {
+
+    private var recordTimestamp: some View {
         Group {
             if historyTab || period != .day {
                 Text(record.startedAt, format: .dateTime.month().day().hour().minute())

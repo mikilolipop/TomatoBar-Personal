@@ -175,6 +175,13 @@ check(month.days.count == 30 && month.seconds == 3900, "month includes full cros
 check(month.days.reduce(0) { $0 + $1.seconds } == month.seconds, "daily sums equal month sum")
 let filteredSummary = FocusSummary(records: data, period: .month, date: day(2026, 9, 28), category: "建模", calendar: cal)
 check(filteredSummary.seconds == 1800 && filteredSummary.records.count == 1, "category filter selects exactly matching primary tag")
+let unicodePeriodData = [
+    statsRecord(day(2026, 8, 15, 9), day(2026, 8, 15, 9, 30), tags: ["Straße"]),
+    statsRecord(day(2026, 9, 28, 11), day(2026, 9, 28, 11, 20), tags: ["STRASSE"])
+]
+let unicodeFiltered = FocusSummary(records: unicodePeriodData, period: .day, date: day(2026, 9, 28), category: "straße", calendar: cal)
+check(unicodeFiltered.records.count == 1 && unicodeFiltered.seconds == 1200,
+      "interval-first summary filter excludes out-of-period Unicode category matches and keeps in-period matches")
 check(FocusSummary(records: [], period: .month, date: day(2024, 2, 10), calendar: cal).days.count == 29, "leap February contains 29 days")
 check(FocusSummary(records: [], period: .month, date: day(2026, 12, 10), calendar: cal).days.count == 31, "31 day month supported")
 let empty = FocusSummary(records: [], period: .day, date: day(2026, 9, 28), calendar: cal)

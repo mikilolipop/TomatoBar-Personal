@@ -457,6 +457,24 @@ check(evictHistory.summaryBuildCount == buildsBeforeSwitch + 1, "a new filter bu
 _ = evictHistory.summary(period: .day, date: now)
 check(evictHistory.summaryBuildCount == buildsBeforeSwitch + 1,
       "switching filtered categories never evicts the unfiltered summary")
+// B3: 16-entry cache retains multiple filtered categories across switches and still keeps unfiltered on eviction
+let multiCats = ["物理", "化学", "生物", "历史", "地理", "政治", "英语", "体育", "音乐", "美术"]
+for cat in multiCats {
+    _ = evictHistory.summary(period: .day, date: now, category: cat)
+}
+let buildsAfterTen = evictHistory.summaryBuildCount
+for cat in multiCats {
+    _ = evictHistory.summary(period: .day, date: now, category: cat)
+}
+check(evictHistory.summaryBuildCount == buildsAfterTen,
+      "revisiting 10 filtered categories hits the expanded 16-entry summary cache")
+for extra in 1...8 {
+    _ = evictHistory.summary(period: .day, date: now, category: "扩展\(extra)")
+}
+let buildsBeforeUnfiltered = evictHistory.summaryBuildCount
+_ = evictHistory.summary(period: .day, date: now)
+check(evictHistory.summaryBuildCount == buildsBeforeUnfiltered,
+      "eviction past 16 entries still preserves the unfiltered summary")
 
 // Row controls read the coarse session state from history (P5 layering: the parent stays
 // on history only), so phase transitions must publish there while plain ticks must not.
