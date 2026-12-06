@@ -3,6 +3,14 @@ import Foundation
 enum FocusPhase: String, Codable { case idle, work, rest, workFinished, restFinished }
 enum FocusRestKind: String, Codable, Equatable { case short, long }
 
+final class LegacyDecodeTracker {
+    var sawUntaggedRecord = false
+}
+
+extension CodingUserInfoKey {
+    static let legacyDecodeTracker = CodingUserInfoKey(rawValue: "com.dilyar.TomatoBarPersonal.legacyDecodeTracker")!
+}
+
 struct FocusSegment: Codable, Equatable {
     let start: Date
     let end: Date
@@ -50,7 +58,12 @@ struct FocusRecord: Codable, Identifiable, Equatable {
         plannedSeconds = try values.decode(TimeInterval.self, forKey: .plannedSeconds)
         completed = try values.decode(Bool.self, forKey: .completed)
         segments = try values.decode([FocusSegment].self, forKey: .segments)
-        tags = Self.normalizedTags(try values.decodeIfPresent([String].self, forKey: .tags) ?? [])
+        let decodedTags = try values.decodeIfPresent([String].self, forKey: .tags)
+        if decodedTags == nil,
+           let tracker = decoder.userInfo[.legacyDecodeTracker] as? LegacyDecodeTracker {
+            tracker.sawUntaggedRecord = true
+        }
+        tags = Self.normalizedTags(decodedTags ?? [])
         todoID = try values.decodeIfPresent(UUID.self, forKey: .todoID)
         projectID = try values.decodeIfPresent(UUID.self, forKey: .projectID)
     }

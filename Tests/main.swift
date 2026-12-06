@@ -112,6 +112,20 @@ do {
     check(!FileManager.default.fileExists(atPath: roDir.appendingPathComponent("sessions.pre-v1.1.json").path),
           "read-only directory prevents backup creation without blocking load")
 }
+
+// B3: Single-pass decoder tracker flags missing tags and ignores modern empty-tag arrays
+do {
+    let modernDir = FileManager.default.temporaryDirectory.appendingPathComponent("b3-modern-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: modernDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: modernDir) }
+    var modernState = FocusState()
+    modernState.records = [FocusRecord(id: UUID(), name: "空标签现代记录", startedAt: base, endedAt: base.addingTimeInterval(30), plannedSeconds: 30, completed: true, segments: [FocusSegment(start: base, end: base.addingTimeInterval(30))], tags: [])]
+    let modernStore = FocusStore(url: modernDir.appendingPathComponent("sessions.json"))
+    try modernStore.save(modernState)
+    _ = try modernStore.load()
+    check(!FileManager.default.fileExists(atPath: modernDir.appendingPathComponent("sessions.pre-v1.1.json").path),
+          "modern records with empty tags array do not trigger pre-v1.1 backup")
+}
 let original = editable.records[0]
 let originalPhase = editable.phase
 try editable.editRecord(id: original.id, name: "  课程任务  ", tags: [" 学习 ", "", "学习", "Swift", "swift", "课程"])
