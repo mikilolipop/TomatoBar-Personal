@@ -167,6 +167,18 @@ struct GardenNumberInputRow: View {
 
 final class PopoverSizingContext: ObservableObject {
     @Published var maxPopoverHeight: CGFloat?
+    var hasActiveAlert = false {
+        didSet {
+            if hasActiveAlert != oldValue { onModalStateChanged?() }
+        }
+    }
+    var hasActiveEditor = false {
+        didSet {
+            if hasActiveEditor != oldValue { onModalStateChanged?() }
+        }
+    }
+    var hasActiveModalOrEditor: Bool { hasActiveAlert || hasActiveEditor }
+    var onModalStateChanged: (() -> Void)?
 
     init(maxPopoverHeight: CGFloat? = nil) {
         self.maxPopoverHeight = maxPopoverHeight
@@ -223,6 +235,7 @@ struct TBPopoverView: View {
     @ViewBuilder
     private func adaptiveScrollContainer<Content: View>(@ViewBuilder content: () -> Content) -> some View {
         let measured = content()
+            .fixedSize(horizontal: false, vertical: true)
             .background(
                 GeometryReader { geo in
                     Color.clear.preference(key: PopoverRouteHeightKey.self, value: geo.size.height)
@@ -236,6 +249,11 @@ struct TBPopoverView: View {
         } else {
             measured
         }
+    }
+
+    private func syncModalState() {
+        sizingContext.hasActiveAlert = showCancelConfirm || showingCustomTagAlert || pendingDeleteTodo != nil
+        sizingContext.hasActiveEditor = editingRecord != nil
     }
 
     var body: some View {
@@ -265,7 +283,13 @@ struct TBPopoverView: View {
         .onChange(of: route) { _ in
             naturalRouteHeight = 0
         }
+        .onAppear { syncModalState() }
+        .onChange(of: showCancelConfirm) { _ in syncModalState() }
+        .onChange(of: showingCustomTagAlert) { _ in syncModalState() }
+        .onChange(of: pendingDeleteTodo != nil) { _ in syncModalState() }
+        .onChange(of: editingRecord != nil) { _ in syncModalState() }
         .onDisappear {
+            syncModalState()
             if editingRecord == nil && !showCancelConfirm && !showingCustomTagAlert && pendingDeleteTodo == nil {
                 route = .focus
                 intervalsReturnRoute = .focus
@@ -619,6 +643,7 @@ struct TBPopoverView: View {
                     .textFieldStyle(.plain)
                     .font(.system(size: 13))
                     .accessibilityLabel("事件名称")
+                    .disabled(timer.storageError != nil)
 
                     Menu {
                         FocusDraftTagMenuContent(timer: timer, onCustomTag: {

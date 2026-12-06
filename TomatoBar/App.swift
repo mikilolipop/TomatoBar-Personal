@@ -25,6 +25,7 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
     private let popoverSizingContext = PopoverSizingContext()
     private var popoverSizeSyncPending = false
     var hasPopoverContentController: Bool { popover.contentViewController != nil }
+    var popoverModalContext: PopoverSizingContext { popoverSizingContext }
     private var anchorWindow: NSWindow?
     private var statusBarItem: NSStatusItem?
     private var model: TBTimer!
@@ -43,6 +44,7 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
 
     deinit {
         stopObservingStatusWindow()
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         petController?.shutdown()
         anchorWindow?.orderOut(nil)
         anchorWindow?.close()
@@ -74,6 +76,8 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
         model.updateStatus()
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(willSleep),
             name: NSWorkspace.willSleepNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake),
+            name: NSWorkspace.didWakeNotification, object: nil)
         // Suppress both restored windows on login; retain needsAttention so the user
         // can explicitly open the reminder from the menu bar after signing in.
         if launchContext.shouldShowInitialWindows {
@@ -82,6 +86,7 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
         }
     }
     @objc private func willSleep() { model.pause() }
+    @objc private func didWake() { model?.refreshCalendarIfNeeded() }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         model.pause()
         guard model.hasUnsavedChanges else { return .terminateNow }
@@ -106,6 +111,7 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
         }
     }
     func showMainWindow() {
+        model?.refreshCalendarIfNeeded()
         closePopover(nil)
         if mainWindow == nil {
             let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1180, height: 760),
@@ -284,6 +290,9 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
 
     @discardableResult
     private func ensurePopoverController() -> PopoverHostingController {
+        popoverSizingContext.onModalStateChanged = { [weak self] in
+            self?.teardownPopoverIfClosedAndIdle()
+        }
         if let existing = popover.contentViewController as? PopoverHostingController {
             return existing
         }
@@ -297,7 +306,20 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
         return controller
     }
 
+    private func teardownPopoverIfClosedAndIdle() {
+        guard !popover.isShown, !popoverSizingContext.hasActiveModalOrEditor else { return }
+        popoverSizeSyncPending = false
+        popover.contentViewController = nil
+    }
+
+    func mountPopoverForTesting(timer: TBTimer) {
+        model = timer
+        popover.delegate = self
+        ensurePopoverController()
+    }
+
     func showPopover(_ sender: AnyObject?) {
+        model?.refreshCalendarIfNeeded()
         guard let button = statusBarItem?.button,
               let anchor = syncAnchorWindow(for: button),
               let anchorView = anchor.contentView else { return }
@@ -325,6 +347,13 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
         popover.performClose(sender)
     }
 
+    func popoverShouldClose(_ popover: NSPopover) -> Bool {
+        if !isProgrammaticClose && popoverSizingContext.hasActiveAlert {
+            return false
+        }
+        return true
+    }
+
     func popoverWillClose(_ notification: Notification) {
         if !isProgrammaticClose && isClosingDueToStatusButtonClick() {
             // Transient popovers close on leftMouseDown before NSStatusBarButton triggers its action.
@@ -340,7 +369,9 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
         stopObservingStatusWindow()
         anchorWindow?.orderOut(nil)
         popoverSizeSyncPending = false
-        popover.contentViewController = nil
+        if !popoverSizingContext.hasActiveModalOrEditor {
+            popover.contentViewController = nil
+        }
     }
 
     @objc func togglePopover(_ sender: AnyObject?) {

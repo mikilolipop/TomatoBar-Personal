@@ -1064,11 +1064,11 @@ do {
           DeleteConfirmation.clearCompletedLooseMessage(count: 4).contains("保留"),
           "batch clear message shows count and history preservation")
 
-    // B1-5: TimerCard / ExpandedTimer primary action disabled consistency under storageError
+    // B1-5: TimerCard / ExpandedTimer / ReminderView disabled consistency under storageError
     check(TimerCard.isPrimaryActionDisabled(phase: .idle, storageError: "磁盘已满"),
           "primary action is disabled on idle when storageError is present")
-    check(TimerCard.isPrimaryActionDisabled(phase: .restFinished, storageError: "磁盘已满"),
-          "primary action is disabled on restFinished when storageError is present")
+    check(!TimerCard.isPrimaryActionDisabled(phase: .restFinished, storageError: "磁盘已满"),
+          "open-reminder action remains enabled on restFinished even when storageError is present")
     check(!TimerCard.isPrimaryActionDisabled(phase: .work, storageError: "磁盘已满"),
           "pause/resume remains enabled during active work even when storageError is present")
     check(!TimerCard.isPrimaryActionDisabled(phase: .rest, storageError: "磁盘已满"),
@@ -1077,6 +1077,12 @@ do {
           "open-reminder action remains enabled on workFinished even when storageError is present")
     check(!TimerCard.isPrimaryActionDisabled(phase: .idle, storageError: nil),
           "primary action is enabled on idle when storageError is nil")
+    check(TBReminder.isSkipRestDisabled(storageError: "磁盘已满") &&
+          TBReminder.isContinueActionDisabled(storageError: "磁盘已满"),
+          "ReminderView skip-rest and continue buttons are disabled under storageError")
+    check(!TBReminder.isSkipRestDisabled(storageError: nil) &&
+          !TBReminder.isContinueActionDisabled(storageError: nil),
+          "ReminderView skip-rest and continue buttons are enabled when storageError is nil")
 
     // B2-1: Popover size clamping and non-inflated fitting height
     check(TBStatusItem.clampedPopoverSize(NSSize(width: 340, height: 480), visibleHeight: 900) == NSSize(width: 340, height: 480),
@@ -1160,6 +1166,11 @@ do {
     finishedTimer.skipRest()
     check(!finishedTimer.isTickerRunning, "skipRest invalidates 1Hz wakeup timer")
     NotificationCenter.default.post(name: .NSCalendarDayChanged, object: nil)
+    NotificationCenter.default.post(name: .NSSystemTimeZoneDidChange, object: nil)
+    let nextDayDate = Date().addingTimeInterval(86_400)
+    finishedTimer.refreshCalendarIfNeeded(at: nextDayDate)
+    check(Calendar.current.isDate(finishedTimer.now, inSameDayAs: nextDayDate),
+          "refreshCalendarIfNeeded advances idle timer now across day rollover")
 
     // B3: FocusHistory caches todaySeconds/todayCount and invalidates only on records or day change
     let todayDir = scratch.appendingPathComponent("b3-today-cache")
@@ -1202,13 +1213,38 @@ do {
     check(tomorrowTotals.seconds == 0 && tomorrowTotals.count == 0,
           "todayTotals recomputes cleanly on calendar day change")
 
-    // B3: TBStatusItem keeps popover contentViewController unmounted before show / after close
+    // B3 + Verifier #18: TBStatusItem lazy mount, modal close guard, and deferred teardown
     let lazyStatusItem = TBStatusItem()
     check(!lazyStatusItem.hasPopoverContentController,
           "TBStatusItem does not eagerly mount TBPopoverView before showPopover")
+    lazyStatusItem.mountPopoverForTesting(timer: todayTimer)
+    check(lazyStatusItem.hasPopoverContentController,
+          "mounting popover creates contentViewController lazily")
     lazyStatusItem.popoverDidClose(Notification(name: NSPopover.didCloseNotification))
     check(!lazyStatusItem.hasPopoverContentController,
-          "popoverDidClose tears down popover contentViewController to stop hidden tick recomputation")
+          "normal popoverDidClose tears down contentViewController to stop hidden tick recomputation")
+
+    // Active alert blocks accidental transient close and retains content until dismissed
+    lazyStatusItem.mountPopoverForTesting(timer: todayTimer)
+    lazyStatusItem.popoverModalContext.hasActiveAlert = true
+    check(!lazyStatusItem.popoverShouldClose(NSPopover()),
+          "popoverShouldClose refuses accidental close while an alert modal is active")
+    lazyStatusItem.popoverDidClose(Notification(name: NSPopover.didCloseNotification))
+    check(lazyStatusItem.hasPopoverContentController,
+          "popoverDidClose retains contentViewController while hasActiveAlert is true")
+    lazyStatusItem.popoverModalContext.hasActiveAlert = false
+    check(!lazyStatusItem.hasPopoverContentController,
+          "clearing hasActiveAlert while closed triggers deferred contentViewController teardown")
+
+    // Active RecordEditor retains content across popoverDidClose until editing finishes
+    lazyStatusItem.mountPopoverForTesting(timer: todayTimer)
+    lazyStatusItem.popoverModalContext.hasActiveEditor = true
+    lazyStatusItem.popoverDidClose(Notification(name: NSPopover.didCloseNotification))
+    check(lazyStatusItem.hasPopoverContentController,
+          "popoverDidClose retains contentViewController while RecordEditor is active")
+    lazyStatusItem.popoverModalContext.hasActiveEditor = false
+    check(!lazyStatusItem.hasPopoverContentController,
+          "clearing hasActiveEditor while closed tears down retained contentViewController")
 }
 
 print("PASS: \(checks) actual TBTimer bridge checks; isolated QA13 IO, no UI interaction")

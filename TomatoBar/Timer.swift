@@ -126,7 +126,7 @@ final class TBTimer: ObservableObject {
     @Published private(set) var storageError: String?
     private let store: FocusStore
     private var ticker: Foundation.Timer?
-    private var dayObserver: NSObjectProtocol?
+    private var calendarObservers: [NSObjectProtocol] = []
     var isTickerRunning: Bool { ticker != nil }
     private var lastSave = Date.distantPast
     // After a failed write the 0.25s tick would otherwise re-attempt persist() four times
@@ -157,19 +157,22 @@ final class TBTimer: ObservableObject {
         KeyboardShortcuts.onKeyUp(for: .startStopTimer) { [weak self] in
             DispatchQueue.main.async { self?.primaryAction() }
         }
-        dayObserver = NotificationCenter.default.addObserver(
-            forName: .NSCalendarDayChanged,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            self?.refreshCalendarDay()
+        for name in [Notification.Name.NSCalendarDayChanged, .NSSystemTimeZoneDidChange] {
+            let token = NotificationCenter.default.addObserver(
+                forName: name,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.refreshCalendarIfNeeded()
+            }
+            calendarObservers.append(token)
         }
         syncTicker()
     }
 
     deinit {
         ticker?.invalidate()
-        if let dayObserver { NotificationCenter.default.removeObserver(dayObserver) }
+        for observer in calendarObservers { NotificationCenter.default.removeObserver(observer) }
     }
 
     private static func clamped(_ value: Int, to range: ClosedRange<Int>) -> Int {
@@ -589,7 +592,7 @@ final class TBTimer: ObservableObject {
         }
     }
 
-    private func refreshCalendarDay(at freshNow: Date = Date()) {
+    func refreshCalendarIfNeeded(at freshNow: Date = Date()) {
         history.updateCalendar(at: freshNow)
         if !Calendar.current.isDate(now, inSameDayAs: freshNow) {
             now = freshNow

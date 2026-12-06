@@ -439,7 +439,6 @@ final class TomyPetController: NSObject, NSWindowDelegate {
     private var displaySleeping = false
     private var isOccluded = false
     private var dragging = false
-    private var isProgrammaticMove = false
     private var menuOpen = false
     private var wasNearPanel = false
     private var isHoveringOpaque = false
@@ -743,15 +742,11 @@ final class TomyPetController: NSObject, NSWindowDelegate {
 
     private func setPanelOriginProgrammatically(_ origin: CGPoint) {
         guard let panel = panel else { return }
-        isProgrammaticMove = true
-        defer { isProgrammaticMove = false }
         panel.setFrameOrigin(origin)
     }
 
     private func setPanelFrameProgrammatically(_ frame: NSRect) {
         guard let panel = panel else { return }
-        isProgrammaticMove = true
-        defer { isProgrammaticMove = false }
         panel.setFrame(frame, display: true)
     }
 
@@ -1381,7 +1376,6 @@ final class TomyPetController: NSObject, NSWindowDelegate {
     func windowDidMove(_ notification: Notification) {
         // Never persist from windowDidMove: TomyPetPanel is borderless/non-movable by AppKit,
         // so moves outside finishDrag()/resetToDefaultCorner() are programmatic or system clamps.
-        _ = isProgrammaticMove
         if hoverPanel?.isVisible == true {
             positionHoverCapsule()
         }

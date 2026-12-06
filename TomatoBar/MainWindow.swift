@@ -1067,7 +1067,7 @@ struct TimerCard: View {
     var onOpenSettings: () -> Void = {}
 
     static func isPrimaryActionDisabled(phase: FocusPhase, storageError: String?) -> Bool {
-        storageError != nil && (phase == .idle || phase == .restFinished)
+        storageError != nil && phase == .idle
     }
 
     var body: some View {

@@ -8,6 +8,9 @@ final class TBReminder {
 
     var isVisible: Bool { panel?.isVisible == true }
 
+    static func isSkipRestDisabled(storageError: String?) -> Bool { storageError != nil }
+    static func isContinueActionDisabled(storageError: String?) -> Bool { storageError != nil }
+
     func show(timer: TBTimer) {
         guard timer.state.needsAttention else { return }
         if panel == nil {
@@ -94,11 +97,13 @@ private struct ReminderView: View {
                         timer.skipRest()
                         if timer.storageError == nil { dismiss() }
                     }
+                    .disabled(TBReminder.isSkipRestDisabled(storageError: timer.storageError))
                 }
                 Button(timer.state.phase == .workFinished ? "开始休息 · \(timer.restMinutes) 分钟" : "开始下一轮") {
                     if timer.state.phase == .workFinished { timer.startRest() } else { timer.startWork() }
                     if !timer.state.needsAttention { dismiss() }
                 }.buttonStyle(.borderedProminent)
+                    .disabled(TBReminder.isContinueActionDisabled(storageError: timer.storageError))
             }
             if let error = timer.storageError {
                 HStack(spacing: 10) {
