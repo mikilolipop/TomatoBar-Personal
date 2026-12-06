@@ -1098,6 +1098,24 @@ do {
     durationCoord.applyMenuIfNeeded(to: durationBtn, selection: 30, presets: presets)
     check(durationCoord.menuBuildCount == 2,
           "WorkDurationMenuButton Coordinator rebuilds menu when selection changes")
+
+    // B2-8: WCAG contrast foreground selection across every Garden palette swatch & uncategorized
+    for entry in Garden.colorPalette + [Garden.mutedPalette] {
+        let bg = Garden.blended(entry.rgb, alpha: 0.85, over: Garden.paperRGB)
+        let darkSelected = Garden.prefersDarkForeground(for: entry.rgb, opacity: 0.85)
+        let chosenRGB = darkSelected ? Garden.inkRGB : Garden.paperRGB
+        let otherRGB = darkSelected ? Garden.paperRGB : Garden.inkRGB
+        let chosenCR = Garden.contrastRatio(bg, chosenRGB)
+        let otherCR = Garden.contrastRatio(bg, otherRGB)
+        check(chosenCR >= otherCR && chosenCR >= 3.5,
+              "swatch \(entry.name) picks higher-contrast foreground (\(chosenCR) vs \(otherCR)) >= 3.5")
+    }
+    check(!Garden.prefersDarkForeground(for: Garden.colorPalette[0].rgb, opacity: 0.85),
+          "dark tomato-red swatch continues to use Garden.paper")
+    check(Garden.prefersDarkForeground(for: Garden.colorPalette[2].rgb, opacity: 0.85),
+          "light warm-yellow swatch switches to Garden.ink for readable contrast")
+    check(Garden.prefersDarkForeground(for: Garden.mutedPalette.rgb, opacity: 0.85),
+          "uncategorized muted swatch uses Garden.ink for higher contrast")
 }
 
 print("PASS: \(checks) actual TBTimer bridge checks; isolated QA13 IO, no UI interaction")

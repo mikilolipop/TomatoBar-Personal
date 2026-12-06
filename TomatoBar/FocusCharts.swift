@@ -5,12 +5,19 @@ enum Garden {
     /// One source of truth for palette names and RGB values. The SwiftUI charts and the
     /// AppKit-backed native menu swatches are derived from the same entries, so they cannot
     /// silently drift to different shades.
+    struct RGB {
+        let red: Double
+        let green: Double
+        let blue: Double
+    }
+
     struct PaletteColor {
         let name: String
         let red: Double
         let green: Double
         let blue: Double
 
+        var rgb: RGB { RGB(red: red, green: green, blue: blue) }
         var color: Color { Color(red: red, green: green, blue: blue) }
         var nsColor: NSColor {
             NSColor(srgbRed: CGFloat(red), green: CGFloat(green), blue: CGFloat(blue), alpha: 1)
@@ -30,9 +37,13 @@ enum Garden {
     static let colors: [Color] = colorPalette.map(\.color)
     static let colorNames: [String] = colorPalette.map(\.name)
 
-    static let paper = Color(red: 0.97, green: 0.94, blue: 0.88)
-    static let ink = Color(red: 0.29, green: 0.20, blue: 0.15)
-    static let muted = Color(red: 0.55, green: 0.47, blue: 0.38)
+    static let paperRGB = RGB(red: 0.97, green: 0.94, blue: 0.88)
+    static let inkRGB = RGB(red: 0.29, green: 0.20, blue: 0.15)
+    static let mutedPalette = PaletteColor(name: "未分类", red: 0.55, green: 0.47, blue: 0.38)
+
+    static let paper = Color(red: paperRGB.red, green: paperRGB.green, blue: paperRGB.blue)
+    static let ink = Color(red: inkRGB.red, green: inkRGB.green, blue: inkRGB.blue)
+    static let muted = mutedPalette.color
     static let red = colorPalette[0].color
     static let line = Color(red: 0.86, green: 0.81, blue: 0.71)
     // Shared surfaces/radii for the main window and menu-bar popover. Keeping these
@@ -93,18 +104,65 @@ enum Garden {
         default: return symbolFallbacks[Int(hashOf(name) % UInt64(symbolFallbacks.count))]
         }
     }
+    static func paletteColor(for name: String, styles: [String: String] = [:]) -> PaletteColor {
+        if let index = FocusState.styleColorIndex(in: styles, forCategory: name),
+           colorPalette.indices.contains(index) {
+            return colorPalette[index]
+        }
+        if name == "未分类" { return mutedPalette }
+        if let index = suggestedCategories.firstIndex(of: name) { return colorPalette[index] }
+        return colorPalette[Int(hashOf(name) % UInt64(colorPalette.count))]
+    }
+
     static func color(_ name: String) -> Color {
-        if name == "未分类" { return muted }
-        if let index = suggestedCategories.firstIndex(of: name) { return colors[index] }
-        return colors[Int(hashOf(name) % UInt64(colors.count))]
+        paletteColor(for: name).color
     }
 
     static func color(_ name: String, styles: [String: String]) -> Color {
-        if let index = FocusState.styleColorIndex(in: styles, forCategory: name),
-           colors.indices.contains(index) {
-            return colors[index]
+        paletteColor(for: name, styles: styles).color
+    }
+
+    private static func linearizeSRGB(_ channel: Double) -> Double {
+        let clamped = min(max(channel, 0), 1)
+        return clamped <= 0.04045 ? clamped / 12.92 : pow((clamped + 0.055) / 1.055, 2.4)
+    }
+
+    static func relativeLuminance(_ rgb: RGB) -> Double {
+        0.2126 * linearizeSRGB(rgb.red)
+            + 0.7152 * linearizeSRGB(rgb.green)
+            + 0.0722 * linearizeSRGB(rgb.blue)
+    }
+
+    static func blended(_ foreground: RGB, alpha: Double, over background: RGB = paperRGB) -> RGB {
+        let a = min(max(alpha, 0), 1)
+        return RGB(
+            red: a * foreground.red + (1 - a) * background.red,
+            green: a * foreground.green + (1 - a) * background.green,
+            blue: a * foreground.blue + (1 - a) * background.blue
+        )
+    }
+
+    static func contrastRatio(_ lhs: RGB, _ rhs: RGB) -> Double {
+        let l1 = relativeLuminance(lhs)
+        let l2 = relativeLuminance(rhs)
+        return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+    }
+
+    static func prefersDarkForeground(for background: RGB, opacity: Double = 0.85) -> Bool {
+        let composite = blended(background, alpha: opacity, over: paperRGB)
+        return contrastRatio(composite, inkRGB) >= contrastRatio(composite, paperRGB)
+    }
+
+    static func foregroundColor(for category: String, styles: [String: String] = [:], opacity: Double = 0.85) -> Color {
+        let bg = paletteColor(for: category, styles: styles).rgb
+        return prefersDarkForeground(for: bg, opacity: opacity) ? ink : paper
+    }
+
+    static func foregroundNSColor(for paletteColor: PaletteColor, opacity: Double = 1.0) -> NSColor {
+        if prefersDarkForeground(for: paletteColor.rgb, opacity: opacity) {
+            return NSColor(srgbRed: CGFloat(inkRGB.red), green: CGFloat(inkRGB.green), blue: CGFloat(inkRGB.blue), alpha: 1)
         }
-        return color(name)
+        return NSColor(srgbRed: CGFloat(paperRGB.red), green: CGFloat(paperRGB.green), blue: CGFloat(paperRGB.blue), alpha: 1)
     }
 }
 
@@ -233,7 +291,7 @@ struct FocusChart: View {
                                             }
                                         }
                                     }
-                                    .foregroundColor(Garden.paper)
+                                    .foregroundColor(Garden.foregroundColor(for: record.category, styles: styles, opacity: 0.85))
                                     .padding(.horizontal, 5)
                                     .frame(width: width, height: 64)
                                     .background(Garden.color(record.category, styles: styles).opacity(0.85))

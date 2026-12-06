@@ -1373,7 +1373,7 @@ struct RecordEditor: View {
             check.lineWidth = 1.7
             check.lineCapStyle = .round
             check.lineJoinStyle = .round
-            NSColor.white.withAlphaComponent(0.96).setStroke()
+            Garden.foregroundNSColor(for: Garden.colorPalette[index], opacity: 1.0).setStroke()
             check.stroke()
         }
 
@@ -1523,7 +1523,7 @@ struct RecordEditor: View {
                             .fill(previewColor.opacity(0.85))
                         Image(systemName: previewSymbol)
                             .font(.system(size: 17, weight: .medium))
-                            .foregroundColor(Garden.paper)
+                            .foregroundColor(Garden.foregroundColor(for: category, styles: localStyles, opacity: 0.85))
                     }
                     .allowsHitTesting(false)
                 }
