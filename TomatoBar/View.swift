@@ -75,12 +75,12 @@ struct GardenPrimaryButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 15, weight: .semibold))
-            .foregroundColor(Garden.paper)
+            .foregroundColor(Garden.onAccent)
             .frame(maxWidth: .infinity, minHeight: 42)
             .padding(.horizontal, 12)
             .background(
                 RoundedRectangle(cornerRadius: Garden.cornerMedium)
-                    .fill(Garden.red.opacity(configuration.isPressed ? 0.84 : 1.0))
+                    .fill(Garden.redFill.opacity(configuration.isPressed ? 0.84 : 1.0))
             )
             .opacity(isEnabled ? 1 : 0.45)
             .scaleEffect(configuration.isPressed ? 0.99 : 1)
@@ -102,7 +102,7 @@ private struct GardenSecondaryButtonStyle: ButtonStyle {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: Garden.cornerMedium)
-                    .stroke(Garden.line.opacity(0.82), lineWidth: 1)
+                    .stroke(Garden.inputBorder, lineWidth: 1)
             )
             .opacity(isEnabled ? 1 : 0.45)
             .scaleEffect(configuration.isPressed ? 0.99 : 1)
@@ -204,6 +204,7 @@ struct TBPopoverView: View {
     @State private var intervalsReturnRoute: PopoverRoute = .focus
     @State private var naturalRouteHeight: CGFloat = 0
     @AppStorage("gentleAnimations") private var animations = true
+    @AppStorage(AppAppearance.defaultsKey) private var appAppearanceRaw = AppAppearance.system.rawValue
     @AppStorage(TomyPetController.showKey) private var showDesktopPet = true
     @AppStorage(TomyPetController.sizeKey) private var tomyPetSize = TomyPetSize.medium.rawValue
     @AppStorage(TomyPetController.lockedKey) private var tomyPetLocked = false
@@ -273,8 +274,7 @@ struct TBPopoverView: View {
         .frame(width: 340)
         .background(Garden.paper)
         .foregroundColor(Garden.ink)
-        .accentColor(Garden.red)
-        .preferredColorScheme(.light)
+        .accentColor(Garden.redFill)
         .onPreferenceChange(PopoverRouteHeightKey.self) { height in
             if abs(naturalRouteHeight - height) > 0.5 {
                 naturalRouteHeight = height
@@ -566,7 +566,7 @@ struct TBPopoverView: View {
                                         .foregroundColor(Garden.ink)
                                         .padding(.horizontal, 4)
                                         .padding(.vertical, 1)
-                                        .background(Garden.line.opacity(0.28))
+                                        .background(Garden.chipMutedBackground)
                                         .cornerRadius(3)
                                 }
                                 if !current.tags.isEmpty {
@@ -687,7 +687,7 @@ struct TBPopoverView: View {
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: Garden.cornerMedium)
-                        .stroke(Garden.line.opacity(0.85), lineWidth: 1)
+                        .stroke(Garden.inputBorder, lineWidth: 1)
                 )
             }
         }
@@ -755,7 +755,7 @@ struct TBPopoverView: View {
                                         .foregroundColor(Garden.muted)
                                         .padding(.horizontal, 4)
                                         .padding(.vertical, 1)
-                                        .background(Garden.surface.opacity(0.85))
+                                        .background(Garden.projectPillBackground)
                                         .cornerRadius(3)
                                 }
                                 Text(todo.title)
@@ -824,7 +824,7 @@ struct TBPopoverView: View {
                     .frame(height: 28)
                     .background(
                         RoundedRectangle(cornerRadius: Garden.cornerSmall)
-                            .fill(Garden.surface.opacity(0.72))
+                            .fill(Garden.popoverNextRowSurface)
                     )
                 }
 
@@ -859,16 +859,16 @@ struct TBPopoverView: View {
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: Garden.cornerSmall)
-                                .stroke(Garden.line.opacity(0.72), lineWidth: 1)
+                                .stroke(Garden.inputBorder, lineWidth: 1)
                         )
                         .focused($isQuickTodoFocused)
                         .onSubmit { addQuickTodo() }
                     Button { addQuickTodo() } label: {
                         Image(systemName: "plus")
                             .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(Garden.paper)
+                            .foregroundColor(Garden.onAccent)
                             .frame(width: 26, height: 26)
-                            .background(Circle().fill(Garden.red))
+                            .background(Circle().fill(Garden.redFill))
                     }
                     .buttonStyle(.plain)
                     .disabled(quickTodoTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -879,7 +879,7 @@ struct TBPopoverView: View {
         .padding(9)
         .background(
             RoundedRectangle(cornerRadius: Garden.cornerMedium)
-                .fill(Garden.line.opacity(0.16))
+                .fill(Garden.popoverNextSurface)
         )
     }
 
@@ -1020,6 +1020,29 @@ struct TBPopoverView: View {
     private var settingsRouteView: some View {
         VStack(alignment: .leading, spacing: 13) {
             secondaryHeader("设置")
+            HStack(spacing: 8) {
+                Text("外观")
+                    .font(.system(size: 13))
+                Spacer()
+                Picker("", selection: Binding(
+                    get: { AppAppearance.fromRaw(appAppearanceRaw) },
+                    set: { next in
+                        appAppearanceRaw = next.rawValue
+                        AppAppearance.apply(next)
+                    }
+                )) {
+                    ForEach(AppAppearance.allCases, id: \.self) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 204)
+                .accessibilityLabel("外观")
+            }
+            .onChange(of: appAppearanceRaw) { raw in
+                AppAppearance.apply(AppAppearance.fromRaw(raw))
+            }
             Button {
                 intervalsReturnRoute = .settings
                 withAnimation(.easeInOut(duration: 0.16)) { route = .intervals }
@@ -1118,6 +1141,7 @@ private struct CategoryMenuButton: NSViewRepresentable {
     let selection: String
     let available: [String]
     let suggestions: [String]
+    var isDark: Bool = false
     let onSelect: (String) -> Void
     @Environment(\.isEnabled) private var isEnabled
 
@@ -1141,8 +1165,13 @@ private struct CategoryMenuButton: NSViewRepresentable {
         button.isEnabled = isEnabled
         button.setAccessibilityLabel("主分类：\(selection)")
         button.toolTip = "每条记录只计入一个主分类"
+        let appearanceChanged = context.coordinator.lastIsDark != isDark
+        context.coordinator.lastIsDark = isDark
         let menu = NSMenu()
         menu.autoenablesItems = false
+        if appearanceChanged || button.menu == nil {
+            menu.appearance = isDark ? NSAppearance(named: .darkAqua) : nil
+        }
         // A pull-down menu reserves its first item for the button's title.
         menu.addItem(NSMenuItem(title: selection, action: nil, keyEquivalent: ""))
         for (heading, categories) in [("已有主分类", available), ("建议分类", suggestions)] where !categories.isEmpty {
@@ -1162,6 +1191,7 @@ private struct CategoryMenuButton: NSViewRepresentable {
 
     final class Coordinator: NSObject {
         var onSelect: (String) -> Void
+        var lastIsDark: Bool?
         init(onSelect: @escaping (String) -> Void) { self.onSelect = onSelect }
         @objc func selectCategory(_ sender: NSPopUpButton) {
             guard let category = sender.selectedItem?.representedObject as? String else { return }
@@ -1204,7 +1234,7 @@ struct WorkDurationPickerPill: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius)
-                    .stroke(Garden.line.opacity(0.85), lineWidth: 1)
+                    .stroke(Garden.inputBorder, lineWidth: 1)
             )
             .allowsHitTesting(false)
             .accessibilityHidden(true)
@@ -1324,6 +1354,8 @@ struct RecordEditor: View {
     @State private var localStyles: [String: String]
     @State private var error: String?
     @State private var confirmDelete = false
+    @Environment(\.colorScheme) private var colorScheme
+    private var isDark: Bool { colorScheme == .dark }
 
     init(record: FocusRecord, availableCategories: [String], styles: [String: String],
          onCancel: @escaping () -> Void,
@@ -1371,7 +1403,7 @@ struct RecordEditor: View {
 
     /// macOS Menu can suppress/tint SF Symbols in menu-item labels. Draw the palette chip
     /// as a non-template NSImage so every Garden colour remains visible in the native menu.
-    private func colorSwatchImage(index: Int, selected: Bool) -> NSImage {
+    private func colorSwatchImage(index: Int, selected: Bool, isDark: Bool) -> NSImage {
         let size = NSSize(width: 14, height: 14)
         let image = NSImage(size: size)
         image.lockFocus()
@@ -1384,9 +1416,12 @@ struct RecordEditor: View {
 
         let rect = NSRect(x: 1, y: 1, width: 12, height: 12)
         let chip = NSBezierPath(roundedRect: rect, xRadius: 3, yRadius: 3)
-        Garden.colorPalette[index].nsColor.setFill()
+        Garden.colorPalette[index].nsColor(isDark: isDark).setFill()
         chip.fill()
-        NSColor.black.withAlphaComponent(0.14).setStroke()
+        let swatchAppearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+        swatchAppearance?.performAsCurrentDrawingAppearance {
+            Garden.swatchStrokeNSColor.setStroke()
+        }
         chip.lineWidth = 0.7
         chip.stroke()
 
@@ -1398,7 +1433,7 @@ struct RecordEditor: View {
             check.lineWidth = 1.7
             check.lineCapStyle = .round
             check.lineJoinStyle = .round
-            Garden.foregroundNSColor(for: Garden.colorPalette[index], opacity: 1.0).setStroke()
+            Garden.foregroundNSColor(for: Garden.colorPalette[index], opacity: 1.0, isDark: isDark).setStroke()
             check.stroke()
         }
 
@@ -1452,10 +1487,10 @@ struct RecordEditor: View {
                     otherTagsSection
                 }.padding(.bottom, 2)
             }
-            if let error = error { Text(error).font(.caption).foregroundColor(.red) }
+            if let error = error { Text(error).font(.caption).foregroundColor(Garden.red) }
             HStack(spacing: 8) {
                 Button("删除记录", role: .destructive) { confirmDelete = true }
-                    .foregroundColor(.red).accessibilityLabel("删除记录：\(record.name)")
+                    .foregroundColor(Garden.red).accessibilityLabel("删除记录：\(record.name)")
                 Spacer()
                 Button("取消", action: onCancel).keyboardShortcut(.cancelAction)
                 Button("保存") {
@@ -1465,7 +1500,7 @@ struct RecordEditor: View {
                     .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
-        .foregroundColor(Garden.ink).accentColor(Garden.red).preferredColorScheme(.light)
+        .foregroundColor(Garden.ink).accentColor(Garden.redFill)
         // role: .destructive keeps macOS from making the delete the default button, and
         // .cancelAction binds Escape to cancelling, so the safe action is the default one.
         .alert("删除这段专注记录？", isPresented: $confirmDelete) {
@@ -1518,12 +1553,13 @@ struct RecordEditor: View {
                                 Label {
                                     Text(label)
                                 } icon: {
-                                    Image(nsImage: colorSwatchImage(index: index, selected: currentColorIndex == index))
+                                    Image(nsImage: colorSwatchImage(index: index, selected: currentColorIndex == index, isDark: isDark))
                                 }
                                 .labelStyle(.titleAndIcon)
                             }
                         }
                     }
+                    .id("color-menu-\(isDark)")
                     if hasStyleOverride {
                         Divider()
                         Button("恢复全部自动") {
@@ -1548,7 +1584,7 @@ struct RecordEditor: View {
                             .fill(previewColor.opacity(0.85))
                         Image(systemName: previewSymbol)
                             .font(.system(size: 17, weight: .medium))
-                            .foregroundColor(Garden.foregroundColor(for: category, styles: localStyles, opacity: 0.85))
+                            .foregroundColor(Garden.foregroundColor(for: category, styles: localStyles, opacity: 0.85, isDark: isDark))
                     }
                     .allowsHitTesting(false)
                 }
@@ -1557,7 +1593,7 @@ struct RecordEditor: View {
                 .disabled(category == "未分类")
 
                 CategoryMenuButton(selection: category, available: availableCategories,
-                                   suggestions: unusedSuggestions, onSelect: setCategory)
+                                   suggestions: unusedSuggestions, isDark: isDark, onSelect: setCategory)
                 .frame(width: 170, height: 34)
                 .overlay {
                     HStack(spacing: 6) {
@@ -1568,7 +1604,7 @@ struct RecordEditor: View {
                     .foregroundColor(Garden.ink)
                     .padding(.horizontal, 9)
                     .frame(height: 34)
-                    .background(RoundedRectangle(cornerRadius: 7).fill(Garden.line.opacity(0.22)))
+                    .background(RoundedRectangle(cornerRadius: 7).fill(Garden.chipMutedBackground))
                     .allowsHitTesting(false).accessibilityHidden(true)
                 }
                 .help("每条记录只计入一个主分类")

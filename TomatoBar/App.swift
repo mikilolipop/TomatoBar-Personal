@@ -41,13 +41,33 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
     private var suppressNextStatusButtonToggle = false
     private var isProgrammaticClose = false
     private var lastAppliedStatus: (icon: StatusIcon, title: String?, paused: Bool, toolTip: String)?
+    private(set) var lastAppliedAppearance: AppAppearance?
+    private var defaultsObserver: NSObjectProtocol?
 
     deinit {
         stopObservingStatusWindow()
+        if let observer = defaultsObserver {
+            NotificationCenter.default.removeObserver(observer)
+            defaultsObserver = nil
+        }
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         petController?.shutdown()
         anchorWindow?.orderOut(nil)
         anchorWindow?.close()
+    }
+
+    @discardableResult
+    func applyAppearanceIfNeeded(defaults: UserDefaults = .standard, app: NSApplication? = NSApp) -> Bool {
+        let next = AppAppearance.current(in: defaults)
+        guard next != lastAppliedAppearance else { return false }
+        lastAppliedAppearance = next
+        AppAppearance.apply(next, to: app)
+        mainWindow?.backgroundColor = Garden.paperNSColor
+        mainWindow?.invalidateShadow()
+        popover.contentViewController?.view.needsDisplay = true
+        reminder.refreshAppearance()
+        petController?.refreshAppearance()
+        return true
     }
 
     func applicationWillFinishLaunching(_: Notification) {
@@ -56,6 +76,7 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
     func applicationDidFinishLaunching(_: Notification) {
         launchContext.observe(NSAppleEventManager.shared().currentAppleEvent)
         Self.shared = self
+        applyAppearanceIfNeeded()
         LaunchAtLogin.migrateIfNeeded()
         model = TBTimer()
         let pet = TomyPetController(timer: model)
@@ -64,6 +85,13 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
         popover.behavior = .transient
         popover.animates = false
         popover.delegate = self
+        defaultsObserver = NotificationCenter.default.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: UserDefaults.standard,
+            queue: .main
+        ) { [weak self] _ in
+            self?.applyAppearanceIfNeeded()
+        }
         statusBarItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusBarItem?.button?.imagePosition = .imageLeft
         statusBarItem?.button?.target = self
@@ -118,7 +146,7 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
                 styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
             window.title = "TomatoBar · 专注时光"
             window.titlebarAppearsTransparent = true
-            window.backgroundColor = NSColor(Garden.paper)
+            window.backgroundColor = Garden.paperNSColor
             window.isReleasedWhenClosed = false
             window.delegate = self
             let hosting = NSHostingController(rootView: MainWindowView(timer: model, history: model.history))

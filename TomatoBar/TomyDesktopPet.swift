@@ -389,7 +389,7 @@ struct TomyHoverCapsuleView: View {
         .fixedSize()
         .background(
             RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(Garden.paper.opacity(0.95))
+                .fill(Garden.hoverCapsuleSurface)
         )
         .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
         .overlay(
@@ -556,6 +556,12 @@ final class TomyPetController: NSObject, NSWindowDelegate {
         hoverPanel = nil
         cancellables.removeAll()
         if Self.shared === self { Self.shared = nil }
+    }
+
+    func refreshAppearance() {
+        hoverPanel?.invalidateShadow()
+        hoverPanel?.contentViewController?.view.needsDisplay = true
+        canvasView?.needsDisplay = true
     }
 
     // MARK: - Visibility, Sizing & Positioning

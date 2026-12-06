@@ -69,6 +69,11 @@ final class TBReminder {
         stateCancellable = nil
         panel?.orderOut(nil)
     }
+
+    func refreshAppearance() {
+        panel?.invalidateShadow()
+        panel?.contentView?.needsDisplay = true
+    }
 }
 
 private struct ReminderView: View {
@@ -107,12 +112,11 @@ private struct ReminderView: View {
             }
             if let error = timer.storageError {
                 HStack(spacing: 10) {
-                    Text(error).font(.caption).foregroundColor(.red)
+                    Text(error).font(.caption).foregroundColor(Garden.red)
                     Button(timer.storageRetryTitle) { timer.retryStorage() }.font(.caption)
                 }
             }
         }.padding(30).frame(width: 420)
-            .background(Garden.paper).foregroundColor(Garden.ink).accentColor(Garden.red)
-            .preferredColorScheme(.light)
+            .background(Garden.paper).foregroundColor(Garden.ink).accentColor(Garden.redFill)
     }
 }

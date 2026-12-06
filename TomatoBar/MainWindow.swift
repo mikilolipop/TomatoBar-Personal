@@ -63,22 +63,22 @@ struct MainWindowView: View {
                                 .frame(maxHeight: .infinity, alignment: .topLeading)
                                 .background(
                                     RoundedRectangle(cornerRadius: Garden.cornerLarge)
-                                        .fill(Garden.surface.opacity(0.36))
+                                        .fill(Garden.cardSurface)
                                 )
                                 .overlay(
                                     RoundedRectangle(cornerRadius: Garden.cornerLarge)
-                                        .stroke(Garden.line.opacity(0.34), lineWidth: 1)
+                                        .stroke(Garden.cardBorder, lineWidth: 1)
                                 )
                             FocusChart(summary: filtered, styles: timer.state.categoryStyles, activity: timer.windowActivity, period: period, onDay: { date = $0; period = .day }, onRecord: { editing = $0 })
                                 .padding(16)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                                 .background(
                                     RoundedRectangle(cornerRadius: Garden.cornerLarge)
-                                        .fill(Garden.surface.opacity(0.36))
+                                        .fill(Garden.cardSurface)
                                 )
                                 .overlay(
                                     RoundedRectangle(cornerRadius: Garden.cornerLarge)
-                                        .stroke(Garden.line.opacity(0.34), lineWidth: 1)
+                                        .stroke(Garden.cardBorder, lineWidth: 1)
                                 )
                         }
                         .frame(height: overviewPanelHeight(for: geometry.size.height))
@@ -102,11 +102,11 @@ struct MainWindowView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                         .background(
                             RoundedRectangle(cornerRadius: Garden.cornerLarge)
-                                .fill(Garden.surface.opacity(0.30))
+                                .fill(Garden.cardSurfaceLower)
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: Garden.cornerLarge)
-                                .stroke(Garden.line.opacity(0.34), lineWidth: 1)
+                                .stroke(Garden.cardBorder, lineWidth: 1)
                         )
                     } else {
                         overviewLowerSection(sidebarWidth: sidebarWidth(for: geometry.size.width))
@@ -119,8 +119,7 @@ struct MainWindowView: View {
                     .padding(.top, 10)
                     .padding(.bottom, 14)
             }
-        }.background(Garden.paper).foregroundColor(Garden.ink).accentColor(Garden.red)
-            .preferredColorScheme(.light)
+        }.background(Garden.paper).foregroundColor(Garden.ink).accentColor(Garden.redFill)
             .sheet(item: $editing) { record in
                 RecordEditor(record: record, availableCategories: timer.state.allCategories,
                     styles: timer.state.categoryStyles, onCancel: { editing = nil },
@@ -287,11 +286,11 @@ struct MainWindowView: View {
                     Button { period = option } label: {
                         Text(option.rawValue).font(.system(size: 15, weight: .medium))
                             .frame(width: 46, height: 30)
-                            .foregroundColor(period == option ? Garden.paper : Garden.ink)
-                            .background(period == option ? Garden.red : .clear).cornerRadius(7)
+                            .foregroundColor(period == option ? Garden.onAccent : Garden.ink)
+                            .background(period == option ? Garden.redFill : .clear).cornerRadius(7)
                     }.buttonStyle(.plain).accessibilityLabel("\(option.rawValue)视图")
                 }
-            }.padding(3).background(Garden.line.opacity(0.3)).cornerRadius(9)
+            }.padding(3).background(Garden.pillTrack).cornerRadius(9)
         }
     }
     private var dateTitle: String {
@@ -331,7 +330,7 @@ struct MainWindowView: View {
                                 Spacer()
                                 Text(focusDuration(category.seconds)).foregroundColor(Garden.muted)
                             }.font(.system(size: 13)).padding(.vertical, 2)
-                                .background(isSelected(category.name) ? Garden.line.opacity(0.4) : .clear)
+                                .background(isSelected(category.name) ? Garden.chipMutedBackground : .clear)
                         }.buttonStyle(.plain)
                             .accessibilityLabel("筛选主分类：\(category.name)，\(focusDuration(category.seconds))")
                             .accessibilityValue(isSelected(category.name) ? "已选中" : "未选中")
@@ -358,11 +357,11 @@ struct MainWindowView: View {
                 .frame(maxHeight: .infinity, alignment: .top)
                 .background(
                     RoundedRectangle(cornerRadius: Garden.cornerLarge)
-                        .fill(Garden.surface.opacity(0.30))
+                        .fill(Garden.cardSurfaceLower)
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: Garden.cornerLarge)
-                        .stroke(Garden.line.opacity(0.34), lineWidth: 1)
+                        .stroke(Garden.cardBorder, lineWidth: 1)
                 )
             VStack(alignment: .leading, spacing: 10) {
                 let rows = visibleRecords
@@ -373,11 +372,11 @@ struct MainWindowView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .background(
                 RoundedRectangle(cornerRadius: Garden.cornerLarge)
-                    .fill(Garden.surface.opacity(0.30))
+                    .fill(Garden.cardSurfaceLower)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: Garden.cornerLarge)
-                    .stroke(Garden.line.opacity(0.34), lineWidth: 1)
+                    .stroke(Garden.cardBorder, lineWidth: 1)
             )
         }
         .frame(maxHeight: .infinity)
@@ -423,15 +422,15 @@ struct MainWindowView: View {
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: Garden.cornerSmall)
-                            .stroke(Garden.line.opacity(0.82), lineWidth: 1)
+                            .stroke(Garden.inputBorder, lineWidth: 1)
                     )
                     .onSubmit { addTodo() }
                 Button { addTodo() } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 12, weight: .semibold))
                         .frame(width: 30, height: 30)
-                        .foregroundColor(Garden.paper)
-                        .background(Circle().fill(Garden.red))
+                        .foregroundColor(Garden.onAccent)
+                        .background(Circle().fill(Garden.redFill))
                 }
                 .buttonStyle(.plain)
                 .disabled(newTodoTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -557,7 +556,7 @@ struct MainWindowView: View {
                         .foregroundColor(Garden.muted)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
-                        .background(Garden.line.opacity(0.4))
+                        .background(Garden.chipMutedBackground)
                         .cornerRadius(3)
                 }
 
@@ -616,7 +615,7 @@ struct MainWindowView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
-            .background(Garden.surface.opacity(0.55))
+            .background(Garden.projectHeaderSurface)
             .cornerRadius(Garden.cornerSmall)
 
             if !isCollapsed {
@@ -673,11 +672,11 @@ struct MainWindowView: View {
         .padding(4)
         .background(
             RoundedRectangle(cornerRadius: Garden.cornerMedium)
-                .fill(Garden.surface.opacity(0.24))
+                .fill(Garden.projectBodySurface)
         )
         .overlay(
             RoundedRectangle(cornerRadius: Garden.cornerMedium)
-                .stroke(isDropTarget ? Garden.red.opacity(0.55) : Garden.line.opacity(0.40), lineWidth: isDropTarget ? 1.5 : 1)
+                .stroke(isDropTarget ? Garden.red.opacity(0.55) : Garden.projectBorder, lineWidth: isDropTarget ? 1.5 : 1)
         )
         .onDrop(of: [UTType.text], isTargeted: projectDropBinding(for: project.id)) { providers in
             handleTodoDrop(providers: providers, targetProjectID: project.id, before: nil)
@@ -725,7 +724,7 @@ struct MainWindowView: View {
                         .foregroundColor(Garden.muted)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
-                        .background(Garden.line.opacity(0.4))
+                        .background(Garden.chipMutedBackground)
                         .cornerRadius(3)
 
                     Spacer()
@@ -759,11 +758,11 @@ struct MainWindowView: View {
             .padding(4)
             .background(
                 RoundedRectangle(cornerRadius: Garden.cornerMedium)
-                    .fill(Garden.surface.opacity(0.15))
+                    .fill(Garden.looseBodySurface)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: Garden.cornerMedium)
-                    .stroke(isDropTargetLoose ? Garden.red.opacity(0.55) : Garden.line.opacity(0.30), lineWidth: isDropTargetLoose ? 1.5 : 1)
+                    .stroke(isDropTargetLoose ? Garden.red.opacity(0.55) : Garden.looseBorder, lineWidth: isDropTargetLoose ? 1.5 : 1)
             )
             .onDrop(of: [UTType.text], isTargeted: $isDropTargetLoose) { providers in
                 handleTodoDrop(providers: providers, targetProjectID: nil, before: nil)
@@ -1087,7 +1086,7 @@ struct TimerCard: View {
                                             .foregroundColor(Garden.ink)
                                             .padding(.horizontal, 4)
                                             .padding(.vertical, 1)
-                                            .background(Garden.surface.opacity(0.9))
+                                            .background(Garden.projectPillBackground)
                                             .cornerRadius(3)
                                     }
                                     Text("当前任务")
@@ -1222,7 +1221,7 @@ struct TimerCard: View {
             }
             if let error = timer.storageError {
                 HStack(spacing: 10) {
-                    Text(error).font(.caption).foregroundColor(.red)
+                    Text(error).font(.caption).foregroundColor(Garden.red)
                     Button(timer.storageRetryTitle) { timer.retryStorage() }
                     Button("打开记录文件夹") { timer.openRecordsFolder() }
                 }
@@ -1310,7 +1309,7 @@ struct ExpandedTimer: View {
                 VStack(spacing: 8) {
                     Text(error)
                         .font(.caption)
-                        .foregroundColor(.red)
+                        .foregroundColor(Garden.red)
                         .multilineTextAlignment(.center)
                     HStack(spacing: 10) {
                         Button(timer.storageRetryTitle) { timer.retryStorage() }
@@ -1323,7 +1322,7 @@ struct ExpandedTimer: View {
         // Height follows the content: a fixed frame smaller than the work-state stack
         // clipped the caption against the sheet edge on both earlier attempts.
         }.padding(28).frame(width: 540)
-            .background(Garden.paper).foregroundColor(Garden.ink).accentColor(Garden.red)
+            .background(Garden.paper).foregroundColor(Garden.ink).accentColor(Garden.redFill)
             .alert("取消这段专注？", isPresented: $showCancelConfirm) {
                 Button("继续专注", role: .cancel) { if !cancelWasPaused { timer.togglePause() } }.keyboardShortcut(.cancelAction)
                 Button("放弃这段", role: .destructive) { timer.cancel() }
@@ -1335,6 +1334,7 @@ struct MainSettings: View {
     @ObservedObject var timer: TBTimer
     let close: () -> Void
     @AppStorage("gentleAnimations") private var animations = true
+    @AppStorage(AppAppearance.defaultsKey) private var appAppearanceRaw = AppAppearance.system.rawValue
     @AppStorage(TomyPetController.showKey) private var showDesktopPet = true
     @AppStorage(TomyPetController.sizeKey) private var tomyPetSize = TomyPetSize.medium.rawValue
     @AppStorage(TomyPetController.lockedKey) private var tomyPetLocked = false
@@ -1361,6 +1361,29 @@ struct MainSettings: View {
             GardenNumberInputRow(title: "短休息", value: $timer.shortRestIntervalLength, range: 1...60, unit: "分钟")
             GardenNumberInputRow(title: "长休息", value: $timer.longRestIntervalLength, range: 1...60, unit: "分钟")
             GardenNumberInputRow(title: "每组", value: $timer.workIntervalsInSet, range: 1...10, unit: "个番茄")
+            Divider()
+            HStack(spacing: 10) {
+                Text("外观").font(.system(size: 13))
+                Spacer()
+                Picker("", selection: Binding(
+                    get: { AppAppearance.fromRaw(appAppearanceRaw) },
+                    set: { next in
+                        appAppearanceRaw = next.rawValue
+                        AppAppearance.apply(next)
+                    }
+                )) {
+                    ForEach(AppAppearance.allCases, id: \.self) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 220)
+                .accessibilityLabel("外观")
+            }
+            .onChange(of: appAppearanceRaw) { raw in
+                AppAppearance.apply(AppAppearance.fromRaw(raw))
+            }
             Divider()
             Toggle("桌面伴侣 · 番茄仔 Tomy", isOn: $showDesktopPet)
             if showDesktopPet {
@@ -1401,7 +1424,7 @@ struct MainSettings: View {
                     .contentShape(Rectangle())
                     .onTapGesture { registerEasterEggTap() }
             }
-        }.padding(28).frame(width: 460).background(Garden.paper).foregroundColor(Garden.ink).accentColor(Garden.red)
+        }.padding(28).frame(width: 460).background(Garden.paper).foregroundColor(Garden.ink).accentColor(Garden.redFill)
     }
 }
 
@@ -1544,7 +1567,7 @@ struct TodoRowView: View {
         .frame(height: 32)
         .background(
             RoundedRectangle(cornerRadius: Garden.cornerSmall)
-                .fill(isCurrent ? Garden.red.opacity(0.10) : (isHovered ? Garden.line.opacity(0.20) : Color.clear))
+                .fill(isCurrent ? Garden.red.opacity(0.10) : (isHovered ? Garden.rowHover : Color.clear))
         )
         .contentShape(Rectangle())
         .onHover { hovering in
@@ -1716,14 +1739,14 @@ struct ProjectFormSheet: View {
                                 } label: {
                                     Text("#\(tag)")
                                         .font(.caption2)
-                                        .foregroundColor(selected ? Garden.paper : Garden.muted)
+                                        .foregroundColor(selected ? Garden.onAccent : Garden.muted)
                                         .padding(.horizontal, 8)
                                         .padding(.vertical, 3)
                                         .background(
-                                            Capsule().fill(selected ? Garden.red : Garden.surface)
+                                            Capsule().fill(selected ? Garden.redFill : Garden.surface)
                                         )
                                         .overlay(
-                                            Capsule().stroke(selected ? Garden.red : Garden.line, lineWidth: 1)
+                                            Capsule().stroke(selected ? Garden.redFill : Garden.line, lineWidth: 1)
                                         )
                                 }
                                 .buttonStyle(.plain)
@@ -1747,6 +1770,8 @@ struct ProjectFormSheet: View {
         .padding(24)
         .frame(width: 440)
         .background(Garden.paper)
+        .foregroundColor(Garden.ink)
+        .accentColor(Garden.redFill)
         .onAppear {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                 isFocused = true
