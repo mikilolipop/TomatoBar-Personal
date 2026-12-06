@@ -1466,18 +1466,43 @@ struct TodoRowView: View {
     }
 }
 
-struct NewProjectSheet: View {
+struct ProjectFormSheet: View {
+    let title: String
+    let submitTitle: String
     let suggestedTags: [String]
     let onSave: (String, [String]) -> Void
     let onCancel: () -> Void
-    @State private var name: String = ""
+
+    @State private var name: String
+    @State private var tags: [String]
     @State private var tagInput: String = ""
     @SwiftUI.FocusState private var isFocused: Bool
+
+    init(title: String, submitTitle: String, initialName: String = "", initialTags: [String] = [],
+         suggestedTags: [String] = [], onSave: @escaping (String, [String]) -> Void, onCancel: @escaping () -> Void) {
+        self.title = title
+        self.submitTitle = submitTitle
+        self.suggestedTags = suggestedTags
+        self.onSave = onSave
+        self.onCancel = onCancel
+        _name = State(initialValue: initialName)
+        _tags = State(initialValue: FocusRecord.normalizedTags(initialTags))
+    }
+
+    static func parseTagTokens(_ raw: String) -> [String] {
+        let separators = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ",，、#"))
+        let parts = raw.components(separatedBy: separators).filter { !$0.isEmpty }
+        return FocusRecord.normalizedTags(parts)
+    }
+
+    static func mergedTags(_ existing: [String], pendingInput: String) -> [String] {
+        FocusRecord.normalizedTags(existing + parseTagTokens(pendingInput))
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Text("新建大任务")
+                Text(title)
                     .font(.system(size: 16, weight: .semibold))
                 Spacer()
             }
@@ -1499,47 +1524,87 @@ struct NewProjectSheet: View {
                     .onSubmit { commit() }
             }
 
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("分类标签")
                         .font(.caption)
                         .foregroundColor(Garden.muted)
                     Spacer()
-                    if !tagInput.isEmpty {
-                        Button("清除") { tagInput = "" }
-                            .font(.caption2)
-                            .buttonStyle(.plain)
-                            .foregroundColor(Garden.muted)
+                    if !tags.isEmpty || !tagInput.isEmpty {
+                        Button("清除") {
+                            tags = []
+                            tagInput = ""
+                        }
+                        .font(.caption2)
+                        .buttonStyle(.plain)
+                        .foregroundColor(Garden.muted)
                     }
                 }
-                TextField("分类标签（可选）", text: $tagInput)
-                    .textFieldStyle(.plain)
-                    .padding(.horizontal, 10)
-                    .frame(height: 34)
-                    .background(Garden.surface)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: Garden.cornerSmall)
-                            .stroke(Garden.line, lineWidth: 1)
-                    )
-                    .onSubmit { commit() }
+
+                if !tags.isEmpty {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 6)], alignment: .leading, spacing: 6) {
+                        ForEach(tags, id: \.self) { tag in
+                            HStack(spacing: 4) {
+                                Text("#\(tag)")
+                                    .lineLimit(1)
+                                    .help(tag)
+                                Spacer(minLength: 0)
+                                Button {
+                                    tags.removeAll { FocusRecord.sameTag($0, tag) }
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("移除标签：\(tag)")
+                            }
+                            .font(.caption2)
+                            .foregroundColor(Garden.ink)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(Garden.red.opacity(0.12)))
+                        }
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    TextField("添加标签（空格、逗号或 # 分隔）", text: $tagInput)
+                        .textFieldStyle(.plain)
+                        .padding(.horizontal, 10)
+                        .frame(height: 34)
+                        .background(Garden.surface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: Garden.cornerSmall)
+                                .stroke(Garden.line, lineWidth: 1)
+                        )
+                        .onSubmit {
+                            if Self.parseTagTokens(tagInput).isEmpty {
+                                commit()
+                            } else {
+                                commitTagInput()
+                            }
+                        }
+                    Button("添加") { commitTagInput() }
+                        .disabled(Self.parseTagTokens(tagInput).isEmpty)
+                }
 
                 if !suggestedTags.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             ForEach(Array(suggestedTags.prefix(8)), id: \.self) { tag in
+                                let selected = tags.contains { FocusRecord.sameTag($0, tag) }
                                 Button {
-                                    tagInput = tag
+                                    tags = FocusRecord.togglingTag(tag, in: tags)
                                 } label: {
                                     Text("#\(tag)")
                                         .font(.caption2)
-                                        .foregroundColor(tagInput == tag ? Garden.paper : Garden.muted)
+                                        .foregroundColor(selected ? Garden.paper : Garden.muted)
                                         .padding(.horizontal, 8)
                                         .padding(.vertical, 3)
                                         .background(
-                                            Capsule().fill(tagInput == tag ? Garden.red : Garden.surface)
+                                            Capsule().fill(selected ? Garden.red : Garden.surface)
                                         )
                                         .overlay(
-                                            Capsule().stroke(tagInput == tag ? Garden.red : Garden.line, lineWidth: 1)
+                                            Capsule().stroke(selected ? Garden.red : Garden.line, lineWidth: 1)
                                         )
                                 }
                                 .buttonStyle(.plain)
@@ -1554,7 +1619,7 @@ struct NewProjectSheet: View {
                 Spacer()
                 Button("取消", action: onCancel)
                     .keyboardShortcut(.cancelAction)
-                Button("创建大任务") { commit() }
+                Button(submitTitle) { commit() }
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(GardenPrimaryButtonStyle())
                     .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -1570,12 +1635,31 @@ struct NewProjectSheet: View {
         }
     }
 
+    private func commitTagInput() {
+        tags = Self.mergedTags(tags, pendingInput: tagInput)
+        tagInput = ""
+    }
+
     private func commit() {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let cleanTag = tagInput.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "#"))
-        let tags = cleanTag.isEmpty ? [] : [cleanTag]
-        onSave(trimmed, tags)
+        onSave(trimmed, Self.mergedTags(tags, pendingInput: tagInput))
+    }
+}
+
+struct NewProjectSheet: View {
+    let suggestedTags: [String]
+    let onSave: (String, [String]) -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        ProjectFormSheet(
+            title: "新建大任务",
+            submitTitle: "创建大任务",
+            suggestedTags: suggestedTags,
+            onSave: onSave,
+            onCancel: onCancel
+        )
     }
 }
 
@@ -1584,120 +1668,24 @@ struct EditProjectSheet: View {
     let suggestedTags: [String]
     let onSave: (String, [String]) -> Void
     let onCancel: () -> Void
-    @State private var name: String = ""
-    @State private var tagInput: String = ""
-    @SwiftUI.FocusState private var isFocused: Bool
 
     init(project: FocusProject, suggestedTags: [String] = [], onSave: @escaping (String, [String]) -> Void, onCancel: @escaping () -> Void) {
         self.project = project
         self.suggestedTags = suggestedTags
         self.onSave = onSave
         self.onCancel = onCancel
-        _name = State(initialValue: project.name)
-        _tagInput = State(initialValue: project.tags.first ?? "")
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                Text("编辑大任务")
-                    .font(.system(size: 16, weight: .semibold))
-                Spacer()
-            }
-            VStack(alignment: .leading, spacing: 6) {
-                Text("大任务名称")
-                    .font(.caption)
-                    .foregroundColor(Garden.muted)
-                TextField("大任务名称", text: $name)
-                    .textFieldStyle(.plain)
-                    .padding(.horizontal, 10)
-                    .frame(height: 34)
-                    .background(Garden.surface)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: Garden.cornerSmall)
-                            .stroke(Garden.line, lineWidth: 1)
-                    )
-                    .focused($isFocused)
-                    .onSubmit { commit() }
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("分类标签")
-                        .font(.caption)
-                        .foregroundColor(Garden.muted)
-                    Spacer()
-                    if !tagInput.isEmpty {
-                        Button("清除") { tagInput = "" }
-                            .font(.caption2)
-                            .buttonStyle(.plain)
-                            .foregroundColor(Garden.muted)
-                    }
-                }
-                TextField("分类标签（可选）", text: $tagInput)
-                    .textFieldStyle(.plain)
-                    .padding(.horizontal, 10)
-                    .frame(height: 34)
-                    .background(Garden.surface)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: Garden.cornerSmall)
-                            .stroke(Garden.line, lineWidth: 1)
-                    )
-                    .onSubmit { commit() }
-
-                if !suggestedTags.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(Array(suggestedTags.prefix(8)), id: \.self) { tag in
-                                Button {
-                                    tagInput = tag
-                                } label: {
-                                    Text("#\(tag)")
-                                        .font(.caption2)
-                                        .foregroundColor(tagInput == tag ? Garden.paper : Garden.muted)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 3)
-                                        .background(
-                                            Capsule().fill(tagInput == tag ? Garden.red : Garden.surface)
-                                        )
-                                        .overlay(
-                                            Capsule().stroke(tagInput == tag ? Garden.red : Garden.line, lineWidth: 1)
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(.vertical, 2)
-                    }
-                }
-            }
-
-            HStack {
-                Spacer()
-                Button("取消", action: onCancel)
-                    .keyboardShortcut(.cancelAction)
-                Button("保存修改") { commit() }
-                    .keyboardShortcut(.defaultAction)
-                    .buttonStyle(GardenPrimaryButtonStyle())
-                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }
-        .padding(24)
-        .frame(width: 440)
-        .background(Garden.paper)
-        .onAppear {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                isFocused = true
-            }
-        }
-    }
-
-    private func commit() {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let cleanTag = tagInput.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "#"))
-        let tags = cleanTag.isEmpty ? [] : [cleanTag]
-        onSave(trimmed, tags)
+        ProjectFormSheet(
+            title: "编辑大任务",
+            submitTitle: "保存修改",
+            initialName: project.name,
+            initialTags: project.tags,
+            suggestedTags: suggestedTags,
+            onSave: onSave,
+            onCancel: onCancel
+        )
     }
 }
 

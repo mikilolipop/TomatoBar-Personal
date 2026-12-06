@@ -988,6 +988,29 @@ do {
     continueTimer.cancel()
 }
 
+// MARK: - Phase 0.5B UI Regression Tests
+
+do {
+    // B1-3: ProjectFormSheet multi-tag parsing, merging, and preservation across name-only edits
+    check(ProjectFormSheet.parseTagTokens("#数学 #考研, 重点，数学 #") == ["数学", "考研", "重点"],
+          "ProjectFormSheet parses space, comma, Chinese comma, and # tokens while deduping")
+    check(ProjectFormSheet.mergedTags(["数学", "考研"], pendingInput: "") == ["数学", "考研"],
+          "mergedTags preserves all existing project tags when pending input is empty")
+    check(ProjectFormSheet.mergedTags(["数学", "考研"], pendingInput: "#冲刺, 数学") == ["数学", "考研", "冲刺"],
+          "mergedTags appends parsed tokens without dropping existing 2nd+ tags")
+
+    let projStore = FocusStore(url: scratch.appendingPathComponent("b1-3-project-tags/sessions.json"))
+    try projStore.save(FocusState())
+    let projTimer = TBTimer(store: projStore)
+    projTimer.addProject(name: "旧名称", tags: ["数学", "考研", "冲刺"])
+    let proj = projTimer.state.projects[0]
+    let savedTags = ProjectFormSheet.mergedTags(proj.tags, pendingInput: "")
+    projTimer.updateProject(id: proj.id, name: "新名称", tags: savedTags)
+    check(projTimer.state.projects[0].name == "新名称" &&
+          projTimer.state.projects[0].tags == ["数学", "考研", "冲刺"],
+          "editing project name preserves 2nd and 3rd tags via ProjectFormSheet")
+}
+
 print("PASS: \(checks) actual TBTimer bridge checks; isolated QA13 IO, no UI interaction")
 withExtendedLifetime(observation) {}
 
