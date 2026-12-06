@@ -2,7 +2,38 @@
 
 **易变层** —— 每次会话结束时更新。稳定约定见 [`../AGENTS.md`](../AGENTS.md)，Git 工作流见 [`GIT_WORKFLOW.md`](GIT_WORKFLOW.md)，问题清单见 [`BACKLOG.md`](BACKLOG.md)。
 
-最后更新：2026-12-06，by Antigravity · **Phase 0.5A 迁移至干净目录 `~/Developer/TomatoBar` 并建立 `main` 个人主线**：
+最后更新：2026-12-06，by Antigravity · **Phase 0.5B 缺陷修复、体验打磨与 B3 性能优化（分支 `fix/phase-0.5b` 待合入 `main`）**：
+- **分支与版本边界**：全部修复与优化以独立主题分支 `fix/phase-0.5b` 提交（基于 `main` `b39f400`，待用户确认后合入 `main`）；`main` 维持 `b39f400` 未动，版本号维持 `3.11.0`（build `8` / V1.5.0）未升版，`/Applications/TomatoBar Personal.app` 与真实容器数据均未改动。
+- **B1 可靠性与数据一致性（6 项）**：
+  - `B1-1`（`State.swift`、`Timer.swift`）：修复 `.work` 中途切换任务后完成/删除新任务导致 `seriesTodoID` 残留旧任务的幽灵归属，并加固 `startWork` 回退过滤与手动/空名自由专注隔离；
+  - `B1-2`（`Timer.swift`）：`editRecord` / `deleteRecord` 写盘成功后先清 `storageError = nil` 再同步 `history.update(...)`，解除恢复后的主窗口锁定；
+  - `B1-3`（`MainWindow.swift`）：`NewProjectSheet` / `EditProjectSheet` 改用多标签 `ProjectFormSheet` 编辑（保留全部已有标签与自定义输入）；
+  - `B1-4`（`State.swift`、`MainWindow.swift`、`View.swift`）：按风险分级确认删除大任务/待办/批量清理，提示子任务解绑或记录保留语义；
+  - `B1-5`（`Timer.swift`、`Notifications.swift`、`MainWindow.swift`、`View.swift`）：`storageError != nil` 时拦截 `setEventName` 并统一主窗口/悬浮窗输入禁用态；`TBReminder` 订阅 `$state` + `$storageError` 动态 `layoutSubtreeIfNeeded()` / `setContentSize()` 防错误栏裁切；
+  - `B1-6`（`Log.swift`）：`FocusStore.load()` 先检查 `sessions.pre-v1.1.json` 不存在再检测并改为 best-effort（`try?`），备份失败不再阻断可读数据加载。
+- **B2 体验、桌面宠与视觉修复（8 项）**：
+  - `B2-1`（`App.swift`、`View.swift`）：切换 Popover 路由时重测 `fittingSize` 并按屏幕可用高度裁剪，超限时启用 `ScrollView` 回退；
+  - `B2-2` & `B2-6`（`View.swift`、`MainWindow.swift`）：主窗口复用原生预设时长菜单与 `NSPopUpButton` 菜单缓存；Popover 设置页补齐与主窗口对齐（长休息/每组/桌面伴侣尺寸/锁定穿透/彩蛋）；
+  - `B2-3`（`State.swift`、`Timer.swift`）：新增可向后兼容解码的 `FocusRestKind`（`.short` / `.long`），长休息在状态栏显示 `BarIconLongRest`（保留彩蛋与中途改设置稳定语义）；
+  - `B2-4`（`TomyPetModel.swift`）：关闭动画或开启「减少动态效果」时，取消专注的静态 `.sad` 帧通过单次唤醒在 `1.8s` 后自动回到 `.idle`；
+  - `B2-5`（`TomyPetModel.swift`、`TomyDesktopPet.swift`）：外接显示器断开时仅做瞬时屏幕钳位，不覆写持久化坐标，重连后自动恢复原位；
+  - `B2-7`（`MainWindow.swift`）：去除项目表单重复 `.cancelAction` 快捷键并对齐删除确认注释；
+  - `B2-8`（`FocusCharts.swift`）：基于 WCAG 相对亮度为分类色块自动选择 `Garden.ink` 或 `Garden.paper` 高对比前景文字。
+- **B3 实测性能与能耗优化（4 项已实施）**（Release `-O`，100 / 1,000 / 10,000 合成 90 天数据）：
+  - 单次解码检测 pre-v1.1 缺 `tags` 记录（`LegacyDecodeTracker`，`State.swift` / `Log.swift`）：消除冷启动 `JSONSerialization` 二次解析，`FocusStore.load()` 10k 耗时 `96.98 → 55.97 ms`（`-42.3%`），进程 RSS `48.84 → 37.55 MB`（`-11.29 MB`）；
+  - 仅在活跃未暂停计时期间运行 `1Hz` 定时器（`tolerance = 0.1`）并监听 `.NSCalendarDayChanged` / `.NSSystemTimeZoneDidChange` / 唤醒刷新（`Timer.swift` / `App.swift`）：空闲与暂停期唤醒从 `3,600/hr → 0/hr`；
+  - `FocusHistory` 缓存 `todayTotals(at:)`（10k 缓存命中 `11.23 → 0.00065 ms`）+ Popover 懒挂载与关闭释放（`App.swift` / `View.swift`）：关闭后每秒重算 `+5 evals → +0 evals`；
+  - 主窗口 `let rows = visibleRecords` 去重（3x→1x）+ `RecordRowView` 悬停隔离 + `summaries` 缓存上限 `2 → 16`（10k 10 次分类切换 `34.90 → 1.10 ms`，`-96.9%`）+ `Analytics.swift` 先判时段再折叠 Unicode 标签（10k 月过滤 `4.66 → 0.50 ms`，`-89.3%`）。
+- **独立复审修复（`bc02f36`）**：增加 `PopoverSizingContext` 弹窗/编辑器状态联动与 `popoverShouldClose(_:)` 保护（防止 `.transient` Popover 关闭销毁未完成 `.alert` / `RecordEditor`），修正 `TimerCard.isPrimaryActionDisabled` 在 `.restFinished` 保持「查看提醒」可用并对齐 `ReminderView` 禁用态，补齐时区/唤醒刷新、`adaptiveScrollContainer` `.fixedSize`、自由输入视觉禁用态及清理死标志 `isProgrammaticMove`。
+- **已否决/本阶段明确不做方案（B3）**：
+  - 不去除 `.prettyPrinted` 也不重写 `FocusStore`（10k 写盘 `58.3` vs `58.9 ms` 零收益且破坏可读性/原子保护）；
+  - 不改 `FocusCharts` `VStack -> LazyVStack`（仅单日数据）；
+  - 不触碰 `TomyDesktopPet.swift:166` `.high` 插值；
+  - 不删 5 处历史桌宠预览目录（0 B 进包、0 MB 运行内存）；
+  - 本阶段不改 `Assets.xcassets` 图片素材（`PixelPlant`/大分辨率 PNG 留待视觉专项评估）。
+- **验证与验收边界**：全部 4 项闸门在 `fix/phase-0.5b`（`bc02f36`）实测通过：`sh scripts/test.sh`（`388` 项领域检查）、`sh scripts/build.sh`（universal Release `arm64 + x86_64` clean build + `codesign --verify --deep --strict`）、`TOMATOBAR_BUILD_DIR=/tmp/TomatoBar-personal-build sh scripts/test-bridge.sh`（`309` 项真实 `TBTimer`/AppKit 桥接检查，隔离 QA13 临时目录）、`sh scripts/test-launch-context.sh`（`8` 项合成启动检查）。按 `AGENTS.md` 边界，交互式 GUI/视觉与真实多屏手感待合入前或合入后实机目视验收。
+
+历史更新：2026-12-06，by Antigravity · **Phase 0.5A 迁移至干净目录 `~/Developer/TomatoBar` 并建立 `main` 个人主线**：
 - **离线备份与安全边界**：先在 `~/Backups/TomatoBarPersonal-Phase0.5A-20261206/` 完成四重冷备与 SHA-256 自检（完整 Git bundle + `.git` 快照 + 76 个未跟踪 `docs/` 文件归档 + 真实容器 `TomatoBarPersonal-AppSupport` 与 plist + `/Applications/TomatoBar Personal.app` 3.11.0-b8 备份），并经 `/tmp/verify-restore-05a` 恢复演练通过；原目录 `~/Developer/番茄钟项目/TomatoBar`、5 处历史桌宠预览目录、正式安装 App 与真实 `sessions.json` 均保持未改动。
 - **干净本地仓库与 `main` 主线**：由已验证的 Git bundle 原生克隆至 `~/Developer/TomatoBar`（0 处 `com.apple.fileprovider.fpfs#P` 属性，脱离 Google Drive 实时同步），对齐 `origin` / `upstream` 与 34 个 Tag；在 `main` 上以 `git merge --ff-only feature/personal-focus` 快进合入 `0e73840`，版本号维持 `3.11.0`（build `8` / V1.5.0）未提前升版。
 - **分模块适配提交（4 个独立提交）**：
@@ -174,7 +205,7 @@ popover 和到时提醒窗。上面的限制来自旧 System Events / screencapt
 | 项 | 值 |
 |---|---|
 | 正式安装副本 | `/Applications/TomatoBar Personal.app` 当前为 **3.11.0（V1.5.0，build 8）**（Phase 0.5A 未修改或升级） |
-| HEAD | `main` 主线（Phase 0.5A 迁移与适配提交；以 `git log` 为准） |
+| HEAD | `main` 维持 `b39f400`；Phase 0.5B 全部修复与优化已完成于分支 `fix/phase-0.5b`（待合入 `main`；以 `git log` 为准） |
 | 工作区 / 工程路径 | 正式本地仓已迁至 `~/Developer/TomatoBar`（脱离 Google Drive 实时同步，0 处 FileProvider 属性）；原目录 `~/Developer/番茄钟项目/TomatoBar` 仅作历史备份只读保留 |
 | 远程与分支 | `origin` = `mikilolipop/TomatoBar-Personal`（**public**；个人主线 `main` 已快进对齐 `feature/personal-focus`）；`upstream` = `ivoronin/TomatoBar`（只读基线） |
 | 发布入口 | [V1.5.0 / v3.11.0](https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v3.11.0) 为当前 `latest` Release（仅含 macOS 双架构 DMG/ZIP）；[官网下载页](https://mikilolipop.github.io/TomatoBar-Personal/)（Phase 0.5A 未部署） |
