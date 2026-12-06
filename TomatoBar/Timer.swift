@@ -68,10 +68,22 @@ final class FocusHistory: ObservableObject {
         if context != next { context = next }
     }
 
-    func updateCalendar(at date: Date, calendar: Calendar = .current) {
+    /// Returns true when the day or calendar (time zone) changed. A change drops the today
+    /// cache at once, and a calendar swap also evicts summaries keyed to the old zone, so no
+    /// stale entry survives a midnight rollover, clock jump or time-zone switch.
+    @discardableResult
+    func updateCalendar(at date: Date, calendar: Calendar = .current) -> Bool {
         let next = CalendarContext(at: date, calendar: calendar)
-        if next != calendarContext { calendarContext = next }
+        guard next != calendarContext else { return false }
+        if next.calendar != calendarContext.calendar { summaries.removeAll(keepingCapacity: true) }
+        todayCache = nil
+        calendarContext = next
+        return true
     }
+    /// Read-only view of the last calendar boundary the statistics parent rendered for.
+    var calendarDay: Date { calendarContext.day }
+    var calendarTimeZone: TimeZone { calendarContext.calendar.timeZone }
+    var cachedSummaryCount: Int { summaries.count }
 
     func todayTotals(at date: Date, calendar: Calendar = .current) -> (seconds: TimeInterval, count: Int) {
         let day = calendar.startOfDay(for: date)
@@ -157,13 +169,18 @@ final class TBTimer: ObservableObject {
         KeyboardShortcuts.onKeyUp(for: .startStopTimer) { [weak self] in
             DispatchQueue.main.async { self?.primaryAction() }
         }
-        for name in [Notification.Name.NSCalendarDayChanged, .NSSystemTimeZoneDidChange] {
+        for name in [Notification.Name.NSCalendarDayChanged, .NSSystemTimeZoneDidChange, .NSSystemClockDidChange] {
             let token = NotificationCenter.default.addObserver(
                 forName: name,
                 object: nil,
                 queue: .main
-            ) { [weak self] _ in
-                self?.refreshCalendarIfNeeded()
+            ) { [weak self] note in
+                if note.name == .NSSystemTimeZoneDidChange { NSTimeZone.resetSystemTimeZone() }
+                if note.name == .NSSystemClockDidChange {
+                    self?.systemClockDidChange()
+                } else {
+                    self?.refreshCalendarIfNeeded()
+                }
             }
             calendarObservers.append(token)
         }
@@ -592,9 +609,24 @@ final class TBTimer: ObservableObject {
         }
     }
 
-    func refreshCalendarIfNeeded(at freshNow: Date = Date()) {
-        history.updateCalendar(at: freshNow)
-        if !Calendar.current.isDate(now, inSameDayAs: freshNow) {
+    /// Idle and paused states run no ticker, so day, wake, time-zone and clock boundaries
+    /// arrive here instead. A calendar change at the same instant (time-zone switch) must
+    /// still publish `now`, or same-day comparison in the new zone would hide it.
+    func refreshCalendarIfNeeded(at freshNow: Date = Date(), calendar: Calendar = .current) {
+        let calendarChanged = history.updateCalendar(at: freshNow, calendar: calendar)
+        if calendarChanged || !calendar.isDate(now, inSameDayAs: freshNow) {
+            now = freshNow
+        }
+    }
+
+    /// A wall-clock jump can land on any second, so the displayed clock is refreshed even
+    /// within the same day; a running session ticks at once so its deadline check and
+    /// countdown do not lag until the next 1Hz wakeup.
+    func systemClockDidChange(at freshNow: Date = Date(), calendar: Calendar = .current) {
+        refreshCalendarIfNeeded(at: freshNow, calendar: calendar)
+        if state.isTiming && !state.paused {
+            tick()
+        } else if now != freshNow {
             now = freshNow
         }
     }
@@ -611,9 +643,9 @@ final class TBTimer: ObservableObject {
     }
     private func tick() {
         let freshNow = Date()
-        history.updateCalendar(at: freshNow)
+        let calendarChanged = history.updateCalendar(at: freshNow)
         guard state.isTiming && !state.paused else {
-            if !Calendar.current.isDate(now, inSameDayAs: freshNow) {
+            if calendarChanged || !Calendar.current.isDate(now, inSameDayAs: freshNow) {
                 now = freshNow
             }
             syncTicker()

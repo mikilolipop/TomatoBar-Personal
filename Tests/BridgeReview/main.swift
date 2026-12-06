@@ -1300,6 +1300,153 @@ do {
     legacyTimer.cancel()
 }
 
+// Idle / paused calendar boundaries. With no 1Hz ticker outside active timing, midnight,
+// wake, time-zone and wall-clock changes reach the caches only via these entry points.
+do {
+    var utc = Calendar(identifier: .gregorian)
+    utc.timeZone = TimeZone(secondsFromGMT: 0)!
+    var tokyo = Calendar(identifier: .gregorian)
+    tokyo.timeZone = TimeZone(secondsFromGMT: 9 * 3600)!
+    let utcDay = utc.startOfDay(for: now)
+    let evening = utcDay.addingTimeInterval(20 * 3600)           // 20:00 UTC = 05:00 next day in Tokyo
+    let lateStart = utcDay.addingTimeInterval(19 * 3600)         // Tokyo: next day 04:00
+    let earlyStart = utcDay.addingTimeInterval(1 * 3600)         // Tokyo: same day 10:00
+    func boundaryRecord(_ start: Date, _ seconds: TimeInterval) -> FocusRecord {
+        FocusRecord(id: UUID(), name: "QA BOUNDARY", startedAt: start, endedAt: start.addingTimeInterval(seconds),
+                    plannedSeconds: seconds, completed: true,
+                    segments: [FocusSegment(start: start, end: start.addingTimeInterval(seconds))], tags: ["边界"])
+    }
+    let lateRecord = boundaryRecord(lateStart, 600)
+    let earlyRecord = boundaryRecord(earlyStart, 300)
+    let boundaryStore = FocusStore(url: scratch.appendingPathComponent("calendar-boundaries/sessions.json"))
+    var boundarySeed = FocusState()
+    boundarySeed.records = [lateRecord, earlyRecord]
+    try boundaryStore.save(boundarySeed)
+    let boundaryTimer = TBTimer(store: boundaryStore)
+    let boundaryHistory = boundaryTimer.history
+    check(!boundaryTimer.isTickerRunning, "calendar boundary probe starts idle without a ticker")
+
+    boundaryTimer.refreshCalendarIfNeeded(at: evening, calendar: utc)
+    check(boundaryTimer.now == evening && boundaryHistory.calendarDay == utcDay &&
+          boundaryHistory.calendarTimeZone == utc.timeZone,
+          "refresh adopts the UTC calendar context")
+    let utcTotals = boundaryHistory.todayTotals(at: boundaryTimer.now, calendar: utc)
+    let recomputesAfterUTC = boundaryHistory.todayRecomputeCount
+    _ = boundaryHistory.todayTotals(at: boundaryTimer.now, calendar: utc)
+    _ = boundaryHistory.summary(period: .day, date: boundaryTimer.now, calendar: utc)
+    check(utcTotals.seconds == 900 && utcTotals.count == 2 && boundaryHistory.todayRecomputeCount == recomputesAfterUTC &&
+          boundaryHistory.cachedSummaryCount == 1,
+          "UTC today totals count both records and are served from cache")
+
+    // 1) Midnight rollover while idle.
+    let nextUTCDay = utcDay.addingTimeInterval(86_400 + 60)
+    boundaryTimer.refreshCalendarIfNeeded(at: nextUTCDay, calendar: utc)
+    let rolledTotals = boundaryHistory.todayTotals(at: boundaryTimer.now, calendar: utc)
+    check(!boundaryTimer.isTickerRunning && boundaryTimer.now == nextUTCDay &&
+          boundaryHistory.calendarDay == utcDay.addingTimeInterval(86_400) &&
+          rolledTotals.seconds == 0 && rolledTotals.count == 0 &&
+          boundaryHistory.todayRecomputeCount == recomputesAfterUTC + 1,
+          "idle midnight rollover publishes now and recomputes today totals once for the new day")
+
+    // 2) Wall clock set backwards across the day boundary.
+    boundaryTimer.systemClockDidChange(at: evening, calendar: utc)
+    let backTotals = boundaryHistory.todayTotals(at: boundaryTimer.now, calendar: utc)
+    check(boundaryTimer.now == evening && boundaryHistory.calendarDay == utcDay &&
+          backTotals.seconds == 900 && backTotals.count == 2 &&
+          boundaryHistory.todayRecomputeCount == recomputesAfterUTC + 2,
+          "clock set backwards across midnight restores the earlier day and its totals")
+
+    // 3) Time-zone change at the SAME instant: same-day comparison in the new zone would
+    // have hidden it, so the calendar change itself must publish now and drop the caches.
+    var nowPublishes = 0
+    let nowObservation = boundaryTimer.objectWillChange.sink { nowPublishes += 1 }
+    _ = boundaryHistory.summary(period: .day, date: evening, calendar: utc)
+    boundaryTimer.refreshCalendarIfNeeded(at: evening, calendar: tokyo)
+    check(nowPublishes >= 1 && boundaryTimer.now == evening &&
+          boundaryHistory.calendarTimeZone == tokyo.timeZone &&
+          boundaryHistory.calendarDay == tokyo.startOfDay(for: evening) &&
+          boundaryHistory.cachedSummaryCount == 0,
+          "same-instant time-zone change publishes now, adopts the new zone and evicts old-zone summaries")
+    let tokyoTotals = boundaryHistory.todayTotals(at: boundaryTimer.now, calendar: tokyo)
+    check(tokyoTotals.seconds == 600 && tokyoTotals.count == 1 &&
+          boundaryHistory.todayRecomputeCount == recomputesAfterUTC + 3,
+          "today totals recompute for the Tokyo day and exclude the record that fell on the previous local day")
+    let publishesAfterZone = nowPublishes
+    boundaryTimer.refreshCalendarIfNeeded(at: evening.addingTimeInterval(5), calendar: tokyo)
+    check(nowPublishes == publishesAfterZone, "an unchanged calendar and day stays silent")
+
+    // 4) Wall clock jumps forward across the Tokyo day, then back.
+    let tokyoTomorrow = evening.addingTimeInterval(86_400)
+    boundaryTimer.systemClockDidChange(at: tokyoTomorrow, calendar: tokyo)
+    let forwardTotals = boundaryHistory.todayTotals(at: boundaryTimer.now, calendar: tokyo)
+    check(boundaryTimer.now == tokyoTomorrow && boundaryHistory.calendarDay == tokyo.startOfDay(for: tokyoTomorrow) &&
+          forwardTotals.seconds == 0 && forwardTotals.count == 0,
+          "clock jumping forward across midnight moves the calendar context and empties today")
+    boundaryTimer.systemClockDidChange(at: evening, calendar: tokyo)
+    check(boundaryHistory.calendarDay == tokyo.startOfDay(for: evening) &&
+          boundaryHistory.todayTotals(at: boundaryTimer.now, calendar: tokyo).seconds == 600,
+          "clock jumping back restores the earlier Tokyo day totals")
+    // Same-day clock nudge while idle still refreshes the displayed clock.
+    boundaryTimer.systemClockDidChange(at: evening.addingTimeInterval(120), calendar: tokyo)
+    check(boundaryTimer.now == evening.addingTimeInterval(120), "same-day clock change refreshes now while idle")
+    // The real notification path reaches the observer and re-syncs to the live clock.
+    NotificationCenter.default.post(name: .NSSystemClockDidChange, object: nil)
+    check(abs(boundaryTimer.now.timeIntervalSinceNow) < 5 &&
+          boundaryHistory.calendarDay == Calendar.current.startOfDay(for: Date()) &&
+          boundaryHistory.calendarTimeZone == Calendar.current.timeZone,
+          "NSSystemClockDidChange notification re-syncs now and the calendar context to the live clock")
+
+    // 5) Record edit/delete drop the today cache and summaries immediately.
+    _ = boundaryHistory.todayTotals(at: evening, calendar: tokyo)
+    _ = boundaryHistory.summary(period: .day, date: evening, calendar: tokyo)
+    let recomputesBeforeEdit = boundaryHistory.todayRecomputeCount
+    check(boundaryTimer.editRecord(id: lateRecord.id, name: "QA 边界改名", tags: ["复盘"], expected: lateRecord) == nil &&
+          boundaryHistory.cachedSummaryCount == 0,
+          "record edit evicts cached summaries immediately")
+    _ = boundaryHistory.todayTotals(at: evening, calendar: tokyo)
+    check(boundaryHistory.todayRecomputeCount == recomputesBeforeEdit + 1, "record edit invalidates the today cache")
+    _ = boundaryHistory.summary(period: .day, date: evening, calendar: tokyo)
+    check(boundaryTimer.deleteRecord(id: lateRecord.id) == nil && boundaryHistory.cachedSummaryCount == 0,
+          "record delete evicts cached summaries immediately")
+    let afterDelete = boundaryHistory.todayTotals(at: evening, calendar: tokyo)
+    check(afterDelete.seconds == 0 && afterDelete.count == 0 &&
+          boundaryHistory.todayRecomputeCount == recomputesBeforeEdit + 2,
+          "record delete invalidates and recomputes the today cache")
+    withExtendedLifetime(nowObservation) {}
+
+    // 6) Sleep/wake while paused, then resume: the ticker stays off across the wake refresh,
+    // and neither the pause nor the sleep gap is counted as focus.
+    let sleepStore = FocusStore(url: scratch.appendingPathComponent("calendar-sleep/sessions.json"))
+    try sleepStore.save(FocusState())
+    let sleepTimer = TBTimer(store: sleepStore)
+    sleepTimer.startWork()
+    sleepTimer.pause()                                   // what TBStatusItem.willSleep does
+    let pausedSegments = sleepTimer.state.segments
+    let pausedRemaining = sleepTimer.state.remaining
+    check(!sleepTimer.isTickerRunning && sleepTimer.state.paused && sleepTimer.state.segmentStart == nil,
+          "sleep pause closes the segment and stops the ticker")
+    let wakeDate = Date().addingTimeInterval(86_400)
+    sleepTimer.refreshCalendarIfNeeded(at: wakeDate) // what TBStatusItem.didWake does
+    check(!sleepTimer.isTickerRunning && sleepTimer.state.paused && sleepTimer.now == wakeDate &&
+          sleepTimer.history.calendarDay == Calendar.current.startOfDay(for: wakeDate) &&
+          sleepTimer.history.todayTotals(at: sleepTimer.now).seconds == 0,
+          "wake refresh while paused updates the day and caches without restarting the ticker")
+    let resumeFloor = Date()
+    drainRunLoop(0.3)
+    sleepTimer.togglePause()
+    let resumedStart = sleepTimer.state.segmentStart
+    check(sleepTimer.isTickerRunning && !sleepTimer.state.paused && sleepTimer.state.phase == .work &&
+          sleepTimer.state.segments == pausedSegments && sleepTimer.state.remaining == pausedRemaining &&
+          resumedStart != nil && resumedStart! >= resumeFloor.addingTimeInterval(0.3) &&
+          sleepTimer.state.deadline == resumedStart!.addingTimeInterval(pausedRemaining),
+          "resume restarts the ticker and excludes the paused/sleep gap from focus time")
+    check(Calendar.current.isDate(sleepTimer.now, inSameDayAs: Date()) &&
+          sleepTimer.history.calendarDay == Calendar.current.startOfDay(for: Date()),
+          "resume re-syncs now and the calendar context to the live clock")
+    sleepTimer.cancel()
+    check(!sleepTimer.isTickerRunning, "cancelling the resumed session stops the ticker")
+}
+
 print("PASS: \(checks) actual TBTimer bridge checks; isolated QA13 IO, no UI interaction")
 withExtendedLifetime(observation) {}
 
