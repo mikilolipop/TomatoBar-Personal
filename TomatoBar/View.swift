@@ -165,13 +165,31 @@ struct GardenNumberInputRow: View {
     }
 }
 
+final class PopoverSizingContext: ObservableObject {
+    @Published var maxPopoverHeight: CGFloat?
+
+    init(maxPopoverHeight: CGFloat? = nil) {
+        self.maxPopoverHeight = maxPopoverHeight
+    }
+}
+
+private struct PopoverRouteHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 { value = next }
+    }
+}
+
 struct TBPopoverView: View {
     private enum PopoverRoute: Equatable {
         case focus, records, intervals, settings
     }
 
     @ObservedObject var timer: TBTimer
+    @ObservedObject var sizingContext: PopoverSizingContext
     @State private var route: PopoverRoute = .focus
+    @State private var naturalRouteHeight: CGFloat = 0
     @AppStorage(TomyPetController.showKey) private var showDesktopPet = true
     @AppStorage(TomyPetController.sizeKey) private var tomyPetSize = TomyPetSize.medium.rawValue
     @AppStorage(TomyPetController.lockedKey) private var tomyPetLocked = false
@@ -191,17 +209,44 @@ struct TBPopoverView: View {
     // longer .work) leaving exactly the record the user just tried to discard.
     @State private var cancelWasPaused = false
 
+    init(timer: TBTimer, sizingContext: PopoverSizingContext = PopoverSizingContext()) {
+        self.timer = timer
+        self.sizingContext = sizingContext
+    }
+
+    private var maxContentHeight: CGFloat? {
+        sizingContext.maxPopoverHeight.map { max(180, $0 - 32) }
+    }
+
+    @ViewBuilder
+    private func adaptiveScrollContainer<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        let measured = content()
+            .background(
+                GeometryReader { geo in
+                    Color.clear.preference(key: PopoverRouteHeightKey.self, value: geo.size.height)
+                }
+            )
+        if let maxH = maxContentHeight, naturalRouteHeight > maxH + 1 {
+            ScrollView(.vertical, showsIndicators: true) {
+                measured
+            }
+            .frame(height: maxH)
+        } else {
+            measured
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             switch route {
             case .focus:
-                focusRouteView
+                adaptiveScrollContainer { focusRouteView }
             case .records:
                 recordsRouteView
             case .intervals:
-                intervalsRouteView
+                adaptiveScrollContainer { intervalsRouteView }
             case .settings:
-                settingsRouteView
+                adaptiveScrollContainer { settingsRouteView }
             }
         }
         .padding(16)
@@ -210,6 +255,14 @@ struct TBPopoverView: View {
         .foregroundColor(Garden.ink)
         .accentColor(Garden.red)
         .preferredColorScheme(.light)
+        .onPreferenceChange(PopoverRouteHeightKey.self) { height in
+            if abs(naturalRouteHeight - height) > 0.5 {
+                naturalRouteHeight = height
+            }
+        }
+        .onChange(of: route) { _ in
+            naturalRouteHeight = 0
+        }
         .onDisappear {
             if editingRecord == nil && !showCancelConfirm && !showingCustomTagAlert && pendingDeleteTodo == nil {
                 route = .focus
@@ -845,7 +898,7 @@ struct TBPopoverView: View {
                     if error == nil { clearStaleFilter(); editingRecord = nil }
                     return error
                 }).id(record.id)
-                    .frame(height: 390)
+                    .frame(height: maxContentHeight.map { min(390, max(200, $0)) } ?? 390)
             } else {
                 let records = timer.state.filteredRecords(tag: selectedTag)
                 secondaryHeader("最近记录") {
@@ -882,7 +935,7 @@ struct TBPopoverView: View {
                             .font(.system(size: 14, weight: .medium))
                     }
                     .frame(maxWidth: .infinity)
-                    .frame(height: 220)
+                    .frame(height: maxContentHeight.map { min(220, max(120, $0 - 48)) } ?? 220)
                 } else {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 0) {
@@ -928,7 +981,7 @@ struct TBPopoverView: View {
                         }
                         .padding(.trailing, 4)
                     }
-                    .frame(height: 300)
+                    .frame(height: maxContentHeight.map { min(300, max(140, $0 - 48)) } ?? 300)
                 }
             }
         }

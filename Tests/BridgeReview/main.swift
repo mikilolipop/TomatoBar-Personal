@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import Combine
+import SwiftUI
 
 // Compile the real UI/bridge sources, but do not construct TBApp or launch windows.
 // All IO is confined to a new child of QA13, never the live or existing QA sessions file.
@@ -1058,6 +1059,21 @@ do {
           "open-reminder action remains enabled on workFinished even when storageError is present")
     check(!TimerCard.isPrimaryActionDisabled(phase: .idle, storageError: nil),
           "primary action is enabled on idle when storageError is nil")
+
+    // B2-1: Popover size clamping and non-inflated fitting height
+    check(TBStatusItem.clampedPopoverSize(NSSize(width: 340, height: 480), visibleHeight: 900) == NSSize(width: 340, height: 480),
+          "popover keeps natural fitting height on normal screens")
+    check(TBStatusItem.clampedPopoverSize(NSSize(width: 340, height: 480), visibleHeight: 360) == NSSize(width: 340, height: 336),
+          "popover clamps fitting height to visible screen height minus margin on short screens")
+    check(TBStatusItem.clampedPopoverSize(NSSize(width: 340, height: 480), visibleHeight: 200) == NSSize(width: 340, height: 240),
+          "popover enforces safe 240pt minimum height floor on extreme screen sizes")
+
+    let sizingContext = PopoverSizingContext(maxPopoverHeight: 800)
+    let popoverHost = NSHostingController(rootView: TBPopoverView(timer: projTimer, sizingContext: sizingContext))
+    popoverHost.view.layoutSubtreeIfNeeded()
+    let normalFitting = popoverHost.view.fittingSize
+    check(abs(normalFitting.width - 340) < 1 && normalFitting.height > 180 && normalFitting.height < 600,
+          "TBPopoverView focus route measures natural non-inflated fitting size")
 }
 
 print("PASS: \(checks) actual TBTimer bridge checks; isolated QA13 IO, no UI interaction")

@@ -22,6 +22,8 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
 
     private var mainWindow: NSWindow?
     private var popover = NSPopover()
+    private let popoverSizingContext = PopoverSizingContext()
+    private var popoverSizeSyncPending = false
     private var anchorWindow: NSWindow?
     private var statusBarItem: NSStatusItem?
     private var model: TBTimer!
@@ -59,7 +61,13 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
         popover.behavior = .transient
         popover.animates = false
         popover.delegate = self
-        popover.contentViewController = NSHostingController(rootView: TBPopoverView(timer: model))
+        let popoverController = PopoverHostingController(
+            rootView: TBPopoverView(timer: model, sizingContext: popoverSizingContext)
+        )
+        popoverController.onLayout = { [weak self] in
+            self?.schedulePopoverSizeSync()
+        }
+        popover.contentViewController = popoverController
         statusBarItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusBarItem?.button?.imagePosition = .imageLeft
         statusBarItem?.button?.target = self
@@ -239,6 +247,47 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
         lastAppliedStatus = (icon, title, paused, toolTip)
     }
 
+    static func clampedPopoverSize(_ fitting: NSSize, visibleHeight: CGFloat?, margin: CGFloat = 24) -> NSSize {
+        guard fitting.width > 0, fitting.height > 0 else { return fitting }
+        guard let visibleHeight, visibleHeight > 0 else { return fitting }
+        let maxHeight = max(240, visibleHeight - margin)
+        return NSSize(width: fitting.width, height: min(fitting.height, maxHeight))
+    }
+
+    private func currentPopoverScreenVisibleHeight() -> CGFloat? {
+        (statusBarItem?.button?.window?.screen
+            ?? popover.contentViewController?.view.window?.screen
+            ?? NSScreen.main)?.visibleFrame.height
+    }
+
+    private func syncPopoverContentSize() {
+        let visibleHeight = currentPopoverScreenVisibleHeight()
+        let nextMaxHeight = visibleHeight.map { max(240, $0 - 24) }
+        if popoverSizingContext.maxPopoverHeight != nextMaxHeight {
+            popoverSizingContext.maxPopoverHeight = nextMaxHeight
+        }
+        guard let contentView = popover.contentViewController?.view else { return }
+        contentView.layoutSubtreeIfNeeded()
+        let fitting = contentView.fittingSize
+        guard fitting.width > 0, fitting.height > 0 else { return }
+        let target = Self.clampedPopoverSize(fitting, visibleHeight: visibleHeight)
+        if abs(popover.contentSize.width - target.width) > 0.5
+            || abs(popover.contentSize.height - target.height) > 0.5 {
+            popover.contentSize = target
+        }
+    }
+
+    private func schedulePopoverSizeSync() {
+        guard popover.isShown, !popoverSizeSyncPending else { return }
+        popoverSizeSyncPending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.popoverSizeSyncPending = false
+            guard self.popover.isShown else { return }
+            self.syncPopoverContentSize()
+        }
+    }
+
     func showPopover(_ sender: AnyObject?) {
         guard let button = statusBarItem?.button,
               let anchor = syncAnchorWindow(for: button),
@@ -250,13 +299,7 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
             return
         }
         stopObservingStatusWindow()
-        if let contentView = popover.contentViewController?.view {
-            contentView.layoutSubtreeIfNeeded()
-            let fitting = contentView.fittingSize
-            if fitting.width > 0 && fitting.height > 0 {
-                popover.contentSize = fitting
-            }
-        }
+        syncPopoverContentSize()
         anchor.orderFrontRegardless()
         popover.show(relativeTo: anchorView.bounds, of: anchorView, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
@@ -349,6 +392,7 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
                   self.popover.isShown,
                   button.window === window else { return }
             _ = self.syncAnchorWindow(for: button)
+            self.syncPopoverContentSize()
         }
         let watched: [(Notification.Name, Any?)] = [
             (NSWindow.didMoveNotification, window),
@@ -379,5 +423,14 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
             NotificationCenter.default.removeObserver(observer)
         }
         statusWindowObservers.removeAll()
+    }
+}
+
+private final class PopoverHostingController: NSHostingController<TBPopoverView> {
+    var onLayout: (() -> Void)?
+
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        onLayout?()
     }
 }
