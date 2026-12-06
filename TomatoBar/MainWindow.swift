@@ -29,6 +29,9 @@ struct MainWindowView: View {
     @State private var customTagInput = ""
     @State private var showingNewProjectSheet = false
     @State private var editingProject: FocusProject?
+    @State private var pendingDeleteProject: FocusProject?
+    @State private var pendingDeleteTodo: FocusTodo?
+    @State private var pendingClearCompletedLooseCount: Int?
     @AppStorage("mainCollapsedProjectIDs") private var collapsedProjectIDsRaw = ""
     @State private var inlineSubtaskTitles: [UUID: String] = [:]
     @SwiftUI.FocusState private var focusedSubtaskProjectID: UUID?
@@ -178,6 +181,36 @@ struct MainWindowView: View {
             } message: { record in
                 Text(RecordEditor.confirmationMessage(for: record))
             }
+            .alert("删除大任务？", isPresented: deleteProjectConfirmationShown, presenting: pendingDeleteProject) { project in
+                Button("取消", role: .cancel) { pendingDeleteProject = nil }.keyboardShortcut(.cancelAction)
+                Button("删除大任务", role: .destructive) {
+                    timer.deleteProject(id: project.id)
+                    pendingDeleteProject = nil
+                }
+            } message: { project in
+                let subtaskCount = timer.state.todos.filter { $0.projectID == project.id }.count
+                Text(DeleteConfirmation.projectMessage(project, subtaskCount: subtaskCount))
+            }
+            .alert("删除这条待办？", isPresented: deleteTodoConfirmationShown, presenting: pendingDeleteTodo) { todo in
+                Button("取消", role: .cancel) { pendingDeleteTodo = nil }.keyboardShortcut(.cancelAction)
+                Button("删除待办", role: .destructive) {
+                    timer.deleteTodo(id: todo.id)
+                    pendingDeleteTodo = nil
+                }
+            } message: { todo in
+                Text(DeleteConfirmation.todoMessage(todo, in: timer.state))
+            }
+            .alert("清空已完成待办？", isPresented: clearCompletedConfirmationShown, presenting: pendingClearCompletedLooseCount) { _ in
+                Button("取消", role: .cancel) { pendingClearCompletedLooseCount = nil }.keyboardShortcut(.cancelAction)
+                Button("清空已完成", role: .destructive) {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        timer.clearCompletedLooseTodos()
+                    }
+                    pendingClearCompletedLooseCount = nil
+                }
+            } message: { count in
+                Text(DeleteConfirmation.clearCompletedLooseMessage(count: count))
+            }
             // P16: the popover is the other half of this pair — its edits and deletes can
             // empty out the category this window's filter points at. Re-check against the
             // shared list whenever it changes, not only after this view's own save.
@@ -193,6 +226,15 @@ struct MainWindowView: View {
     /// pendingDelete means dismissing the alert can never leave a stale record behind.
     private var deleteConfirmationShown: Binding<Bool> {
         Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } })
+    }
+    private var deleteProjectConfirmationShown: Binding<Bool> {
+        Binding(get: { pendingDeleteProject != nil }, set: { if !$0 { pendingDeleteProject = nil } })
+    }
+    private var deleteTodoConfirmationShown: Binding<Bool> {
+        Binding(get: { pendingDeleteTodo != nil }, set: { if !$0 { pendingDeleteTodo = nil } })
+    }
+    private var clearCompletedConfirmationShown: Binding<Bool> {
+        Binding(get: { pendingClearCompletedLooseCount != nil }, set: { if !$0 { pendingClearCompletedLooseCount = nil } })
     }
     /// Drop the active category filter when the record just edited or deleted was the last
     /// one carrying it, so the view never rests on a category that no longer exists.
@@ -562,7 +604,7 @@ struct MainWindowView: View {
                     }
                     Divider()
                     Button("删除大任务", role: .destructive) {
-                        timer.deleteProject(id: project.id)
+                        pendingDeleteProject = project
                     }
                 } label: {
                     GardenActionIcon(name: "ellipsis", pointSize: 12, color: Garden.muted)
@@ -763,9 +805,7 @@ struct MainWindowView: View {
                 .buttonStyle(.plain)
                 Spacer()
                 Button("清空") {
-                    withAnimation(.easeInOut(duration: 0.15)) {
-                        timer.clearCompletedLooseTodos()
-                    }
+                    pendingClearCompletedLooseCount = completedLoose.count
                 }
                 .font(.caption2)
                 .buttonStyle(.plain)
@@ -840,7 +880,7 @@ struct MainWindowView: View {
                         }
                         Spacer()
                         Button("删除", role: .destructive) {
-                            timer.deleteProject(id: project.id)
+                            pendingDeleteProject = project
                         }
                         .font(.caption2)
                         .buttonStyle(.plain)
@@ -873,6 +913,13 @@ struct MainWindowView: View {
             },
             onNewProject: {
                 showingNewProjectSheet = true
+            },
+            onRequestDelete: { item in
+                if DeleteConfirmation.needsTodoConfirmation(item, in: timer.state) {
+                    pendingDeleteTodo = item
+                } else {
+                    timer.deleteTodo(id: item.id)
+                }
             }
         )
     }
@@ -1304,6 +1351,7 @@ struct TodoRowView: View {
     @Binding var editingTodoTitle: String
     let onStartCustomTag: (UUID) -> Void
     let onNewProject: () -> Void
+    let onRequestDelete: (FocusTodo) -> Void
 
     @State private var isHovered = false
 
@@ -1409,7 +1457,7 @@ struct TodoRowView: View {
                         timer.toggleTodo(id: todo.id)
                     }
                     Divider()
-                    Button("删除待办", role: .destructive) { timer.deleteTodo(id: todo.id) }
+                    Button("删除待办", role: .destructive) { onRequestDelete(todo) }
                 } label: {
                     Color.clear.frame(width: 24, height: 24).contentShape(Rectangle())
                 }

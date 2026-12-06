@@ -185,6 +185,7 @@ struct TBPopoverView: View {
     @State private var customTagTargetTodoID: UUID?
     @State private var isCustomTagForDraft = false
     @State private var customTagInput = ""
+    @State private var pendingDeleteTodo: FocusTodo?
     // Opening the cancel dialog freezes the clock: otherwise the timer could hit zero
     // behind the modal, addRecord fires, and 「放弃这段」 silently no-ops (phase is no
     // longer .work) leaving exactly the record the user just tried to discard.
@@ -210,7 +211,7 @@ struct TBPopoverView: View {
         .accentColor(Garden.red)
         .preferredColorScheme(.light)
         .onDisappear {
-            if editingRecord == nil && !showCancelConfirm && !showingCustomTagAlert {
+            if editingRecord == nil && !showCancelConfirm && !showingCustomTagAlert && pendingDeleteTodo == nil {
                 route = .focus
                 isAddingQuickTodo = false
             }
@@ -220,6 +221,18 @@ struct TBPopoverView: View {
                 .keyboardShortcut(.cancelAction)
             Button("放弃这段", role: .destructive) { timer.cancel() }
         } message: { Text(cancelFocusMessage(timer.state)) }
+        .alert("删除这条待办？", isPresented: Binding(
+            get: { pendingDeleteTodo != nil },
+            set: { if !$0 { pendingDeleteTodo = nil } }
+        ), presenting: pendingDeleteTodo) { todo in
+            Button("取消", role: .cancel) { pendingDeleteTodo = nil }.keyboardShortcut(.cancelAction)
+            Button("删除待办", role: .destructive) {
+                timer.deleteTodo(id: todo.id)
+                pendingDeleteTodo = nil
+            }
+        } message: { todo in
+            Text(DeleteConfirmation.todoMessage(todo, in: timer.state))
+        }
         .alert("自定义新标签", isPresented: $showingCustomTagAlert) {
             TextField("输入新标签名称", text: $customTagInput)
             Button("确定") {
@@ -717,7 +730,13 @@ struct TBPopoverView: View {
                             }
                             Divider()
                             Button("标记完成") { timer.toggleTodo(id: todo.id) }
-                            Button("删除待办", role: .destructive) { timer.deleteTodo(id: todo.id) }
+                            Button("删除待办", role: .destructive) {
+                                if DeleteConfirmation.needsTodoConfirmation(todo, in: timer.state) {
+                                    pendingDeleteTodo = todo
+                                } else {
+                                    timer.deleteTodo(id: todo.id)
+                                }
+                            }
                         } label: {
                             Color.clear.frame(width: 16, height: 16).contentShape(Rectangle())
                         }
@@ -979,6 +998,35 @@ struct TBPopoverView: View {
 func cancelFocusMessage(_ state: FocusState) -> String {
     let started = state.startedAt.map { "开始于 \($0.formatted(date: .abbreviated, time: .shortened))" } ?? ""
     return "「\(state.name)」\(started.isEmpty ? "" : "\n\(started)")\n\n取消后，这段专注将被丢弃，不会保存为记录。"
+}
+
+enum DeleteConfirmation {
+    static func needsTodoConfirmation(_ todo: FocusTodo, in state: FocusState) -> Bool {
+        (state.activeTodoID == todo.id && state.isTiming) || state.focusSeconds(forTodo: todo.id) > 0
+    }
+
+    static func todoMessage(_ todo: FocusTodo, in state: FocusState) -> String {
+        let isActiveTiming = state.activeTodoID == todo.id && state.isTiming
+        let seconds = state.focusSeconds(forTodo: todo.id)
+        if isActiveTiming && seconds > 0 {
+            return "「\(todo.title)」正在进行专注，且已累计 \(focusDuration(seconds))。删除后当前专注将解除关联，已有的专注历史记录会保留。"
+        }
+        if isActiveTiming {
+            return "「\(todo.title)」正在进行专注。删除后当前专注将解除关联，已有的专注历史记录会保留。"
+        }
+        return "「\(todo.title)」已累计专注 \(focusDuration(seconds))。删除待办后，已有的专注历史记录会保留。"
+    }
+
+    static func projectMessage(_ project: FocusProject, subtaskCount: Int) -> String {
+        if subtaskCount > 0 {
+            return "删除大任务「\(project.name)」后，其中的 \(subtaskCount) 项子任务将转为独立待办，已有的专注历史记录会保留。"
+        }
+        return "删除大任务「\(project.name)」后，已有的专注历史记录会保留。"
+    }
+
+    static func clearCompletedLooseMessage(count: Int) -> String {
+        "将清空 \(count) 项已完成的独立待办，已有的专注历史记录会保留。"
+    }
 }
 
 /// A native menu with an explicit mouse target matching the custom label's full frame.

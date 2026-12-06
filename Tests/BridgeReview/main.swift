@@ -1009,6 +1009,41 @@ do {
     check(projTimer.state.projects[0].name == "新名称" &&
           projTimer.state.projects[0].tags == ["数学", "考研", "冲刺"],
           "editing project name preserves 2nd and 3rd tags via ProjectFormSheet")
+
+    // B1-4: Tiered delete confirmation predicates and messages
+    var deleteState = FocusState()
+    let zeroTodoID = deleteState.addTodo(title: "零秒待办", at: now)!
+    let timedTodoID = deleteState.addTodo(title: "已累计待办", at: now)!
+    let zeroTodo = deleteState.todos.first { $0.id == zeroTodoID }!
+    let timedTodo = deleteState.todos.first { $0.id == timedTodoID }!
+    deleteState.records = [
+        FocusRecord(id: UUID(), name: "已累计待办", startedAt: now, endedAt: now.addingTimeInterval(600),
+                    plannedSeconds: 600, completed: true,
+                    segments: [FocusSegment(start: now, end: now.addingTimeInterval(600))],
+                    tags: [], todoID: timedTodoID, projectID: nil)
+    ]
+    check(!DeleteConfirmation.needsTodoConfirmation(zeroTodo, in: deleteState),
+          "0-second inactive todo deletes directly without confirmation modal")
+    check(DeleteConfirmation.needsTodoConfirmation(timedTodo, in: deleteState),
+          "todo with accumulated focus time requires delete confirmation")
+    check(DeleteConfirmation.todoMessage(timedTodo, in: deleteState).contains("保留"),
+          "timed todo delete message states focus history preservation")
+
+    deleteState.startWork(name: "零秒待办", seconds: 1500, todoID: zeroTodoID, at: now)
+    check(DeleteConfirmation.needsTodoConfirmation(zeroTodo, in: deleteState),
+          "active timing todo requires delete confirmation even with 0s historical records")
+    check(DeleteConfirmation.todoMessage(zeroTodo, in: deleteState).contains("正在进行专注"),
+          "active todo delete message states active session")
+
+    let projWithSubs = FocusProject(name: "毕业设计", createdAt: now)
+    check(DeleteConfirmation.projectMessage(projWithSubs, subtaskCount: 3).contains("转为独立待办") &&
+          DeleteConfirmation.projectMessage(projWithSubs, subtaskCount: 3).contains("保留"),
+          "project delete message states subtask detachment and history preservation")
+    check(DeleteConfirmation.projectMessage(projWithSubs, subtaskCount: 0).contains("保留"),
+          "empty project delete message states history preservation")
+    check(DeleteConfirmation.clearCompletedLooseMessage(count: 4).contains("4") &&
+          DeleteConfirmation.clearCompletedLooseMessage(count: 4).contains("保留"),
+          "batch clear message shows count and history preservation")
 }
 
 print("PASS: \(checks) actual TBTimer bridge checks; isolated QA13 IO, no UI interaction")
