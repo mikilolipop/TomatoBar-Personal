@@ -114,7 +114,7 @@ struct MainWindowView: View {
                 }
                 .padding(.horizontal, 28)
                 .padding(.top, 14)
-                TimerCard(timer: timer, expanded: $expandedTimer)
+                TimerCard(timer: timer, expanded: $expandedTimer, onOpenSettings: { settings = true })
                     .padding(.horizontal, 28)
                     .padding(.top, 10)
                     .padding(.bottom, 14)
@@ -1041,6 +1041,7 @@ struct MainWindowView: View {
 struct TimerCard: View {
     @ObservedObject var timer: TBTimer
     @Binding var expanded: Bool
+    var onOpenSettings: () -> Void = {}
 
     static func isPrimaryActionDisabled(phase: FocusPhase, storageError: String?) -> Bool {
         storageError != nil && (phase == .idle || phase == .restFinished)
@@ -1177,6 +1178,18 @@ struct TimerCard: View {
                             .buttonStyle(.bordered)
                             .disabled(timer.storageError != nil)
                     }
+                } else if !timer.state.needsAttention {
+                    WorkDurationPickerPill(
+                        selection: timer.workIntervalLength,
+                        width: 78,
+                        height: 28,
+                        fontSize: 12,
+                        cornerRadius: Garden.cornerSmall,
+                        onSelectPreset: { minutes in
+                            timer.workIntervalLength = minutes
+                        },
+                        onCustom: onOpenSettings
+                    )
                 }
                 Button(timer.state.isTiming ? (timer.state.paused ? "继续" : "暂停") : timer.state.needsAttention ? "查看提醒" : "开始专注") { timer.primaryAction() }
                     .buttonStyle(.borderedProminent)

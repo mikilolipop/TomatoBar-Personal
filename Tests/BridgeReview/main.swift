@@ -1074,6 +1074,30 @@ do {
     let normalFitting = popoverHost.view.fittingSize
     check(abs(normalFitting.width - 340) < 1 && normalFitting.height > 180 && normalFitting.height < 600,
           "TBPopoverView focus route measures natural non-inflated fitting size")
+
+    // B2-6: WorkDurationMenuButton non-preset selection item & menu rebuild caching
+    let presets = WorkDurationMenuButton.defaultPresets
+    let presetMenu = WorkDurationMenuButton.buildMenu(selection: 25, presets: presets)
+    check(presetMenu.items.first(where: { $0.tag == 25 })?.state == .on &&
+          !presetMenu.items.contains(where: { $0.title.hasPrefix("当前：") }),
+          "preset duration marks matching preset item without extra current item")
+
+    let customMenu = WorkDurationMenuButton.buildMenu(selection: 30, presets: presets)
+    check(customMenu.items.contains(where: { $0.title == "当前：30 分钟" && $0.state == .on && $0.tag == 30 }),
+          "non-preset duration shows explicit checked current item in menu")
+    check(customMenu.items.filter { $0.tag > 0 && $0.state == .on }.count == 1,
+          "non-preset menu has exactly one checked duration item")
+
+    let durationBtn = NSPopUpButton(frame: .zero, pullsDown: true)
+    let durationCoord = WorkDurationMenuButton.Coordinator(onSelectPreset: { _ in }, onCustom: {})
+    durationCoord.applyMenuIfNeeded(to: durationBtn, selection: 25, presets: presets)
+    durationCoord.applyMenuIfNeeded(to: durationBtn, selection: 25, presets: presets)
+    durationCoord.applyMenuIfNeeded(to: durationBtn, selection: 25, presets: presets)
+    check(durationCoord.menuBuildCount == 1,
+          "WorkDurationMenuButton Coordinator caches menu across unchanged updates")
+    durationCoord.applyMenuIfNeeded(to: durationBtn, selection: 30, presets: presets)
+    check(durationCoord.menuBuildCount == 2,
+          "WorkDurationMenuButton Coordinator rebuilds menu when selection changes")
 }
 
 print("PASS: \(checks) actual TBTimer bridge checks; isolated QA13 IO, no UI interaction")

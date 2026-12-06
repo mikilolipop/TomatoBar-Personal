@@ -189,7 +189,9 @@ struct TBPopoverView: View {
     @ObservedObject var timer: TBTimer
     @ObservedObject var sizingContext: PopoverSizingContext
     @State private var route: PopoverRoute = .focus
+    @State private var intervalsReturnRoute: PopoverRoute = .focus
     @State private var naturalRouteHeight: CGFloat = 0
+    @AppStorage("gentleAnimations") private var animations = true
     @AppStorage(TomyPetController.showKey) private var showDesktopPet = true
     @AppStorage(TomyPetController.sizeKey) private var tomyPetSize = TomyPetSize.medium.rawValue
     @AppStorage(TomyPetController.lockedKey) private var tomyPetLocked = false
@@ -266,6 +268,7 @@ struct TBPopoverView: View {
         .onDisappear {
             if editingRecord == nil && !showCancelConfirm && !showingCustomTagAlert && pendingDeleteTodo == nil {
                 route = .focus
+                intervalsReturnRoute = .focus
                 isAddingQuickTodo = false
             }
         }
@@ -409,38 +412,20 @@ struct TBPopoverView: View {
                     .buttonStyle(GardenPrimaryButtonStyle())
                     .disabled(timer.storageError != nil)
 
-                    WorkDurationMenuButton(
+                    WorkDurationPickerPill(
                         selection: timer.workIntervalLength,
-                        presets: [15, 25, 35, 45, 60],
+                        width: 86,
+                        height: 42,
+                        fontSize: 13,
+                        cornerRadius: Garden.cornerMedium,
                         onSelectPreset: { minutes in
                             timer.workIntervalLength = minutes
                         },
                         onCustom: {
+                            intervalsReturnRoute = .focus
                             withAnimation(.easeInOut(duration: 0.16)) { route = .intervals }
                         }
                     )
-                    .frame(width: 86, height: 42)
-                    .overlay {
-                        HStack(spacing: 3) {
-                            Text("\(timer.workIntervalLength)分钟")
-                                .font(.system(size: 13, weight: .medium).monospacedDigit())
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundColor(Garden.muted)
-                        }
-                        .foregroundColor(Garden.ink)
-                        .frame(width: 86, height: 42)
-                        .background(
-                            RoundedRectangle(cornerRadius: Garden.cornerMedium)
-                                .fill(Garden.surface)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: Garden.cornerMedium)
-                                .stroke(Garden.line.opacity(0.85), lineWidth: 1)
-                        )
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                    }
                 }
             }
 
@@ -498,17 +483,17 @@ struct TBPopoverView: View {
         }
     }
 
-    private func secondaryHeader(_ title: String) -> some View {
-        secondaryHeader(title) { EmptyView() }
+    private func secondaryHeader(_ title: String, backTo target: PopoverRoute = .focus) -> some View {
+        secondaryHeader(title, backTo: target) { EmptyView() }
     }
 
-    private func secondaryHeader<Trailing: View>(_ title: String, @ViewBuilder trailing: () -> Trailing) -> some View {
+    private func secondaryHeader<Trailing: View>(_ title: String, backTo target: PopoverRoute = .focus, @ViewBuilder trailing: () -> Trailing) -> some View {
         VStack(spacing: 10) {
             HStack(spacing: 8) {
                 Button {
                     withAnimation(.easeInOut(duration: 0.16)) {
                         editingRecord = nil
-                        route = .focus
+                        route = target
                     }
                 } label: {
                     HStack(spacing: 3) {
@@ -999,7 +984,7 @@ struct TBPopoverView: View {
 
     private var intervalsRouteView: some View {
         VStack(alignment: .leading, spacing: 12) {
-            secondaryHeader("计时时长")
+            secondaryHeader("计时时长", backTo: intervalsReturnRoute)
             GardenNumberInputRow(title: "专注", value: $timer.workIntervalLength, range: 1...180, unit: "分钟")
             GardenNumberInputRow(title: "短休息", value: $timer.shortRestIntervalLength, range: 1...60, unit: "分钟")
             GardenNumberInputRow(title: "长休息", value: $timer.longRestIntervalLength, range: 1...60, unit: "分钟")
@@ -1010,7 +995,25 @@ struct TBPopoverView: View {
     private var settingsRouteView: some View {
         VStack(alignment: .leading, spacing: 13) {
             secondaryHeader("设置")
+            Button {
+                intervalsReturnRoute = .settings
+                withAnimation(.easeInOut(duration: 0.16)) { route = .intervals }
+            } label: {
+                HStack(spacing: 6) {
+                    Text("计时时长")
+                    Spacer()
+                    Text("\(timer.workIntervalLength)/\(timer.shortRestIntervalLength)/\(timer.longRestIntervalLength) 分钟")
+                        .font(.system(size: 12).monospacedDigit())
+                        .foregroundColor(Garden.muted)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(Garden.muted)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
             KeyboardShortcuts.Recorder("开始 / 暂停 / 继续", name: .startStopTimer)
+            Toggle("轻微像素动画", isOn: $animations)
             Toggle("菜单栏显示倒计时", isOn: $timer.showTimerInMenuBar)
                 .onChange(of: timer.showTimerInMenuBar) { _ in timer.updateStatus() }
             Toggle("桌面伴侣 · 番茄仔 Tomy", isOn: $showDesktopPet)
@@ -1142,11 +1145,56 @@ private struct CategoryMenuButton: NSViewRepresentable {
     }
 }
 
-private struct WorkDurationMenuButton: NSViewRepresentable {
+struct WorkDurationPickerPill: View {
+    let selection: Int
+    var presets: [Int] = WorkDurationMenuButton.defaultPresets
+    var width: CGFloat = 86
+    var height: CGFloat = 42
+    var fontSize: CGFloat = 13
+    var cornerRadius: CGFloat = Garden.cornerMedium
+    let onSelectPreset: (Int) -> Void
+    let onCustom: () -> Void
+
+    var body: some View {
+        WorkDurationMenuButton(
+            selection: selection,
+            presets: presets,
+            onSelectPreset: onSelectPreset,
+            onCustom: onCustom
+        )
+        .frame(width: width, height: height)
+        .overlay {
+            HStack(spacing: 3) {
+                Text("\(selection)分钟")
+                    .font(.system(size: fontSize, weight: .medium).monospacedDigit())
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundColor(Garden.muted)
+            }
+            .foregroundColor(Garden.ink)
+            .frame(width: width, height: height)
+            .background(
+                RoundedRectangle(cornerRadius: cornerRadius)
+                    .fill(Garden.surface)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius)
+                    .stroke(Garden.line.opacity(0.85), lineWidth: 1)
+            )
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+    }
+}
+
+struct WorkDurationMenuButton: NSViewRepresentable {
+    static let defaultPresets = [15, 25, 35, 45, 60]
+
     let selection: Int
     let presets: [Int]
     let onSelectPreset: (Int) -> Void
     let onCustom: () -> Void
+    @Environment(\.isEnabled) private var isEnabled
 
     func makeCoordinator() -> Coordinator {
         Coordinator(onSelectPreset: onSelectPreset, onCustom: onCustom)
@@ -1164,15 +1212,17 @@ private struct WorkDurationMenuButton: NSViewRepresentable {
         return button
     }
 
-    func updateNSView(_ button: NSPopUpButton, context: Context) {
-        context.coordinator.onSelectPreset = onSelectPreset
-        context.coordinator.onCustom = onCustom
-        button.setAccessibilityLabel("专注时长：\(selection)分钟")
-        button.toolTip = "切换专注时长"
-
+    static func buildMenu(selection: Int, presets: [Int]) -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
         menu.addItem(NSMenuItem(title: "\(selection)分钟", action: nil, keyEquivalent: ""))
+        if !presets.contains(selection) {
+            let currentItem = NSMenuItem(title: "当前：\(selection) 分钟", action: nil, keyEquivalent: "")
+            currentItem.tag = selection
+            currentItem.state = .on
+            menu.addItem(currentItem)
+            menu.addItem(.separator())
+        }
         for minutes in presets {
             let item = NSMenuItem(title: "\(minutes) 分钟", action: nil, keyEquivalent: "")
             item.tag = minutes
@@ -1183,16 +1233,38 @@ private struct WorkDurationMenuButton: NSViewRepresentable {
         let customItem = NSMenuItem(title: "自定义时长…", action: nil, keyEquivalent: "")
         customItem.tag = -1
         menu.addItem(customItem)
-        button.menu = menu
+        return menu
+    }
+
+    func updateNSView(_ button: NSPopUpButton, context: Context) {
+        context.coordinator.onSelectPreset = onSelectPreset
+        context.coordinator.onCustom = onCustom
+        button.isEnabled = isEnabled
+        context.coordinator.applyMenuIfNeeded(to: button, selection: selection, presets: presets)
     }
 
     final class Coordinator: NSObject {
         var onSelectPreset: (Int) -> Void
         var onCustom: () -> Void
+        var lastSelection: Int?
+        var lastPresets: [Int] = []
+        private(set) var menuBuildCount = 0
 
         init(onSelectPreset: @escaping (Int) -> Void, onCustom: @escaping () -> Void) {
             self.onSelectPreset = onSelectPreset
             self.onCustom = onCustom
+        }
+
+        func applyMenuIfNeeded(to button: NSPopUpButton, selection: Int, presets: [Int]) {
+            guard lastSelection != selection || lastPresets != presets else {
+                return
+            }
+            lastSelection = selection
+            lastPresets = presets
+            menuBuildCount += 1
+            button.setAccessibilityLabel("专注时长：\(selection)分钟")
+            button.toolTip = "切换专注时长"
+            button.menu = WorkDurationMenuButton.buildMenu(selection: selection, presets: presets)
         }
 
         @objc func selectItem(_ sender: NSPopUpButton) {
