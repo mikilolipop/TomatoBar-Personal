@@ -5,12 +5,12 @@ name: tests
 # TomatoBar.app while PRODUCT_NAME is "TomatoBar Personal", and its first step
 # deletes a prerelease tag. See docs/BACKLOG.md P7.
 #
-# `main` is excluded because it is the frozen upstream baseline (90a77d6) and
-# contains neither scripts/test.sh nor Tests/. Note that a push to `main` would
-# run the workflow file from that ref, i.e. the upstream one, not this file.
+# `main` is now the personal main branch, so pushes to `main` (and other
+# branches), `v*` tags, and pull requests all run tests/build/codesign checks.
+# This workflow is verification-only and never creates or modifies Releases.
 on:
   push:
-    branches-ignore: [main]
+    branches: ['**']
     tags: ['v*']
   pull_request:
 
