@@ -12,11 +12,12 @@ struct FocusStore {
         let data = try Data(contentsOf: url)
         let state = try JSONDecoder().decode(FocusState.self, from: data)
         // Keep an untouched copy before the first tagged-format save.
-        let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-        let records = object?["records"] as? [[String: Any]] ?? []
         let backup = url.deletingLastPathComponent().appendingPathComponent("sessions.pre-v1.1.json")
-        if records.contains(where: { $0["tags"] == nil }), !FileManager.default.fileExists(atPath: backup.path) {
-            try FileManager.default.copyItem(at: url, to: backup)
+        if !FileManager.default.fileExists(atPath: backup.path),
+           let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let records = object["records"] as? [[String: Any]],
+           records.contains(where: { $0["tags"] == nil }) {
+            try? FileManager.default.copyItem(at: url, to: backup)
         }
         return state
     }

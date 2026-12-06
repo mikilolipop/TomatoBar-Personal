@@ -92,6 +92,26 @@ check(editable.records.allSatisfy { $0.tags.isEmpty }, "legacy records default t
 let backup = dir.appendingPathComponent("sessions.pre-v1.1.json")
 let backupData = try Data(contentsOf: backup)
 check(backupData == legacyData, "legacy backup retains exact bytes")
+
+// B1-6 regression: if writing sessions.pre-v1.1.json fails (e.g. read-only directory),
+// load() must still return the decoded state instead of throwing into loadFailed.
+do {
+    let roDir = FileManager.default.temporaryDirectory.appendingPathComponent("b1-6-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: roDir, withIntermediateDirectories: true)
+    defer {
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: roDir.path)
+        try? FileManager.default.removeItem(at: roDir)
+    }
+    let roSessions = roDir.appendingPathComponent("sessions.json")
+    try legacyData.write(to: roSessions)
+    try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: roDir.path)
+    let roStore = FocusStore(url: roSessions)
+    let loaded = try roStore.load()
+    check(loaded.records.count == editable.records.count && loaded.records.allSatisfy { $0.tags.isEmpty },
+          "FocusStore.load returns decoded pre-v1.1 state even when backup copy fails")
+    check(!FileManager.default.fileExists(atPath: roDir.appendingPathComponent("sessions.pre-v1.1.json").path),
+          "read-only directory prevents backup creation without blocking load")
+}
 let original = editable.records[0]
 let originalPhase = editable.phase
 try editable.editRecord(id: original.id, name: "  课程任务  ", tags: [" 学习 ", "", "学习", "Swift", "swift", "课程"])
