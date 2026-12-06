@@ -106,11 +106,64 @@ do {
     try legacyData.write(to: roSessions)
     try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: roDir.path)
     let roStore = FocusStore(url: roSessions)
-    let loaded = try roStore.load()
+    var loaded = try roStore.load()
     check(loaded.records.count == editable.records.count && loaded.records.allSatisfy { $0.tags.isEmpty },
           "FocusStore.load returns decoded pre-v1.1 state even when backup copy fails")
     check(!FileManager.default.fileExists(atPath: roDir.appendingPathComponent("sessions.pre-v1.1.json").path),
           "read-only directory prevents backup creation without blocking load")
+    check(roStore.pendingLegacyBackup, "failed legacy backup arms the save-time backup guard")
+    // The sole original must never be overwritten while it has no valid backup.
+    try loaded.editRecord(id: loaded.records[0].id, name: "QA 改名", tags: ["学习"])
+    var roSaveThrew = false
+    do { try roStore.save(loaded) } catch { roSaveThrew = true }
+    check(roSaveThrew, "save refuses to proceed while the legacy backup cannot be written")
+    let roAfterRefusal = try Data(contentsOf: roSessions)
+    check(roAfterRefusal == legacyData,
+          "refused save leaves the original pre-v1.1 sessions.json byte-identical")
+    check(roStore.pendingLegacyBackup, "refused save keeps the backup guard armed")
+    // Once the directory is writable, the next save writes the backup first, then the file.
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: roDir.path)
+    try roStore.save(loaded)
+    let roBackup = roDir.appendingPathComponent("sessions.pre-v1.1.json")
+    let roBackupBytes = try Data(contentsOf: roBackup)
+    check(roBackupBytes == legacyData,
+          "recovered save creates sessions.pre-v1.1.json with the exact original bytes")
+    let roReloaded = try roStore.load()
+    check(roReloaded.records[0].name == "QA 改名" && roReloaded.records[0].tags == ["学习"] && !roStore.pendingLegacyBackup,
+          "recovered save persists the new tagged sessions.json and disarms the guard")
+    let roBackupAfterReload = try Data(contentsOf: roBackup)
+    check(roBackupAfterReload == legacyData, "reloading the tagged file leaves the backup untouched")
+}
+
+// B1-6 regression: a directory squatting on sessions.pre-v1.1.json (or an empty leftover)
+// is not a backup. load() still succeeds, but save() must refuse to overwrite the original.
+do {
+    let collisionDir = FileManager.default.temporaryDirectory.appendingPathComponent("b1-6-collision-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: collisionDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: collisionDir) }
+    let collisionSessions = collisionDir.appendingPathComponent("sessions.json")
+    try legacyData.write(to: collisionSessions)
+    let collisionBackup = collisionDir.appendingPathComponent("sessions.pre-v1.1.json")
+    try FileManager.default.createDirectory(at: collisionBackup, withIntermediateDirectories: true)
+    try Data("occupied".utf8).write(to: collisionBackup.appendingPathComponent("keep.txt"))
+    let collisionStore = FocusStore(url: collisionSessions)
+    let collisionLoaded = try collisionStore.load()
+    check(collisionLoaded.records.count == editable.records.count && collisionStore.pendingLegacyBackup,
+          "backup-path directory collision still loads and arms the backup guard")
+    var collisionThrew = false
+    do { try collisionStore.save(collisionLoaded) } catch { collisionThrew = true }
+    let collisionOriginal = try Data(contentsOf: collisionSessions)
+    check(collisionThrew && collisionOriginal == legacyData,
+          "directory collision makes save throw and leaves the original sessions.json untouched")
+
+    // A 0-byte leftover backup is replaced by a real copy on load.
+    try FileManager.default.removeItem(at: collisionBackup)
+    try Data().write(to: collisionBackup)
+    let emptyBackupStore = FocusStore(url: collisionSessions)
+    _ = try emptyBackupStore.load()
+    let rewrittenBackup = try Data(contentsOf: collisionBackup)
+    check(!emptyBackupStore.pendingLegacyBackup && rewrittenBackup == legacyData,
+          "an empty leftover backup is not trusted and is rewritten with the original bytes")
 }
 
 // B3: Single-pass decoder tracker flags missing tags and ignores modern empty-tag arrays
@@ -125,6 +178,10 @@ do {
     _ = try modernStore.load()
     check(!FileManager.default.fileExists(atPath: modernDir.appendingPathComponent("sessions.pre-v1.1.json").path),
           "modern records with empty tags array do not trigger pre-v1.1 backup")
+    check(!modernStore.pendingLegacyBackup, "modern files never arm the legacy backup guard")
+    try modernStore.save(modernState)
+    check(!FileManager.default.fileExists(atPath: modernDir.appendingPathComponent("sessions.pre-v1.1.json").path),
+          "saving a modern file never creates a pre-v1.1 backup")
 }
 let original = editable.records[0]
 let originalPhase = editable.phase

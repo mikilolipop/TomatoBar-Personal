@@ -1247,6 +1247,59 @@ do {
           "clearing hasActiveEditor while closed tears down retained contentViewController")
 }
 
+// B1-6: a pre-v1.1 sessions.json in a read-only folder, end to end through the real TBTimer.
+// Reading must succeed, but no write may replace the sole original until its backup exists.
+do {
+    let legacyDir = scratch.appendingPathComponent("b1-6-legacy-bridge")
+    try FileManager.default.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: legacyDir.path) }
+    var legacySeed = FocusState()
+    legacySeed.records = [record("旧版"), record("旧版二")]
+    var legacyObject = try JSONSerialization.jsonObject(with: JSONEncoder().encode(legacySeed)) as! [String: Any]
+    var legacyRecordObjects = legacyObject["records"] as! [[String: Any]]
+    for index in legacyRecordObjects.indices { legacyRecordObjects[index].removeValue(forKey: "tags") }
+    legacyObject["records"] = legacyRecordObjects
+    let legacyBytes = try JSONSerialization.data(withJSONObject: legacyObject)
+    let legacyURL = legacyDir.appendingPathComponent("sessions.json")
+    try legacyBytes.write(to: legacyURL)
+    try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: legacyDir.path)
+    let legacyStore = FocusStore(url: legacyURL)
+    let legacyTimer = TBTimer(store: legacyStore)
+    check(legacyTimer.storageError == nil && legacyTimer.state.records.count == 2 &&
+          legacyTimer.state.records.allSatisfy { $0.tags.isEmpty } && legacyStore.pendingLegacyBackup,
+          "pre-v1.1 file in a read-only folder loads cleanly with the backup guard armed")
+    let legacyFirst = legacyTimer.state.records[0]
+    check(legacyTimer.editRecord(id: legacyFirst.id, name: "QA 改名", tags: ["学习"], expected: legacyFirst) != nil &&
+          legacyTimer.state.records[0] == legacyFirst,
+          "editRecord fails safely while the legacy backup cannot be written")
+    let bytesAfterEdit = try Data(contentsOf: legacyURL)
+    check(bytesAfterEdit == legacyBytes, "refused edit leaves the original pre-v1.1 bytes untouched")
+    legacyTimer.startWork()
+    check(legacyTimer.storageError != nil && legacyTimer.hasUnsavedChanges,
+          "startWork surfaces the refused save instead of silently overwriting the original")
+    let bytesAfterStart = try Data(contentsOf: legacyURL)
+    check(bytesAfterStart == legacyBytes && !FileManager.default.fileExists(atPath: legacyStore.legacyBackupURL.path),
+          "refused checkpoint keeps the original byte-identical and invents no backup")
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: legacyDir.path)
+    legacyTimer.retryStorage()
+    check(legacyTimer.storageError == nil && !legacyStore.pendingLegacyBackup,
+          "retryStorage succeeds once the folder is writable and disarms the guard")
+    let legacyBackupBytes = try Data(contentsOf: legacyStore.legacyBackupURL)
+    check(legacyBackupBytes == legacyBytes, "retryStorage writes sessions.pre-v1.1.json with the exact original bytes first")
+    let recoveredDisk = try FocusStore(url: legacyURL).load()
+    check(recoveredDisk.phase == .work && recoveredDisk.records.count == 2,
+          "retried checkpoint persists the running session in the tagged format")
+    let legacyCurrent = legacyTimer.state.records[0]
+    check(legacyTimer.editRecord(id: legacyCurrent.id, name: "QA 改名", tags: ["学习"], expected: legacyCurrent) == nil &&
+          legacyTimer.storageError == nil,
+          "editRecord succeeds after recovery")
+    let editedDisk = try FocusStore(url: legacyURL).load()
+    let backupAfterEdit = try Data(contentsOf: legacyStore.legacyBackupURL)
+    check(editedDisk.records[0].name == "QA 改名" && editedDisk.records[0].tags == ["学习"] && backupAfterEdit == legacyBytes,
+          "recovered edit persists to sessions.json while the backup keeps the original bytes")
+    legacyTimer.cancel()
+}
+
 print("PASS: \(checks) actual TBTimer bridge checks; isolated QA13 IO, no UI interaction")
 withExtendedLifetime(observation) {}
 
