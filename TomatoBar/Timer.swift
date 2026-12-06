@@ -178,6 +178,7 @@ final class TBTimer: ObservableObject {
     }
 
     func setEventName(_ value: String) {
+        guard storageError == nil else { return }
         eventName = value
         if let id = state.currentTodoID {
             let todo = state.todos.first(where: { $0.id == id })

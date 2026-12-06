@@ -411,11 +411,29 @@ try Data("broken".utf8).write(to: reloadURL)
 let reloadTimer = TBTimer(store: reloadStore)
 check(reloadTimer.storageError != nil, "reload probe starts from an unreadable file")
 reloadTimer.setEventName("临时名字")
+check(reloadTimer.eventName != "临时名字",
+      "setEventName is gated while storageError is active on failed load")
 try reloadStore.save(reloadSeed)
 reloadTimer.retryStorage()
 check(reloadTimer.storageError == nil && reloadTimer.state.currentTodoID == reloadTodo,
       "retryStorage recovers the selection")
 check(reloadTimer.eventName == "恢复任务", "a successful reload re-mirrors the recovered selection")
+
+// B1-5: setEventName must also be gated under write failure so it never drops todo selection
+// or attempts persist() while storageError is active.
+reloadTimer.selectCurrentTodo(reloadTodo)
+let reloadEventBeforeError = reloadTimer.eventName
+try FileManager.default.removeItem(at: reloadDir)
+try Data("blocker".utf8).write(to: reloadDir)
+reloadTimer.startWork()
+check(reloadTimer.storageError != nil && reloadTimer.state.currentTodoID == reloadTodo,
+      "write failure surfaces storageError while preserving currentTodoID")
+reloadTimer.setEventName("磁盘错误期间修改")
+check(reloadTimer.eventName == reloadEventBeforeError && reloadTimer.state.currentTodoID == reloadTodo,
+      "setEventName does not mutate eventName or currentTodoID under write storageError")
+try FileManager.default.removeItem(at: reloadDir)
+reloadTimer.retryStorage()
+reloadTimer.cancel()
 
 // Bounded summary cache: eviction must drop only filtered summaries, so the unfiltered
 // one every panel reads stays cached across a category switch.
@@ -687,6 +705,59 @@ do {
           "confirming attention from Tomy automatically dismisses TBReminder and starts rest")
     reminder.dismiss()
     reminderController.shutdown()
+
+    // B1-5: TBReminder dynamically resizes when storageError appears and dismisses/shrinks when cleared
+    let resizeDir = scratch.appendingPathComponent("reminder-resize")
+    let resizeStore = FocusStore(url: resizeDir.appendingPathComponent("sessions.json"))
+    var resizeSeed = FocusState()
+    resizeSeed.phase = .workFinished
+    resizeSeed.name = "提醒测试"
+    try resizeStore.save(resizeSeed)
+    let resizeTimer = TBTimer(store: resizeStore)
+    let resizeReminder = TBReminder()
+    resizeReminder.show(timer: resizeTimer)
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+    let reminderPanel = NSApp.windows.last(where: { $0.title == "番茄钟 · 时间到了" && $0.isVisible })
+    let baseHeight = reminderPanel?.contentView?.frame.height ?? 0
+    check(resizeReminder.isVisible && baseHeight > 0, "TBReminder shows visible panel with initial height")
+
+    // Trigger write failure on stop(): panel must remain visible and grow to fit the error banner
+    try FileManager.default.removeItem(at: resizeDir)
+    try Data("blocker".utf8).write(to: resizeDir)
+    resizeTimer.stop()
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+    let errorHeight = reminderPanel?.contentView?.frame.height ?? 0
+    check(resizeReminder.isVisible && resizeTimer.storageError != nil && errorHeight > baseHeight + 10,
+          "TBReminder stays open and grows vertically when storageError banner appears")
+
+    // Recover disk and retry: panel automatically dismisses because phase is now .idle
+    try FileManager.default.removeItem(at: resizeDir)
+    resizeTimer.retryStorage()
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+    check(!resizeReminder.isVisible && resizeTimer.storageError == nil,
+          "TBReminder dismisses once retryStorage clears storageError in non-attention phase")
+
+    // Also verify shrinking when storageError clears while still in .workFinished
+    let shrinkDir = scratch.appendingPathComponent("reminder-shrink")
+    let shrinkStore = FocusStore(url: shrinkDir.appendingPathComponent("sessions.json"))
+    var shrinkSeed = FocusState()
+    shrinkSeed.phase = .workFinished
+    shrinkSeed.name = "收缩测试"
+    try shrinkStore.save(shrinkSeed)
+    let shrinkTimer = TBTimer(store: shrinkStore)
+    try FileManager.default.removeItem(at: shrinkDir)
+    try Data("blocker".utf8).write(to: shrinkDir)
+    shrinkTimer.pause() // Triggers persist() failure while keeping .workFinished
+    resizeReminder.show(timer: shrinkTimer)
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+    let shrinkErrorHeight = reminderPanel?.contentView?.frame.height ?? 0
+    try FileManager.default.removeItem(at: shrinkDir)
+    shrinkTimer.retryStorage()
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+    let shrinkCleanHeight = reminderPanel?.contentView?.frame.height ?? 0
+    check(resizeReminder.isVisible && shrinkTimer.storageError == nil && shrinkCleanHeight < shrinkErrorHeight - 10,
+          "TBReminder remains open in .workFinished and shrinks back after storageError clears")
+    resizeReminder.dismiss()
 }
 
 do {

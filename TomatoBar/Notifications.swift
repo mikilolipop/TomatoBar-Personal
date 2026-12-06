@@ -22,20 +22,43 @@ final class TBReminder {
         }
         let content = NSHostingView(rootView: ReminderView(timer: timer) { [weak self] in self?.dismiss() })
         panel?.contentView = content
+        content.layoutSubtreeIfNeeded()
         panel?.setContentSize(content.fittingSize)
         panel?.center()
         NSApp.activate(ignoringOtherApps: true)
         panel?.makeKeyAndOrderFront(nil)
         panel?.orderFrontRegardless()
 
-        stateCancellable = timer.$state
+        stateCancellable = Publishers.CombineLatest(timer.$state, timer.$storageError)
             .receive(on: RunLoop.main)
-            .sink { [weak self, weak timer] state in
+            .sink { [weak self, weak timer] state, storageError in
                 guard let self = self, let timer = timer else { return }
-                if !state.needsAttention && !timer.state.needsAttention && timer.storageError == nil {
+                if !state.needsAttention && !timer.state.needsAttention &&
+                    storageError == nil && timer.storageError == nil {
                     self.dismiss()
+                } else {
+                    self.resizeToFitContent()
                 }
             }
+    }
+
+    private func resizeToFitContent() {
+        guard let panel = panel, panel.isVisible, let contentView = panel.contentView else { return }
+        contentView.layoutSubtreeIfNeeded()
+        let targetSize = contentView.fittingSize
+        guard targetSize.width > 0, targetSize.height > 0 else { return }
+        let previousFrame = panel.frame
+        panel.setContentSize(targetSize)
+        var updatedFrame = panel.frame
+        updatedFrame.origin.x = previousFrame.midX - updatedFrame.width / 2
+        updatedFrame.origin.y = previousFrame.maxY - updatedFrame.height
+        if let visible = (panel.screen ?? NSScreen.main)?.visibleFrame {
+            updatedFrame.origin.x = min(max(updatedFrame.origin.x, visible.minX),
+                                        max(visible.minX, visible.maxX - updatedFrame.width))
+            updatedFrame.origin.y = min(max(updatedFrame.origin.y, visible.minY),
+                                        max(visible.minY, visible.maxY - updatedFrame.height))
+        }
+        panel.setFrameOrigin(updatedFrame.origin)
     }
 
     func dismiss() {
