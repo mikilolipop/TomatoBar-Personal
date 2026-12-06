@@ -44,7 +44,7 @@
       if (!Array.isArray(release.assets) || typeof release.tag_name !== "string") return;
       var packages = {};
       release.assets.forEach(function (asset) {
-        var match = /^TomatoBarPersonal-[\d.]+\.(dmg|zip)$/.exec(asset.name);
+        var match = /^TomatoBarPersonal-v?[\d.]+(?:-[\w.]+)?\.(dmg|zip)$/.exec(asset.name);
         if (match && typeof asset.browser_download_url === "string") {
           var url = new URL(asset.browser_download_url);
           if (url.origin === "https://github.com" && url.pathname.startsWith("/mikilolipop/TomatoBar-Personal/releases/download/")) {
@@ -60,8 +60,8 @@
             document.querySelectorAll('[data-download-size="' + type + '"]').forEach(function (label) { label.textContent = (packages[type].size / 1048576).toFixed(1) + " MB"; });
           }
         });
+        document.querySelectorAll("[data-release-version]").forEach(function (label) { label.textContent = release.tag_name; });
       }
-      document.querySelectorAll("[data-release-version]").forEach(function (label) { label.textContent = release.tag_name; });
     })
     .catch(function () { /* The static links remain usable. */ })
     .finally(function () { clearTimeout(timeout); });
