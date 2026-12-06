@@ -1044,6 +1044,20 @@ do {
     check(DeleteConfirmation.clearCompletedLooseMessage(count: 4).contains("4") &&
           DeleteConfirmation.clearCompletedLooseMessage(count: 4).contains("保留"),
           "batch clear message shows count and history preservation")
+
+    // B1-5: TimerCard / ExpandedTimer primary action disabled consistency under storageError
+    check(TimerCard.isPrimaryActionDisabled(phase: .idle, storageError: "磁盘已满"),
+          "primary action is disabled on idle when storageError is present")
+    check(TimerCard.isPrimaryActionDisabled(phase: .restFinished, storageError: "磁盘已满"),
+          "primary action is disabled on restFinished when storageError is present")
+    check(!TimerCard.isPrimaryActionDisabled(phase: .work, storageError: "磁盘已满"),
+          "pause/resume remains enabled during active work even when storageError is present")
+    check(!TimerCard.isPrimaryActionDisabled(phase: .rest, storageError: "磁盘已满"),
+          "pause/resume remains enabled during active rest even when storageError is present")
+    check(!TimerCard.isPrimaryActionDisabled(phase: .workFinished, storageError: "磁盘已满"),
+          "open-reminder action remains enabled on workFinished even when storageError is present")
+    check(!TimerCard.isPrimaryActionDisabled(phase: .idle, storageError: nil),
+          "primary action is enabled on idle when storageError is nil")
 }
 
 print("PASS: \(checks) actual TBTimer bridge checks; isolated QA13 IO, no UI interaction")

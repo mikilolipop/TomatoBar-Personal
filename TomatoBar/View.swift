@@ -320,6 +320,7 @@ struct TBPopoverView: View {
                             Text(timer.state.phase == .work ? "结束并记录" : "跳过休息")
                                 .frame(maxWidth: .infinity)
                         }.buttonStyle(GardenSecondaryButtonStyle())
+                            .disabled(timer.state.phase == .rest && timer.storageError != nil)
                         if timer.state.phase == .rest {
                             Button { timer.stop() } label: {
                                 Text("结束本组").frame(maxWidth: .infinity)

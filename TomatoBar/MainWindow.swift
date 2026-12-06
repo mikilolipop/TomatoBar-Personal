@@ -898,11 +898,13 @@ struct MainWindowView: View {
     @ViewBuilder
     private func todoRow(_ todo: FocusTodo, isSubtask: Bool = false) -> some View {
         let isCurrent = timer.state.currentTodoID == todo.id
+        let isStorageBlocked = history.session.storageError != nil
         TodoRowView(
             todo: todo,
             isSubtask: isSubtask,
             isCurrent: isCurrent,
-            isBlocked: history.session.isTiming || history.session.needsAttention || history.session.storageError != nil,
+            isBlocked: history.session.isTiming || history.session.needsAttention || isStorageBlocked,
+            isStorageBlocked: isStorageBlocked,
             timer: timer,
             editingTodoID: $editingTodoID,
             editingTodoTitle: $editingTodoTitle,
@@ -1039,6 +1041,11 @@ struct MainWindowView: View {
 struct TimerCard: View {
     @ObservedObject var timer: TBTimer
     @Binding var expanded: Bool
+
+    static func isPrimaryActionDisabled(phase: FocusPhase, storageError: String?) -> Bool {
+        storageError != nil && (phase == .idle || phase == .restFinished)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 14) {
@@ -1089,6 +1096,7 @@ struct TimerCard: View {
                             .menuStyle(.borderlessButton)
                             .menuIndicator(.hidden)
                             .frame(width: 20, height: 20)
+                            .disabled(timer.storageError != nil)
 
                             Button {
                                 timer.selectCurrentTodo(nil)
@@ -1097,6 +1105,7 @@ struct TimerCard: View {
                             }
                             .buttonStyle(.plain)
                             .help("切回自由专注")
+                            .disabled(timer.storageError != nil)
                         }
                     } else {
                         HStack(spacing: 8) {
@@ -1104,6 +1113,7 @@ struct TimerCard: View {
                                 get: { timer.eventName },
                                 set: { timer.setEventName($0) }
                             )).textFieldStyle(.plain).font(.system(size: 14))
+                                .disabled(timer.storageError != nil)
 
                             if !timer.state.pendingTodos.isEmpty {
                                 Menu {
@@ -1123,6 +1133,7 @@ struct TimerCard: View {
                                 }
                                 .menuStyle(.borderlessButton)
                                 .menuIndicator(.hidden)
+                                .disabled(timer.storageError != nil)
                             }
 
                             Menu {
@@ -1142,6 +1153,7 @@ struct TimerCard: View {
                             }
                             .menuStyle(.borderlessButton)
                             .menuIndicator(.hidden)
+                            .disabled(timer.storageError != nil)
                         }
                     }
                 } else {
@@ -1163,10 +1175,12 @@ struct TimerCard: View {
                     if timer.state.phase == .rest {
                         Button("跳过休息") { timer.skipRest() }
                             .buttonStyle(.bordered)
+                            .disabled(timer.storageError != nil)
                     }
                 }
                 Button(timer.state.isTiming ? (timer.state.paused ? "继续" : "暂停") : timer.state.needsAttention ? "查看提醒" : "开始专注") { timer.primaryAction() }
-                    .buttonStyle(.borderedProminent).disabled(timer.storageError != nil && timer.state.phase == .idle)
+                    .buttonStyle(.borderedProminent)
+                    .disabled(Self.isPrimaryActionDisabled(phase: timer.state.phase, storageError: timer.storageError))
                 Button { expanded = true } label: { GardenActionIcon(name: "arrow.up.left.and.arrow.down.right") }
                     .buttonStyle(.plain).help("展开倒计时").accessibilityLabel("展开倒计时")
             }
@@ -1215,6 +1229,7 @@ struct ExpandedTimer: View {
                         get: { timer.eventName },
                         set: { timer.setEventName($0) }
                     )).textFieldStyle(.roundedBorder).frame(width: 300)
+                        .disabled(timer.storageError != nil)
                 }
             }
             else { Text(timer.state.name).font(.title3).lineLimit(2) }
@@ -1225,6 +1240,7 @@ struct ExpandedTimer: View {
                     Text(timer.state.isTiming ? (timer.state.paused ? "继续专注" : "暂停") : timer.state.needsAttention ? "查看提醒" : "开始专注")
                         .frame(maxWidth: .infinity)
                 }.buttonStyle(GardenPrimaryButtonStyle())
+                    .disabled(TimerCard.isPrimaryActionDisabled(phase: timer.state.phase, storageError: timer.storageError))
                 if timer.state.isTiming {
                     HStack(spacing: 10) {
                         Button {
@@ -1236,6 +1252,7 @@ struct ExpandedTimer: View {
                         } label: {
                             Text(timer.state.phase == .work ? "结束并记录" : "跳过休息").frame(maxWidth: .infinity)
                         }.buttonStyle(.bordered)
+                            .disabled(timer.state.phase == .rest && timer.storageError != nil)
                         if timer.state.phase == .rest {
                             Button { timer.stop() } label: {
                                 Text("结束本组").frame(maxWidth: .infinity)
@@ -1253,6 +1270,20 @@ struct ExpandedTimer: View {
                     }
                 }
             }.frame(maxWidth: 340)
+            if let error = timer.storageError {
+                VStack(spacing: 8) {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundColor(.red)
+                        .multilineTextAlignment(.center)
+                    HStack(spacing: 10) {
+                        Button(timer.storageRetryTitle) { timer.retryStorage() }
+                        Button("打开记录文件夹") { timer.openRecordsFolder() }
+                    }
+                    .font(.caption)
+                }
+                .frame(maxWidth: 380)
+            }
         // Height follows the content: a fixed frame smaller than the work-state stack
         // clipped the caption against the sheet edge on both earlier attempts.
         }.padding(28).frame(width: 540)
@@ -1346,6 +1377,7 @@ struct TodoRowView: View {
     /// storage failure). Passed in from the parent's observed history session, so the
     /// row never has to observe the ticking timer itself.
     let isBlocked: Bool
+    let isStorageBlocked: Bool
     let timer: TBTimer
     @Binding var editingTodoID: UUID?
     @Binding var editingTodoTitle: String
@@ -1367,6 +1399,7 @@ struct TodoRowView: View {
             .buttonStyle(.plain)
             .help(todo.isCompleted ? "标记为未完成" : "标记完成")
             .accessibilityLabel("\(todo.isCompleted ? "标记为未完成" : "标记完成")：\(todo.title)")
+            .disabled(isStorageBlocked)
 
             if editingTodoID == todo.id {
                 TextField("待办名称", text: $editingTodoTitle)
@@ -1390,6 +1423,7 @@ struct TodoRowView: View {
                     }
                     .buttonStyle(.plain)
                     .help("设为当前专注任务")
+                    .disabled(isStorageBlocked)
                 }
 
                 let seconds = timer.state.focusSeconds(forTodo: todo.id)
@@ -1466,6 +1500,7 @@ struct TodoRowView: View {
                 .frame(width: 24, height: 24)
                 .overlay(GardenActionIcon(name: "ellipsis", pointSize: 13).allowsHitTesting(false))
                 .opacity(isHovered || isCurrent ? 1.0 : 0.0)
+                .disabled(isStorageBlocked)
                 .accessibilityLabel("更多待办操作：\(todo.title)").help("待办操作")
             }
         }
