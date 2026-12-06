@@ -2,15 +2,15 @@
 
 **易变层** —— 每次会话结束时更新。稳定约定见 [`../AGENTS.md`](../AGENTS.md)，Git 工作流见 [`GIT_WORKFLOW.md`](GIT_WORKFLOW.md)，问题清单见 [`BACKLOG.md`](BACKLOG.md)。
 
-最后更新：2026-12-06，by Antigravity · **Phase 0.5B 缺陷修复、体验打磨与 B3 性能优化（分支 `fix/phase-0.5b` 待合入 `main`）**：
-- **分支与版本边界**：全部修复与优化以独立主题分支 `fix/phase-0.5b` 提交（基于 `main` `b39f400`，待用户确认后合入 `main`）；`main` 维持 `b39f400` 未动，版本号维持 `3.11.0`（build `8` / V1.5.0）未升版，`/Applications/TomatoBar Personal.app` 与真实容器数据均未改动。
+最后更新：2026-12-06，by Antigravity · **Phase 0.5B 缺陷修复、体验打磨与 B3 性能优化（已通过合入前全部核验并快进合入 `main`）**：
+- **分支与版本边界**：全部修复、优化与合入前核验以独立主题分支 `fix/phase-0.5b` 完成（基于 `main` `b39f400`，经独立复审与隔离 QA 后快进合入 `main` 并清理主题分支）；版本号维持 `3.11.0`（build `8` / V1.5.0）未升版，`/Applications/TomatoBar Personal.app` 与真实容器数据均未改动；Phase 0.5C 深色模式待用户视觉设计确认后启动。
 - **B1 可靠性与数据一致性（6 项）**：
   - `B1-1`（`State.swift`、`Timer.swift`）：修复 `.work` 中途切换任务后完成/删除新任务导致 `seriesTodoID` 残留旧任务的幽灵归属，并加固 `startWork` 回退过滤与手动/空名自由专注隔离；
   - `B1-2`（`Timer.swift`）：`editRecord` / `deleteRecord` 写盘成功后先清 `storageError = nil` 再同步 `history.update(...)`，解除恢复后的主窗口锁定；
   - `B1-3`（`MainWindow.swift`）：`NewProjectSheet` / `EditProjectSheet` 改用多标签 `ProjectFormSheet` 编辑（保留全部已有标签与自定义输入）；
   - `B1-4`（`State.swift`、`MainWindow.swift`、`View.swift`）：按风险分级确认删除大任务/待办/批量清理，提示子任务解绑或记录保留语义；
   - `B1-5`（`Timer.swift`、`Notifications.swift`、`MainWindow.swift`、`View.swift`）：`storageError != nil` 时拦截 `setEventName` 并统一主窗口/悬浮窗输入禁用态；`TBReminder` 订阅 `$state` + `$storageError` 动态 `layoutSubtreeIfNeeded()` / `setContentSize()` 防错误栏裁切；
-  - `B1-6`（`Log.swift`）：`FocusStore.load()` 先检查 `sessions.pre-v1.1.json` 不存在再检测并改为 best-effort（`try?`），备份失败不再阻断可读数据加载。
+  - `B1-6`（`Log.swift`）：`FocusStore.load()` 原子写入 `sessions.pre-v1.1.json` 并在备份失败时不阻断加载，同时由引用盒 `BackupGuard`（`pendingLegacyBackup`）在 `save(_:)` 前强制兜底写入并校验非空非目录备份，未建好有效备份前拒绝覆盖唯一原始 pre-v1.1 `sessions.json`（现代 v1.1+ 库零额外 I/O）。
 - **B2 体验、桌面宠与视觉修复（8 项）**：
   - `B2-1`（`App.swift`、`View.swift`）：切换 Popover 路由时重测 `fittingSize` 并按屏幕可用高度裁剪，超限时启用 `ScrollView` 回退；
   - `B2-2` & `B2-6`（`View.swift`、`MainWindow.swift`）：主窗口复用原生预设时长菜单与 `NSPopUpButton` 菜单缓存；Popover 设置页补齐与主窗口对齐（长休息/每组/桌面伴侣尺寸/锁定穿透/彩蛋）；
@@ -31,7 +31,11 @@
   - 不触碰 `TomyDesktopPet.swift:166` `.high` 插值；
   - 不删 5 处历史桌宠预览目录（0 B 进包、0 MB 运行内存）；
   - 本阶段不改 `Assets.xcassets` 图片素材（`PixelPlant`/大分辨率 PNG 留待视觉专项评估）。
-- **验证与验收边界**：全部 4 项闸门在 `fix/phase-0.5b`（`bc02f36`）实测通过：`sh scripts/test.sh`（`388` 项领域检查）、`sh scripts/build.sh`（universal Release `arm64 + x86_64` clean build + `codesign --verify --deep --strict`）、`TOMATOBAR_BUILD_DIR=/tmp/TomatoBar-personal-build sh scripts/test-bridge.sh`（`309` 项真实 `TBTimer`/AppKit 桥接检查，隔离 QA13 临时目录）、`sh scripts/test-launch-context.sh`（`8` 项合成启动检查）。按 `AGENTS.md` 边界，交互式 GUI/视觉与真实多屏手感待合入前或合入后实机目视验收。
+- **合入前 3 项专项核验与补强（`04a412d`、`ee51b56` + QA14）**：
+  - **Check 1（`04a412d` — B1-6 遗留备份全生命周期守护）**：修复备份失败后下一次 `save()` 直接覆写唯一原版 pre-v1.1 `sessions.json` 的漏洞；可读旧库在只读目录/目录占位等场景下仍可正常加载，但任何 `save()` 写盘前必先原子创建并校验非空常规文件 `sessions.pre-v1.1.json`（目录占位与 0 字节残余均不采信），失败即抛错保底原文件；恢复可写后 `retryStorage()` / `editRecord()` 先落备份再落新格式。
+  - **Check 2（`ee51b56` — 停用空闲 1Hz 后 5 大日历与缓存边界）**：`TBTimer` 新增监听 `.NSSystemClockDidChange`（空闲刷新 `now`、运行态立即 `tick()`），`.NSSystemTimeZoneDidChange` 先调用 `NSTimeZone.resetSystemTimeZone()`；`FocusHistory.updateCalendar(at:calendar:)` 返回变更布尔并在日/历法变更时立即清 `todayCache`、切时区时清 `summaries`；`TBTimer.refreshCalendarIfNeeded(at:calendar:)` 在 `calendarChanged` 为真时无条件发布 `@Published now`（修复同一瞬间跨午夜切时区未发布的盲区）。实测覆盖空闲跨午夜、正反向改表、同瞬间 `UTC→UTC+9` 时区切换、真实系统时钟通知、记录编辑/删除即时失效、暂停睡眠唤醒后继续（不计入睡眠/暂停时长）。
+  - **Check 3（隔离 QA14 实机交互验收，`cua-driver` 全程绑定 QA14 PID）**：在独立容器 `com.dilyar.TomatoBarPersonal.QA14` 中全部通过：主窗口 `TimerCard` 与 Popover 预设时长菜单及自定义 `30 分钟` 保存、`EditProjectSheet` 3 标签保留与单「取消」按钮、分级删除确认（0 秒待办免弹窗直接删 / 有历史待办·大任务·清空已完成弹窗确认保留历史）、Popover 点击/路由切换/`.records` 滚动/`gentleAnimations` 开关切换、以及置顶提醒窗 `「番茄钟 · 时间到了」` 启动展示与「跳过休息」关闭。**延后至 Phase 0.5D**：物理多屏热插拔、物理登录项自启实测、以及 Popover `.intervals` 前台键盘输入。
+- **验证与验收边界**：全部 4 项闸门在 `fix/phase-0.5b`（`ee51b56`）实测通过：`sh scripts/test.sh`（`400` 项领域检查）、`sh scripts/build.sh`（universal Release `arm64 + x86_64` clean build + `codesign --verify --deep --strict`）、`TOMATOBAR_BUILD_DIR=/tmp/TomatoBar-personal-build sh scripts/test-bridge.sh`（`340` 项真实 `TBTimer`/AppKit 桥接检查，隔离 QA13 临时目录）、`sh scripts/test-launch-context.sh`（`8` 项合成启动检查）；`verifier`（`bc02f36`）与 `verifier-2`（`ee51b56`）均给出 `APPROVE`。
 
 历史更新：2026-12-06，by Antigravity · **Phase 0.5A 迁移至干净目录 `~/Developer/TomatoBar` 并建立 `main` 个人主线**：
 - **离线备份与安全边界**：先在 `~/Backups/TomatoBarPersonal-Phase0.5A-20261206/` 完成四重冷备与 SHA-256 自检（完整 Git bundle + `.git` 快照 + 76 个未跟踪 `docs/` 文件归档 + 真实容器 `TomatoBarPersonal-AppSupport` 与 plist + `/Applications/TomatoBar Personal.app` 3.11.0-b8 备份），并经 `/tmp/verify-restore-05a` 恢复演练通过；原目录 `~/Developer/番茄钟项目/TomatoBar`、5 处历史桌宠预览目录、正式安装 App 与真实 `sessions.json` 均保持未改动。
@@ -205,7 +209,7 @@ popover 和到时提醒窗。上面的限制来自旧 System Events / screencapt
 | 项 | 值 |
 |---|---|
 | 正式安装副本 | `/Applications/TomatoBar Personal.app` 当前为 **3.11.0（V1.5.0，build 8）**（Phase 0.5A 未修改或升级） |
-| HEAD | `main` 维持 `b39f400`；Phase 0.5B 全部修复与优化已完成于分支 `fix/phase-0.5b`（待合入 `main`；以 `git log` 为准） |
+| HEAD | Phase 0.5B 已快进合入 `main`（基于原 `b39f400`，当前已合并同步至 `origin/main`；以 `git log` 为准）；版本号维持 `3.11.0 (8)` / V1.5.0（未发布/未安装新版），Phase 0.5C 深色模式待用户视觉设计确认 |
 | 工作区 / 工程路径 | 正式本地仓已迁至 `~/Developer/TomatoBar`（脱离 Google Drive 实时同步，0 处 FileProvider 属性）；原目录 `~/Developer/番茄钟项目/TomatoBar` 仅作历史备份只读保留 |
 | 远程与分支 | `origin` = `mikilolipop/TomatoBar-Personal`（**public**；个人主线 `main` 已快进对齐 `feature/personal-focus`）；`upstream` = `ivoronin/TomatoBar`（只读基线） |
 | 发布入口 | [V1.5.0 / v3.11.0](https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v3.11.0) 为当前 `latest` Release（仅含 macOS 双架构 DMG/ZIP）；[官网下载页](https://mikilolipop.github.io/TomatoBar-Personal/)（Phase 0.5A 未部署） |
