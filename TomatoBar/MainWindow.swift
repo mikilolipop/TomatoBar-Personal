@@ -1480,10 +1480,6 @@ struct NewProjectSheet: View {
                 Text("新建大任务")
                     .font(.system(size: 16, weight: .semibold))
                 Spacer()
-                Button("取消", action: onCancel)
-                    .keyboardShortcut(.cancelAction)
-                    .buttonStyle(.plain)
-                    .foregroundColor(Garden.muted)
             }
 
             VStack(alignment: .leading, spacing: 6) {
@@ -1607,10 +1603,6 @@ struct EditProjectSheet: View {
                 Text("编辑大任务")
                     .font(.system(size: 16, weight: .semibold))
                 Spacer()
-                Button("取消", action: onCancel)
-                    .keyboardShortcut(.cancelAction)
-                    .buttonStyle(.plain)
-                    .foregroundColor(Garden.muted)
             }
             VStack(alignment: .leading, spacing: 6) {
                 Text("大任务名称")

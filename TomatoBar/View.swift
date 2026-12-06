@@ -1270,8 +1270,8 @@ struct RecordEditor: View {
         // role: .destructive keeps macOS from making the delete the default button, and
         // .cancelAction binds Escape to cancelling, so the safe action is the default one.
         .alert("删除这段专注记录？", isPresented: $confirmDelete) {
-            // role: .cancel keeps Escape bound to cancelling; defaultAction makes Return
-            // cancel too, so the destructive button can never be the keyboard default.
+            // role: .cancel + .cancelAction keeps Escape bound to cancelling, while
+            // role: .destructive prevents Delete from becoming the keyboard default.
             Button("取消", role: .cancel) {}.keyboardShortcut(.cancelAction)
             Button("删除记录", role: .destructive) { error = onDelete() }
         } message: {
