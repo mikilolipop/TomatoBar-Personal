@@ -442,10 +442,10 @@ final class TBTimer: ObservableObject {
             updated.checkpoint = Date()
             try store.save(updated)
             state = updated
+            storageError = nil
             history.update(from: updated, storageError: storageError)
             lastSave = updated.checkpoint
             lastFailedSave = .distantPast
-            storageError = nil
             return nil
         } catch let error as RecordEditError {
             return error.localizedDescription
@@ -469,10 +469,10 @@ final class TBTimer: ObservableObject {
             updated.checkpoint = Date()
             try store.save(updated)
             state = updated
+            storageError = nil
             history.update(from: updated, storageError: storageError)
             lastSave = updated.checkpoint
             lastFailedSave = .distantPast
-            storageError = nil
             return nil
         } catch let error as RecordEditError {
             return error.localizedDescription

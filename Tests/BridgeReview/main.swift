@@ -130,7 +130,22 @@ try FileManager.default.removeItem(at: backoffDir)
 let backoffRecord = recovering.state.records[0]
 check(recovering.editRecord(id: backoffRecord.id, name: "重命名", tags: backoffRecord.tags, expected: backoffRecord) == nil,
       "direct edit write succeeds once the disk is writable again")
-check(recovering.lastFailedSave == .distantPast && recovering.storageError == nil, "editRecord success also clears the backoff")
+check(recovering.lastFailedSave == .distantPast &&
+      recovering.storageError == nil &&
+      recovering.history.session.storageError == nil,
+      "editRecord success clears the backoff, timer storageError, and history session storageError")
+try FileManager.default.removeItem(at: backoffDir)
+try Data("QA13 backoff".utf8).write(to: backoffDir)
+recovering.startWork()
+check(recovering.storageError != nil && recovering.history.session.storageError != nil,
+      "failed write before deleteRecord surfaces storageError on both timer and history session")
+try FileManager.default.removeItem(at: backoffDir)
+check(recovering.deleteRecord(id: backoffRecord.id) == nil,
+      "deleteRecord succeeds once the disk is writable again")
+check(recovering.lastFailedSave == .distantPast &&
+      recovering.storageError == nil &&
+      recovering.history.session.storageError == nil,
+      "deleteRecord success clears the backoff, timer storageError, and history session storageError")
 
 // P25 regression: the cancel dialog may only open while the session is still .work.
 // pause() ticks first, so clicking at the exact deadline completes instead — the bridge
