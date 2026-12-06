@@ -880,3 +880,26 @@ enum RecordEditError: LocalizedError {
         }
     }
 }
+
+enum AppAppearance: String, CaseIterable, Equatable {
+    case system = "system"
+    case light = "light"
+    case dark = "dark"
+
+    static let defaultsKey = "appAppearance"
+
+    var title: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .light: return "浅色"
+        case .dark: return "深色"
+        }
+    }
+
+    static func fromRaw(_ raw: String?) -> AppAppearance {
+        guard let raw, let resolved = AppAppearance(rawValue: raw) else {
+            return .system
+        }
+        return resolved
+    }
+}

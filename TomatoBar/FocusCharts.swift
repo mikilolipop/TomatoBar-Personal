@@ -1,14 +1,73 @@
 import AppKit
 import SwiftUI
 
+extension AppAppearance {
+    var nsAppearance: NSAppearance? {
+        switch self {
+        case .system: return nil
+        case .light: return NSAppearance(named: .aqua)
+        case .dark: return NSAppearance(named: .darkAqua)
+        }
+    }
+
+    static func current(in defaults: UserDefaults = .standard) -> AppAppearance {
+        fromRaw(defaults.string(forKey: defaultsKey))
+    }
+
+    static func apply(_ appearance: AppAppearance, to app: NSApplication? = NSApp) {
+        let target = appearance.nsAppearance
+        if Thread.isMainThread {
+            app?.appearance = target
+        } else {
+            DispatchQueue.main.async {
+                app?.appearance = target
+            }
+        }
+    }
+}
+
 enum Garden {
     /// One source of truth for palette names and RGB values. The SwiftUI charts and the
     /// AppKit-backed native menu swatches are derived from the same entries, so they cannot
     /// silently drift to different shades.
-    struct RGB {
+    struct RGB: Equatable {
         let red: Double
         let green: Double
         let blue: Double
+    }
+
+    static func isDarkAppearance(_ appearance: NSAppearance) -> Bool {
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    }
+
+    static func dynamicNSColor(
+        name: String,
+        light: RGB,
+        lightAlpha: Double = 1.0,
+        dark: RGB,
+        darkAlpha: Double = 1.0
+    ) -> NSColor {
+        NSColor(name: NSColor.Name(name)) { appearance in
+            let isDark = isDarkAppearance(appearance)
+            let rgb = isDark ? dark : light
+            let alpha = isDark ? darkAlpha : lightAlpha
+            return NSColor(
+                srgbRed: CGFloat(rgb.red),
+                green: CGFloat(rgb.green),
+                blue: CGFloat(rgb.blue),
+                alpha: CGFloat(alpha)
+            )
+        }
+    }
+
+    static func dynamicColor(
+        name: String,
+        light: RGB,
+        lightAlpha: Double = 1.0,
+        dark: RGB,
+        darkAlpha: Double = 1.0
+    ) -> Color {
+        Color(nsColor: dynamicNSColor(name: name, light: light, lightAlpha: lightAlpha, dark: dark, darkAlpha: darkAlpha))
     }
 
     struct PaletteColor {
@@ -16,40 +75,127 @@ enum Garden {
         let red: Double
         let green: Double
         let blue: Double
+        let darkRed: Double
+        let darkGreen: Double
+        let darkBlue: Double
+        let nsColor: NSColor
+        let color: Color
+
+        init(
+            name: String,
+            red: Double,
+            green: Double,
+            blue: Double,
+            darkRed: Double,
+            darkGreen: Double,
+            darkBlue: Double
+        ) {
+            self.name = name
+            self.red = red
+            self.green = green
+            self.blue = blue
+            self.darkRed = darkRed
+            self.darkGreen = darkGreen
+            self.darkBlue = darkBlue
+            let light = RGB(red: red, green: green, blue: blue)
+            let dark = RGB(red: darkRed, green: darkGreen, blue: darkBlue)
+            let dynamicNS = Garden.dynamicNSColor(name: "Garden.palette.\(name)", light: light, dark: dark)
+            self.nsColor = dynamicNS
+            self.color = Color(nsColor: dynamicNS)
+        }
 
         var rgb: RGB { RGB(red: red, green: green, blue: blue) }
-        var color: Color { Color(red: red, green: green, blue: blue) }
-        var nsColor: NSColor {
-            NSColor(srgbRed: CGFloat(red), green: CGFloat(green), blue: CGFloat(blue), alpha: 1)
+        var darkRGB: RGB { RGB(red: darkRed, green: darkGreen, blue: darkBlue) }
+
+        func rgb(isDark: Bool) -> RGB {
+            isDark ? darkRGB : rgb
+        }
+
+        func nsColor(isDark: Bool) -> NSColor {
+            let c = rgb(isDark: isDark)
+            return NSColor(srgbRed: CGFloat(c.red), green: CGFloat(c.green), blue: CGFloat(c.blue), alpha: 1)
         }
     }
 
     static let colorPalette: [PaletteColor] = [
-        PaletteColor(name: "番茄红", red: 0.70, green: 0.30, blue: 0.24),
-        PaletteColor(name: "鼠尾草绿", red: 0.53, green: 0.61, blue: 0.43),
-        PaletteColor(name: "暖黄", red: 0.81, green: 0.65, blue: 0.34),
-        PaletteColor(name: "雾蓝", red: 0.48, green: 0.62, blue: 0.66),
-        PaletteColor(name: "陶土棕", red: 0.71, green: 0.54, blue: 0.40),
-        PaletteColor(name: "灰紫", red: 0.65, green: 0.59, blue: 0.70),
-        PaletteColor(name: "豆沙粉", red: 0.75, green: 0.62, blue: 0.54),
-        PaletteColor(name: "松石绿", red: 0.43, green: 0.54, blue: 0.48)
+        PaletteColor(name: "番茄红", red: 0.70, green: 0.30, blue: 0.24, darkRed: 234.0 / 255.0, darkGreen: 124.0 / 255.0, darkBlue: 106.0 / 255.0),
+        PaletteColor(name: "鼠尾草绿", red: 0.53, green: 0.61, blue: 0.43, darkRed: 155.0 / 255.0, darkGreen: 180.0 / 255.0, darkBlue: 128.0 / 255.0),
+        PaletteColor(name: "暖黄", red: 0.81, green: 0.65, blue: 0.34, darkRed: 227.0 / 255.0, darkGreen: 188.0 / 255.0, darkBlue: 107.0 / 255.0),
+        PaletteColor(name: "雾蓝", red: 0.48, green: 0.62, blue: 0.66, darkRed: 139.0 / 255.0, darkGreen: 180.0 / 255.0, darkBlue: 191.0 / 255.0),
+        PaletteColor(name: "陶土棕", red: 0.71, green: 0.54, blue: 0.40, darkRed: 208.0 / 255.0, darkGreen: 162.0 / 255.0, darkBlue: 124.0 / 255.0),
+        PaletteColor(name: "灰紫", red: 0.65, green: 0.59, blue: 0.70, darkRed: 185.0 / 255.0, darkGreen: 172.0 / 255.0, darkBlue: 201.0 / 255.0),
+        PaletteColor(name: "豆沙粉", red: 0.75, green: 0.62, blue: 0.54, darkRed: 212.0 / 255.0, darkGreen: 174.0 / 255.0, darkBlue: 154.0 / 255.0),
+        PaletteColor(name: "松石绿", red: 0.43, green: 0.54, blue: 0.48, darkRed: 132.0 / 255.0, darkGreen: 174.0 / 255.0, darkBlue: 155.0 / 255.0)
     ]
     static let colors: [Color] = colorPalette.map(\.color)
     static let colorNames: [String] = colorPalette.map(\.name)
 
     static let paperRGB = RGB(red: 0.97, green: 0.94, blue: 0.88)
+    static let surfaceRGB = RGB(red: 0.985, green: 0.965, blue: 0.925)
+    static let surfaceMutedRGB = RGB(red: 0.93, green: 0.88, blue: 0.79)
+    static let lineRGB = RGB(red: 0.86, green: 0.81, blue: 0.71)
     static let inkRGB = RGB(red: 0.29, green: 0.20, blue: 0.15)
-    static let mutedPalette = PaletteColor(name: "未分类", red: 0.55, green: 0.47, blue: 0.38)
+    static let mutedRGB = RGB(red: 0.55, green: 0.47, blue: 0.38)
+    static let redRGB = RGB(red: 0.70, green: 0.30, blue: 0.24)
 
-    static let paper = Color(red: paperRGB.red, green: paperRGB.green, blue: paperRGB.blue)
-    static let ink = Color(red: inkRGB.red, green: inkRGB.green, blue: inkRGB.blue)
-    static let muted = mutedPalette.color
-    static let red = colorPalette[0].color
-    static let line = Color(red: 0.86, green: 0.81, blue: 0.71)
+    static let darkPaperRGB = RGB(red: 0x1D / 255.0, green: 0x19 / 255.0, blue: 0x16 / 255.0)
+    static let darkSurfaceRGB = RGB(red: 0x28 / 255.0, green: 0x22 / 255.0, blue: 0x1E / 255.0)
+    static let darkSubtleSurfaceRGB = RGB(red: 0x24 / 255.0, green: 0x1F / 255.0, blue: 0x1B / 255.0)
+    static let darkSurfaceMutedRGB = RGB(red: 0x33 / 255.0, green: 0x2C / 255.0, blue: 0x27 / 255.0)
+    static let darkLineRGB = RGB(red: 0x46 / 255.0, green: 0x3C / 255.0, blue: 0x34 / 255.0)
+    static let darkInkRGB = RGB(red: 0xF2 / 255.0, green: 0xE9 / 255.0, blue: 0xDC / 255.0)
+    static let darkMutedRGB = RGB(red: 0xB8 / 255.0, green: 0xA8 / 255.0, blue: 0x96 / 255.0)
+    static let darkRedRGB = RGB(red: 0xEA / 255.0, green: 0x7C / 255.0, blue: 0x6A / 255.0)
+    static let darkRedFillRGB = RGB(red: 0xBF / 255.0, green: 0x4D / 255.0, blue: 0x3C / 255.0)
+    static let darkOnAccentRGB = RGB(red: 0xFD / 255.0, green: 0xF8 / 255.0, blue: 0xF2 / 255.0)
+
+    static let mutedPalette = PaletteColor(
+        name: "未分类",
+        red: 0.55,
+        green: 0.47,
+        blue: 0.38,
+        darkRed: 184.0 / 255.0,
+        darkGreen: 166.0 / 255.0,
+        darkBlue: 146.0 / 255.0
+    )
+
+    static let paperNSColor = dynamicNSColor(name: "Garden.paper", light: paperRGB, dark: darkPaperRGB)
+    static let paper = Color(nsColor: paperNSColor)
+    static let ink = dynamicColor(name: "Garden.ink", light: inkRGB, dark: darkInkRGB)
+    static let muted = dynamicColor(name: "Garden.muted", light: mutedRGB, dark: darkMutedRGB)
+    static let red = dynamicColor(name: "Garden.red", light: redRGB, dark: darkRedRGB)
+    static let redFill = dynamicColor(name: "Garden.redFill", light: redRGB, dark: darkRedFillRGB)
+    static let onAccent = dynamicColor(name: "Garden.onAccent", light: paperRGB, dark: darkOnAccentRGB)
+    static let line = dynamicColor(name: "Garden.line", light: lineRGB, dark: darkLineRGB)
     // Shared surfaces/radii for the main window and menu-bar popover. Keeping these
     // tokens here prevents the two UI surfaces from drifting into separate visual systems.
-    static let surface = Color(red: 0.985, green: 0.965, blue: 0.925)
-    static let surfaceMuted = Color(red: 0.93, green: 0.88, blue: 0.79)
+    static let surface = dynamicColor(name: "Garden.surface", light: surfaceRGB, dark: darkSurfaceRGB)
+    static let surfaceMuted = dynamicColor(name: "Garden.surfaceMuted", light: surfaceMutedRGB, dark: darkSurfaceMutedRGB)
+
+    static let cardSurface = dynamicColor(name: "Garden.cardSurface", light: surfaceRGB, lightAlpha: 0.36, dark: darkSurfaceRGB)
+    static let cardSurfaceLower = dynamicColor(name: "Garden.cardSurfaceLower", light: surfaceRGB, lightAlpha: 0.30, dark: darkSurfaceRGB)
+    static let projectHeaderSurface = dynamicColor(name: "Garden.projectHeaderSurface", light: surfaceRGB, lightAlpha: 0.55, dark: darkSurfaceRGB)
+    static let projectBodySurface = dynamicColor(name: "Garden.projectBodySurface", light: surfaceRGB, lightAlpha: 0.24, dark: darkSubtleSurfaceRGB)
+    static let looseBodySurface = dynamicColor(name: "Garden.looseBodySurface", light: surfaceRGB, lightAlpha: 0.15, dark: darkSubtleSurfaceRGB)
+    static let popoverNextSurface = dynamicColor(name: "Garden.popoverNextSurface", light: lineRGB, lightAlpha: 0.16, dark: darkSubtleSurfaceRGB)
+    static let popoverNextRowSurface = dynamicColor(name: "Garden.popoverNextRowSurface", light: surfaceRGB, lightAlpha: 0.72, dark: darkSurfaceRGB)
+    static let cardBorder = dynamicColor(name: "Garden.cardBorder", light: lineRGB, lightAlpha: 0.34, dark: darkLineRGB)
+    static let projectBorder = dynamicColor(name: "Garden.projectBorder", light: lineRGB, lightAlpha: 0.40, dark: darkLineRGB)
+    static let looseBorder = dynamicColor(name: "Garden.looseBorder", light: lineRGB, lightAlpha: 0.30, dark: darkLineRGB)
+    static let inputBorder = dynamicColor(name: "Garden.inputBorder", light: lineRGB, lightAlpha: 0.85, dark: darkLineRGB)
+    static let pillTrack = dynamicColor(name: "Garden.pillTrack", light: lineRGB, lightAlpha: 0.30, dark: darkSurfaceMutedRGB)
+    static let chipMutedBackground = dynamicColor(name: "Garden.chipMutedBackground", light: lineRGB, lightAlpha: 0.40, dark: darkSurfaceMutedRGB)
+    static let projectPillBackground = dynamicColor(name: "Garden.projectPillBackground", light: surfaceRGB, lightAlpha: 0.90, dark: darkSurfaceMutedRGB)
+    static let rowHover = dynamicColor(name: "Garden.rowHover", light: lineRGB, lightAlpha: 0.20, dark: darkSurfaceMutedRGB)
+    static let hoverCapsuleSurface = dynamicColor(name: "Garden.hoverCapsuleSurface", light: paperRGB, lightAlpha: 0.95, dark: darkPaperRGB, darkAlpha: 0.96)
+    static let heatmapEmpty = dynamicColor(name: "Garden.heatmapEmpty", light: lineRGB, lightAlpha: 0.32, dark: darkLineRGB, darkAlpha: 0.42)
+    static let swatchStrokeNSColor = dynamicNSColor(
+        name: "Garden.swatchStroke",
+        light: RGB(red: 0, green: 0, blue: 0),
+        lightAlpha: 0.14,
+        dark: RGB(red: 1, green: 1, blue: 1),
+        darkAlpha: 0.20
+    )
     static let cornerSmall: CGFloat = 7
     static let cornerMedium: CGFloat = 10
     static let cornerLarge: CGFloat = 14
@@ -149,20 +295,37 @@ enum Garden {
     }
 
     static func prefersDarkForeground(for background: RGB, opacity: Double = 0.85) -> Bool {
-        let composite = blended(background, alpha: opacity, over: paperRGB)
-        return contrastRatio(composite, inkRGB) >= contrastRatio(composite, paperRGB)
+        prefersDarkForeground(for: background, opacity: opacity, isDark: false)
     }
 
-    static func foregroundColor(for category: String, styles: [String: String] = [:], opacity: Double = 0.85) -> Color {
-        let bg = paletteColor(for: category, styles: styles).rgb
-        return prefersDarkForeground(for: bg, opacity: opacity) ? ink : paper
+    static func prefersDarkForeground(for background: RGB, opacity: Double = 0.85, isDark: Bool) -> Bool {
+        let base = isDark ? darkSurfaceRGB : paperRGB
+        let darkFg = isDark ? darkPaperRGB : inkRGB
+        let lightFg = isDark ? darkOnAccentRGB : paperRGB
+        let composite = blended(background, alpha: opacity, over: base)
+        return contrastRatio(composite, darkFg) >= contrastRatio(composite, lightFg)
     }
 
-    static func foregroundNSColor(for paletteColor: PaletteColor, opacity: Double = 1.0) -> NSColor {
-        if prefersDarkForeground(for: paletteColor.rgb, opacity: opacity) {
-            return NSColor(srgbRed: CGFloat(inkRGB.red), green: CGFloat(inkRGB.green), blue: CGFloat(inkRGB.blue), alpha: 1)
+    static func foregroundColor(for category: String, styles: [String: String] = [:], opacity: Double = 0.85, isDark: Bool = false) -> Color {
+        let bg = paletteColor(for: category, styles: styles).rgb(isDark: isDark)
+        let fg: RGB
+        if prefersDarkForeground(for: bg, opacity: opacity, isDark: isDark) {
+            fg = isDark ? darkPaperRGB : inkRGB
+        } else {
+            fg = isDark ? darkOnAccentRGB : paperRGB
         }
-        return NSColor(srgbRed: CGFloat(paperRGB.red), green: CGFloat(paperRGB.green), blue: CGFloat(paperRGB.blue), alpha: 1)
+        return Color(.sRGB, red: fg.red, green: fg.green, blue: fg.blue, opacity: 1)
+    }
+
+    static func foregroundNSColor(for paletteColor: PaletteColor, opacity: Double = 1.0, isDark: Bool = false) -> NSColor {
+        let bg = paletteColor.rgb(isDark: isDark)
+        let fg: RGB
+        if prefersDarkForeground(for: bg, opacity: opacity, isDark: isDark) {
+            fg = isDark ? darkPaperRGB : inkRGB
+        } else {
+            fg = isDark ? darkOnAccentRGB : paperRGB
+        }
+        return NSColor(srgbRed: CGFloat(fg.red), green: CGFloat(fg.green), blue: CGFloat(fg.blue), alpha: 1)
     }
 }
 
@@ -216,6 +379,8 @@ struct FocusChart: View {
     let onDay: (Date) -> Void
     let onRecord: (FocusRecord) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    private var isDark: Bool { colorScheme == .dark }
     private let calendar = Calendar.current
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -273,7 +438,7 @@ struct FocusChart: View {
                                                         .lineLimit(1)
                                                     Text(shortDur)
                                                         .font(.system(size: 10))
-                                                        .opacity(0.88)
+                                                        .opacity(isDark ? 1.0 : 0.88)
                                                         .lineLimit(1)
                                                 }
                                             }
@@ -286,12 +451,12 @@ struct FocusChart: View {
                                                     .lineLimit(1)
                                                 Text(shortDur)
                                                     .font(.system(size: 9.5))
-                                                    .opacity(0.86)
+                                                    .opacity(isDark ? 1.0 : 0.86)
                                                     .lineLimit(1)
                                             }
                                         }
                                     }
-                                    .foregroundColor(Garden.foregroundColor(for: record.category, styles: styles, opacity: 0.85))
+                                    .foregroundColor(Garden.foregroundColor(for: record.category, styles: styles, opacity: 0.85, isDark: isDark))
                                     .padding(.horizontal, 5)
                                     .frame(width: width, height: 64)
                                     .background(Garden.color(record.category, styles: styles).opacity(0.85))
@@ -315,7 +480,7 @@ struct FocusChart: View {
                                 .font(.system(size: 11)).foregroundColor(Garden.muted)
                             VStack(spacing: 0) {
                                 ForEach(day.categories.reversed()) { category in
-                                    Rectangle().fill(Garden.color(category.name, styles: styles).opacity(0.78))
+                                    Rectangle().fill(Garden.color(category.name, styles: styles).opacity(isDark ? 0.88 : 0.78))
                                         .frame(height: CGFloat(category.seconds / max(1, summary.days.map(\.seconds).max() ?? 1)) * max(20, geometry.size.height - 66))
                                 }
                             }.frame(maxWidth: .infinity).frame(height: max(20, geometry.size.height - 64), alignment: .bottom)
@@ -347,7 +512,7 @@ struct FocusChart: View {
                     Button { onDay(day.date) } label: {
                         Text("\(calendar.component(.day, from: day.date))").font(.system(size: 12, weight: calendar.isDateInToday(day.date) ? .bold : .regular))
                             .frame(maxWidth: .infinity).frame(height: cellHeight)
-                            .background(RoundedRectangle(cornerRadius: 3).fill(day.seconds > 0 ? Garden.red.opacity(0.12 + 0.56 * day.seconds / maxSeconds) : Garden.line.opacity(0.32)))
+                            .background(RoundedRectangle(cornerRadius: 3).fill(day.seconds > 0 ? (isDark ? Garden.redFill.opacity(0.20 + 0.60 * day.seconds / maxSeconds) : Garden.red.opacity(0.12 + 0.56 * day.seconds / maxSeconds)) : Garden.heatmapEmpty))
                             .overlay(RoundedRectangle(cornerRadius: 3).stroke(calendar.isDateInToday(day.date) ? Garden.red : .clear, lineWidth: 1))
                     }.buttonStyle(.plain).disabled(day.date > Date()).opacity(day.date > Date() ? 0.35 : 1)
                         .help("\(day.date.formatted(date: .abbreviated, time: .omitted)) · \(focusDuration(day.seconds))")
@@ -356,7 +521,7 @@ struct FocusChart: View {
             }
             HStack(spacing: 4) {
                 Spacer(); Text("少")
-                ForEach(0..<5) { index in Rectangle().fill(Garden.red.opacity(0.12 + Double(index) * 0.14)).frame(width: 13, height: 9) }
+                ForEach(0..<5) { index in Rectangle().fill(isDark ? Garden.redFill.opacity(0.20 + Double(index) * 0.15) : Garden.red.opacity(0.12 + Double(index) * 0.14)).frame(width: 13, height: 9) }
                 Text("多")
             }.font(.caption2).foregroundColor(Garden.muted)
                 .frame(height: 12)
