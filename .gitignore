@@ -1,7 +1,36 @@
+# Xcode & SwiftPM
 xcuserdata
-.DS_Store
+*.xcuserstate
+*.xcworkspace/xcuserdata/
+build/
+DerivedData/
+.swiftpm/
 
-# QA and design evidence screenshots: 16 MB of binaries that never diff.
-# design-qa.md cites them by path; they stay on disk and in the source
-# snapshots under ~/Library/Application Support/TomatoBarBuildBackups/.
+# macOS & Editors & Logs
+.DS_Store
+._*
+*.swp
+*~
+*.log
+tmp/
+qa_output/
+
+# User focus data & secrets (never commit real user DB or signing credentials)
+sessions.json
+!demo/sessions.json
+sessions.pre-*.json
+*.p12
+*.cer
+*.mobileprovision
+.env
+.env.*
+
+# QA and design evidence screenshots/animations: large binaries that never diff.
+# design-qa.md cites them by path; design assets in docs/pet_designs/ and
+# docs/desktop-pet-vnext/assets/ remain tracked via explicit exceptions.
 docs/**/*.png
+docs/**/*.jpg
+docs/**/*.jpeg
+docs/**/*.webp
+docs/**/*.gif
+!docs/pet_designs/**
