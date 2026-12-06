@@ -1629,3 +1629,28 @@ do {
           "resolveOrigin falls back to primary screen default corner when no position is saved")
 }
 print("PASS: \(checks) total checks including Phase 0.5B pet regression tests")
+
+// MARK: - Phase 0.5C AppAppearance Pure Value Tests
+
+do {
+    check(AppAppearance.allCases == [.system, .light, .dark],
+          "AppAppearance exposes system, light, dark in order")
+    check(AppAppearance.defaultsKey == "appAppearance",
+          "AppAppearance uses appAppearance UserDefaults key")
+    check(AppAppearance.system.rawValue == "system" &&
+          AppAppearance.light.rawValue == "light" &&
+          AppAppearance.dark.rawValue == "dark",
+          "AppAppearance raw values remain stable")
+    check(AppAppearance.system.title == "跟随系统" &&
+          AppAppearance.light.title == "浅色" &&
+          AppAppearance.dark.title == "深色",
+          "AppAppearance titles match Chinese UI labels")
+    check(AppAppearance.fromRaw(nil) == .system &&
+          AppAppearance.fromRaw("") == .system &&
+          AppAppearance.fromRaw("sepia") == .system &&
+          AppAppearance.fromRaw("system") == .system &&
+          AppAppearance.fromRaw("light") == .light &&
+          AppAppearance.fromRaw("dark") == .dark,
+          "AppAppearance.fromRaw falls back safely to .system for nil or unknown strings")
+}
+print("PASS: \(checks) total checks including Phase 0.5C AppAppearance tests")

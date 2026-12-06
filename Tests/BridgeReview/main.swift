@@ -1537,3 +1537,237 @@ do {
           "explicit resetToDefaultCorner updates panel and persisted coordinates")
 }
 print("PASS: \(checks) actual TBTimer bridge checks including Phase 0.5B pet regression tests")
+
+// MARK: - Phase 0.5C Dark Mode, Dynamic Tokens & WCAG AA Regression Tests
+
+do {
+    func resolvedRGB(_ color: NSColor, dark: Bool) -> (rgb: Garden.RGB, alpha: Double)? {
+        let appearance = NSAppearance(named: dark ? .darkAqua : .aqua)!
+        var result: (Garden.RGB, Double)?
+        appearance.performAsCurrentDrawingAppearance {
+            if let srgb = color.usingColorSpace(.sRGB) {
+                result = (
+                    Garden.RGB(red: Double(srgb.redComponent), green: Double(srgb.greenComponent), blue: Double(srgb.blueComponent)),
+                    Double(srgb.alphaComponent)
+                )
+            }
+        }
+        return result
+    }
+
+    func approxEqual(_ lhs: Garden.RGB, _ rhs: Garden.RGB, tolerance: Double = 0.004) -> Bool {
+        abs(lhs.red - rhs.red) <= tolerance &&
+        abs(lhs.green - rhs.green) <= tolerance &&
+        abs(lhs.blue - rhs.blue) <= tolerance
+    }
+
+    // 1. AppAppearance AppKit mapping, UserDefaults lookup, and nil-safe apply
+    check(AppAppearance.system.nsAppearance == nil &&
+          AppAppearance.light.nsAppearance?.name == .aqua &&
+          AppAppearance.dark.nsAppearance?.name == .darkAqua,
+          "AppAppearance maps cleanly to nil, .aqua, and .darkAqua")
+    let appearanceSuite = "com.dilyar.TomatoBarPersonal.AppearanceTest.\(UUID().uuidString)"
+    let appearanceDefaults = UserDefaults(suiteName: appearanceSuite)!
+    defer { appearanceDefaults.removePersistentDomain(forName: appearanceSuite) }
+    check(AppAppearance.current(in: appearanceDefaults) == .system,
+          "AppAppearance.current defaults to .system when unset")
+    appearanceDefaults.set("dark", forKey: AppAppearance.defaultsKey)
+    check(AppAppearance.current(in: appearanceDefaults) == .dark,
+          "AppAppearance.current reads persisted dark preference")
+    appearanceDefaults.set("light", forKey: AppAppearance.defaultsKey)
+    check(AppAppearance.current(in: appearanceDefaults) == .light,
+          "AppAppearance.current reads persisted light preference")
+    appearanceDefaults.set("corrupt", forKey: AppAppearance.defaultsKey)
+    check(AppAppearance.current(in: appearanceDefaults) == .system,
+          "AppAppearance.current falls back to .system on unknown values")
+    AppAppearance.apply(.dark, to: nil)
+    check(true, "AppAppearance.apply safely handles nil NSApplication")
+
+    // 2. Dynamic NSColor resolution in .aqua and .darkAqua + Light Mode exact backward compatibility
+    check(Garden.isDarkAppearance(NSAppearance(named: .darkAqua)!) &&
+          !Garden.isDarkAppearance(NSAppearance(named: .aqua)!),
+          "Garden.isDarkAppearance distinguishes .darkAqua and .aqua")
+
+    let expectedLightSemantic: [(NSColor, Garden.RGB, Double, String)] = [
+        (Garden.paperNSColor, Garden.paperRGB, 1.0, "paper"),
+        (NSColor(Garden.ink), Garden.inkRGB, 1.0, "ink"),
+        (NSColor(Garden.muted), Garden.mutedRGB, 1.0, "muted"),
+        (NSColor(Garden.red), Garden.redRGB, 1.0, "red"),
+        (NSColor(Garden.redFill), Garden.redRGB, 1.0, "redFill"),
+        (NSColor(Garden.onAccent), Garden.paperRGB, 1.0, "onAccent"),
+        (NSColor(Garden.line), Garden.lineRGB, 1.0, "line"),
+        (NSColor(Garden.surface), Garden.surfaceRGB, 1.0, "surface"),
+        (NSColor(Garden.surfaceMuted), Garden.surfaceMutedRGB, 1.0, "surfaceMuted"),
+        (NSColor(Garden.cardSurface), Garden.surfaceRGB, 0.36, "cardSurface"),
+        (NSColor(Garden.cardSurfaceLower), Garden.surfaceRGB, 0.30, "cardSurfaceLower"),
+        (NSColor(Garden.projectHeaderSurface), Garden.surfaceRGB, 0.55, "projectHeaderSurface"),
+        (NSColor(Garden.projectBodySurface), Garden.surfaceRGB, 0.24, "projectBodySurface"),
+        (NSColor(Garden.looseBodySurface), Garden.surfaceRGB, 0.15, "looseBodySurface"),
+        (NSColor(Garden.popoverNextSurface), Garden.lineRGB, 0.16, "popoverNextSurface"),
+        (NSColor(Garden.popoverNextRowSurface), Garden.surfaceRGB, 0.72, "popoverNextRowSurface"),
+        (NSColor(Garden.cardBorder), Garden.lineRGB, 0.34, "cardBorder"),
+        (NSColor(Garden.projectBorder), Garden.lineRGB, 0.40, "projectBorder"),
+        (NSColor(Garden.looseBorder), Garden.lineRGB, 0.30, "looseBorder"),
+        (NSColor(Garden.inputBorder), Garden.lineRGB, 0.85, "inputBorder"),
+        (NSColor(Garden.pillTrack), Garden.lineRGB, 0.30, "pillTrack"),
+        (NSColor(Garden.chipMutedBackground), Garden.lineRGB, 0.40, "chipMutedBackground"),
+        (NSColor(Garden.projectPillBackground), Garden.surfaceRGB, 0.90, "projectPillBackground"),
+        (NSColor(Garden.rowHover), Garden.lineRGB, 0.20, "rowHover"),
+        (NSColor(Garden.hoverCapsuleSurface), Garden.paperRGB, 0.95, "hoverCapsuleSurface"),
+        (NSColor(Garden.heatmapEmpty), Garden.lineRGB, 0.32, "heatmapEmpty"),
+        (Garden.swatchStrokeNSColor, Garden.RGB(red: 0, green: 0, blue: 0), 0.14, "swatchStroke")
+    ]
+    for (color, rgb, alpha, label) in expectedLightSemantic {
+        let resolved = resolvedRGB(color, dark: false)
+        check(resolved != nil && approxEqual(resolved!.rgb, rgb) && abs(resolved!.alpha - alpha) <= 0.01,
+              "Light semantic token \(label) preserves exact Light RGB and alpha")
+    }
+
+    let expectedDarkSemantic: [(NSColor, Garden.RGB, Double, String)] = [
+        (Garden.paperNSColor, Garden.darkPaperRGB, 1.0, "paper"),
+        (NSColor(Garden.ink), Garden.darkInkRGB, 1.0, "ink"),
+        (NSColor(Garden.muted), Garden.darkMutedRGB, 1.0, "muted"),
+        (NSColor(Garden.red), Garden.darkRedRGB, 1.0, "red"),
+        (NSColor(Garden.redFill), Garden.darkRedFillRGB, 1.0, "redFill"),
+        (NSColor(Garden.onAccent), Garden.darkOnAccentRGB, 1.0, "onAccent"),
+        (NSColor(Garden.line), Garden.darkLineRGB, 1.0, "line"),
+        (NSColor(Garden.surface), Garden.darkSurfaceRGB, 1.0, "surface"),
+        (NSColor(Garden.surfaceMuted), Garden.darkSurfaceMutedRGB, 1.0, "surfaceMuted"),
+        (NSColor(Garden.cardSurface), Garden.darkSurfaceRGB, 1.0, "cardSurface"),
+        (NSColor(Garden.cardSurfaceLower), Garden.darkSurfaceRGB, 1.0, "cardSurfaceLower"),
+        (NSColor(Garden.projectHeaderSurface), Garden.darkSurfaceRGB, 1.0, "projectHeaderSurface"),
+        (NSColor(Garden.projectBodySurface), Garden.darkSubtleSurfaceRGB, 1.0, "projectBodySurface"),
+        (NSColor(Garden.looseBodySurface), Garden.darkSubtleSurfaceRGB, 1.0, "looseBodySurface"),
+        (NSColor(Garden.popoverNextSurface), Garden.darkSubtleSurfaceRGB, 1.0, "popoverNextSurface"),
+        (NSColor(Garden.popoverNextRowSurface), Garden.darkSurfaceRGB, 1.0, "popoverNextRowSurface"),
+        (NSColor(Garden.cardBorder), Garden.darkLineRGB, 1.0, "cardBorder"),
+        (NSColor(Garden.projectBorder), Garden.darkLineRGB, 1.0, "projectBorder"),
+        (NSColor(Garden.looseBorder), Garden.darkLineRGB, 1.0, "looseBorder"),
+        (NSColor(Garden.inputBorder), Garden.darkLineRGB, 1.0, "inputBorder"),
+        (NSColor(Garden.pillTrack), Garden.darkSurfaceMutedRGB, 1.0, "pillTrack"),
+        (NSColor(Garden.chipMutedBackground), Garden.darkSurfaceMutedRGB, 1.0, "chipMutedBackground"),
+        (NSColor(Garden.projectPillBackground), Garden.darkSurfaceMutedRGB, 1.0, "projectPillBackground"),
+        (NSColor(Garden.rowHover), Garden.darkSurfaceMutedRGB, 1.0, "rowHover"),
+        (NSColor(Garden.hoverCapsuleSurface), Garden.darkPaperRGB, 0.96, "hoverCapsuleSurface"),
+        (NSColor(Garden.heatmapEmpty), Garden.darkLineRGB, 0.42, "heatmapEmpty"),
+        (Garden.swatchStrokeNSColor, Garden.RGB(red: 1, green: 1, blue: 1), 0.20, "swatchStroke")
+    ]
+    for (color, rgb, alpha, label) in expectedDarkSemantic {
+        let resolved = resolvedRGB(color, dark: true)
+        check(resolved != nil && approxEqual(resolved!.rgb, rgb) && abs(resolved!.alpha - alpha) <= 0.01,
+              "Dark semantic token \(label) resolves to Warm Charcoal RGB and alpha")
+    }
+
+    // 3. All 9 palette entries resolve cleanly in Light & Dark and satisfy Dark WCAG AA (>= 4.5:1)
+    let darkBgSurfaces: [(Garden.RGB, String)] = [
+        (Garden.darkPaperRGB, "darkPaper"),
+        (Garden.darkSurfaceRGB, "darkSurface"),
+        (Garden.darkSubtleSurfaceRGB, "darkSubtleSurface")
+    ]
+    for entry in Garden.colorPalette + [Garden.mutedPalette] {
+        let lightResolved = resolvedRGB(entry.nsColor, dark: false)
+        let darkResolved = resolvedRGB(entry.nsColor, dark: true)
+        check(lightResolved != nil && approxEqual(lightResolved!.rgb, entry.rgb) &&
+              darkResolved != nil && approxEqual(darkResolved!.rgb, entry.darkRGB) &&
+              approxEqual(resolvedRGB(entry.nsColor(isDark: false), dark: false)!.rgb, entry.rgb) &&
+              approxEqual(resolvedRGB(entry.nsColor(isDark: true), dark: true)!.rgb, entry.darkRGB),
+              "PaletteColor \(entry.name) resolves exact Light and Dark RGBs")
+
+        for (bg, bgName) in darkBgSurfaces {
+            let cr = Garden.contrastRatio(entry.darkRGB, bg)
+            check(cr >= 4.5, "Dark palette text \(entry.name) over \(bgName) meets WCAG AA (\(cr) >= 4.5)")
+        }
+
+        // Day tile foreground contrast (0.85 alpha over darkSurfaceRGB)
+        let tileComposite = Garden.blended(entry.darkRGB, alpha: 0.85, over: Garden.darkSurfaceRGB)
+        let prefersDark = Garden.prefersDarkForeground(for: entry.darkRGB, opacity: 0.85, isDark: true)
+        let chosenRGB = prefersDark ? Garden.darkPaperRGB : Garden.darkOnAccentRGB
+        let otherRGB = prefersDark ? Garden.darkOnAccentRGB : Garden.darkPaperRGB
+        let chosenCR = Garden.contrastRatio(tileComposite, chosenRGB)
+        let otherCR = Garden.contrastRatio(tileComposite, otherRGB)
+        check(chosenCR >= otherCR && chosenCR >= 4.5,
+              "Dark day tile \(entry.name) picks higher-contrast foreground (\(chosenCR) vs \(otherCR)) >= 4.5")
+
+        let fgNS = Garden.foregroundNSColor(for: entry, opacity: 1.0, isDark: true).usingColorSpace(.sRGB)
+        let expectedNS = Garden.prefersDarkForeground(for: entry.darkRGB, opacity: 1.0, isDark: true)
+            ? Garden.darkPaperRGB : Garden.darkOnAccentRGB
+        check(fgNS != nil && approxEqual(Garden.RGB(red: Double(fgNS!.redComponent), green: Double(fgNS!.greenComponent), blue: Double(fgNS!.blueComponent)), expectedNS),
+              "foregroundNSColor(for: \(entry.name), isDark: true) returns explicit fixed dark/light sRGB")
+    }
+
+    // Explicit fixed sRGB check on foregroundColor(..., isDark: true) so adaptive ink/paper cannot invert it
+    let darkTileFg = Garden.foregroundColor(for: "番茄红", opacity: 0.85, isDark: true)
+    let darkTileResolved = resolvedRGB(NSColor(darkTileFg), dark: false)
+    let darkTileDarkResolved = resolvedRGB(NSColor(darkTileFg), dark: true)
+    check(darkTileResolved != nil && darkTileDarkResolved != nil &&
+          approxEqual(darkTileResolved!.rgb, darkTileDarkResolved!.rgb),
+          "foregroundColor(..., isDark: true) returns non-adaptive fixed sRGB color")
+
+    // 4. Core dark UI surfaces, primary accent button, Month L0-L5, and Tomy capsule WCAG AA >= 4.5:1
+    for (bg, bgName) in darkBgSurfaces + [(Garden.darkSurfaceMutedRGB, "darkSurfaceMuted")] {
+        check(Garden.contrastRatio(Garden.darkInkRGB, bg) >= 4.5,
+              "darkInk over \(bgName) meets WCAG AA")
+        check(Garden.contrastRatio(Garden.darkMutedRGB, bg) >= 4.5,
+              "darkMuted over \(bgName) meets WCAG AA")
+        check(Garden.contrastRatio(Garden.darkRedRGB, bg) >= 4.5,
+              "darkRed over \(bgName) meets WCAG AA")
+    }
+    check(Garden.contrastRatio(Garden.darkOnAccentRGB, Garden.darkRedFillRGB) >= 4.5,
+          "darkOnAccent over darkRedFill meets WCAG AA")
+
+    let monthL0 = Garden.blended(Garden.darkLineRGB, alpha: 0.42, over: Garden.darkSurfaceRGB)
+    check(Garden.contrastRatio(Garden.darkInkRGB, monthL0) >= 4.5,
+          "Dark Month L0 cell meets WCAG AA with darkInk")
+    for level in 0..<5 {
+        let alpha = 0.20 + Double(level) * 0.15
+        let cellBg = Garden.blended(Garden.darkRedFillRGB, alpha: alpha, over: Garden.darkSurfaceRGB)
+        check(Garden.contrastRatio(Garden.darkInkRGB, cellBg) >= 4.5,
+              "Dark Month L\(level + 1) cell (alpha \(alpha)) meets WCAG AA with darkInk")
+    }
+
+    let black = Garden.RGB(red: 0, green: 0, blue: 0)
+    let white = Garden.RGB(red: 1, green: 1, blue: 1)
+    for (backdrop, name) in [(black, "#000000"), (white, "#FFFFFF")] {
+        let capsuleBg = Garden.blended(Garden.darkPaperRGB, alpha: 0.96, over: backdrop)
+        check(Garden.contrastRatio(Garden.darkInkRGB, capsuleBg) >= 4.5 &&
+              Garden.contrastRatio(Garden.darkMutedRGB, capsuleBg) >= 4.5 &&
+              Garden.contrastRatio(Garden.darkRedRGB, capsuleBg) >= 4.5,
+              "Dark Tomy hover capsule over \(name) meets WCAG AA for ink, muted, and red")
+    }
+
+    // 5. TBStatusItem delta-filtered appearance sync + refresh hooks
+    let savedAppearance = UserDefaults.standard.object(forKey: AppAppearance.defaultsKey)
+    let savedAppAppearance = NSApp?.appearance
+    defer {
+        if let v = savedAppearance { UserDefaults.standard.set(v, forKey: AppAppearance.defaultsKey) }
+        else { UserDefaults.standard.removeObject(forKey: AppAppearance.defaultsKey) }
+        NSApp?.appearance = savedAppAppearance
+    }
+    UserDefaults.standard.removeObject(forKey: AppAppearance.defaultsKey)
+    let syncStatusItem = TBStatusItem()
+    check(syncStatusItem.applyAppearanceIfNeeded() && syncStatusItem.lastAppliedAppearance == .system,
+          "TBStatusItem applies initial system appearance")
+    check(!syncStatusItem.applyAppearanceIfNeeded(),
+          "TBStatusItem ignores repeated apply when appearance preference is unchanged")
+    UserDefaults.standard.set("dark", forKey: AppAppearance.defaultsKey)
+    check(syncStatusItem.applyAppearanceIfNeeded() &&
+          syncStatusItem.lastAppliedAppearance == .dark &&
+          NSApp?.appearance?.name == .darkAqua,
+          "TBStatusItem updates NSApp.appearance when preference flips to dark")
+    UserDefaults.standard.set("anything", forKey: "qa13UnrelatedDefaultsProbe")
+    UserDefaults.standard.removeObject(forKey: "qa13UnrelatedDefaultsProbe")
+    check(!syncStatusItem.applyAppearanceIfNeeded(),
+          "TBStatusItem ignores unrelated UserDefaults changes")
+    UserDefaults.standard.set("light", forKey: AppAppearance.defaultsKey)
+    check(syncStatusItem.applyAppearanceIfNeeded() &&
+          syncStatusItem.lastAppliedAppearance == .light &&
+          NSApp?.appearance?.name == .aqua,
+          "TBStatusItem updates NSApp.appearance when preference flips to light")
+
+    let syncReminder = TBReminder()
+    syncReminder.refreshAppearance()
+    let syncPet = TomyPetController(timer: statusTimer)
+    syncPet.refreshAppearance()
+    syncPet.shutdown()
+}
+print("PASS: \(checks) actual TBTimer bridge checks including Phase 0.5C dark mode & WCAG AA tests")
