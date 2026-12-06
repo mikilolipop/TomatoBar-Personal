@@ -2,6 +2,7 @@
 
 本文件是**稳定层**：项目架构、约定、命令与红线。给所有 AI 助手（Codex / Claude Code / 其他）阅读。
 
+正式工作目录为本地 SSD 的 `~/Developer/TomatoBar`（文档与命令内优先使用相对路径）；分支与工作流规范见 [`docs/GIT_WORKFLOW.md`](docs/GIT_WORKFLOW.md)。
 易变状态（当前进度、下一步、已否决方案）见 [`docs/HANDOFF.md`](docs/HANDOFF.md)。
 已知问题清单见 [`docs/BACKLOG.md`](docs/BACKLOG.md)。
 匿名用户反馈与产品决策见 [`docs/USER_FEEDBACK.md`](docs/USER_FEEDBACK.md)。
@@ -17,8 +18,8 @@ macOS 菜单栏番茄钟，是 [ivoronin/TomatoBar](https://github.com/ivoronin/
 | 产品名 | TomatoBar Personal |
 | Bundle ID | `com.dilyar.TomatoBarPersonal`（与上游共存，不迁移原版数据） |
 | 当前版本 | 3.11.0（对外称 V1.5.0，build 8） |
-| 默认分支 | `feature/personal-focus` |
-| `main` 分支 | 上游基线 `90a77d6`，仅用于对比 diff，**不要在上面开发** |
+| 默认分支 | `main`（个人版主线；历史分支 `feature/personal-focus` 仅保留追溯） |
+| 上游基线 | `upstream/main`（`90a77d6` 起同步自 `ivoronin/TomatoBar`），仅用于对比 diff，**不要向 `upstream` 推送** |
 | `origin` | `mikilolipop/TomatoBar-Personal`（**public**，2026-09-29 GitHub API 实测确认） |
 | `upstream` | `ivoronin/TomatoBar` |
 
@@ -76,7 +77,7 @@ macOS 菜单栏番茄钟，是 [ivoronin/TomatoBar](https://github.com/ivoronin/
 ## 命令
 
 ```sh
-scripts/test.sh     # 领域检查（当前 242 项，**以末行 PASS 数为准**，历轮修复一直在加）
+scripts/test.sh     # 领域检查（**以末行 PASS 数为准**，历轮修复一直在加）
 scripts/dev-run.sh  # 一键开发闭环：优雅退出旧实例 → 测试闸门 → build.sh → 从 /tmp 启动新版。
                     # **改完代码想看效果统一跑它**（人和所有 AI 都是）。不要自己拼
                     # killall + xcodebuild：进程名带空格（"TomatoBar Personal"）杀不干净，
@@ -84,7 +85,7 @@ scripts/dev-run.sh  # 一键开发闭环：优雅退出旧实例 → 测试闸�
                     # 「专注记录尚未保存」退出闸门。有未落盘记录时它会中止并保留现场。
                     # 它只从 /tmp 起开发实例，/Applications 正式版不动；SKIP_TESTS=1 跳闸门。
 scripts/test-launch-context.sh # 8 项 AppKit 合成启动事件检查，不访问用户数据
-scripts/test-bridge.sh # 先 build.sh，再运行真实 TBTimer 检查（当前 46 项）；只使用 QA13 新建临时子目录
+scripts/test-bridge.sh # 先 build.sh，再运行真实 TBTimer 与 UI 编译桥接检查（**以末行 PASS 数为准**）；只使用 QA13 新建临时子目录
 scripts/build.sh    # universal Release（arm64 + x86_64）构建到 /tmp/TomatoBar-personal-build。使用项目自带
                     # Automatic 签名（免费 Personal Team，profile 由 -allowProvisioningUpdates
                     # 自动续期），产物过 codesign --verify --deep --strict。CI 上无账号，
@@ -113,7 +114,7 @@ scripts/deploy-site.sh # 把 site/ 发布到 gh-pages 分支（GitHub Pages）�
 
 - 🚫 **`scripts/test.sh` 不绿不得提交。**
 - 🚫 **绝不执行 `git checkout .` / `git clean -fd` / `git reset --hard`**，除非用户明确要求。
-  这三个版本的全部源码曾长期只存在于工作区（HEAD 停在上游 `90a77d6`），一条命令就能归零且不可恢复。
+  这类强制重置会不可逆丢弃未提交工作区改动；主线 `main` 亦禁止 `--force` 重写历史。
 - 🚫 **会话结束不得留下未提交的工作。** 提交并推送。
 - 🚫 **不要向 `upstream` 推送任何东西。** `origin` 才是本项目的远程。
 - 🚫 **仓库现为 public**（2026-09-29 用户决定并实测确认；曾为私有）。**不要把真实个人使用数据
@@ -125,7 +126,7 @@ scripts/deploy-site.sh # 把 site/ 发布到 gh-pages 分支（GitHub Pages）�
 
 ## UI 自动化与 QA 隔离
 
-改动 UI 层时，`scripts/test.sh` **完全覆盖不到**（它只编译领域层 3 个文件）。
+改动 UI 层时，`scripts/test.sh` **完全覆盖不到**（它只编译领域层 4 个文件：`State.swift`、`Log.swift`、`Analytics.swift`、`TomyPetModel.swift`）。
 验收方式是构建一个隔离 QA 变体：
 
 ```sh
@@ -195,5 +196,5 @@ git add -A && git commit && git push
 分工原则：额度有限的一方用于设计决策、第二意见与交叉评审；本地额度充裕的一方用于
 大量实现、探索与重构。**交叉评审回报最高**：一方提交后，把 commit hash 或 diff 交给另一方审。
 
-**不要并行改同一个工作目录** —— 两个 AI 操作的是同一份文件。需要并行时用分支前缀隔离
-（`codex/*`、`claude/*`），各自 push 后再合。
+**不要并行改同一个工作目录** —— 两个 AI 操作的是同一份文件。需要并行时用主题分支前缀隔离
+（`fix/*`、`feat/*`、`exp/*`），并按需配合 `git worktree` 隔离工作树，各自验证后合入 `main`（详见 [`docs/GIT_WORKFLOW.md`](docs/GIT_WORKFLOW.md)）。

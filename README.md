@@ -8,7 +8,7 @@ macOS 菜单栏番茄钟 · [TomatoBar](https://github.com/ivoronin/TomatoBar) �
 
 完全无声 · 事件记录 · 日／周／月复盘 · 原生桌面伴侣
 
-[![tests](https://github.com/mikilolipop/TomatoBar-Personal/actions/workflows/main.yml/badge.svg?branch=feature/personal-focus)](https://github.com/mikilolipop/TomatoBar-Personal/actions/workflows/main.yml)
+[![tests](https://github.com/mikilolipop/TomatoBar-Personal/actions/workflows/main.yml/badge.svg?branch=main)](https://github.com/mikilolipop/TomatoBar-Personal/actions/workflows/main.yml)
 [![download](https://img.shields.io/badge/下载-V1.5.0-orange)](https://github.com/mikilolipop/TomatoBar-Personal/releases/latest)
 [![website](https://img.shields.io/badge/官网-mikilolipop.github.io-8a6d3b)](https://mikilolipop.github.io/TomatoBar-Personal/)
 ![macOS](https://img.shields.io/badge/macOS-12.3%2B-blue)
@@ -94,9 +94,9 @@ xattr -dr com.apple.quarantine "/Applications/TomatoBar Personal.app"
 ```
 
 - 领域层（状态机、存储、统计）与 UI 分离，`test.sh` 只编译领域层，秒级完成
-- 默认分支为 **`feature/personal-focus`**；`main` 是冻结的上游基线，只用于 diff
+- 默认分支为 **`main`**（个人版主线）；`upstream/main` 保留用于追踪和对比上游基线
 - 提交前 `scripts/test.sh` 必须全绿
-- 更多约定见 [`AGENTS.md`](AGENTS.md)，演进记录见 [`docs/HANDOFF.md`](docs/HANDOFF.md) 与 [`docs/BACKLOG.md`](docs/BACKLOG.md)
+- 更多约定见 [`AGENTS.md`](AGENTS.md) 与 [`docs/GIT_WORKFLOW.md`](docs/GIT_WORKFLOW.md)，演进记录见 [`docs/HANDOFF.md`](docs/HANDOFF.md) 与 [`docs/BACKLOG.md`](docs/BACKLOG.md)
 
 ## 与外部工具的集成
 

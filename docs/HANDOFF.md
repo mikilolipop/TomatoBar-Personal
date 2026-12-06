@@ -1,8 +1,17 @@
 # HANDOFF.md
 
-**易变层** —— 每次会话结束时更新。稳定约定见 [`../AGENTS.md`](../AGENTS.md)，问题清单见 [`BACKLOG.md`](BACKLOG.md)。
+**易变层** —— 每次会话结束时更新。稳定约定见 [`../AGENTS.md`](../AGENTS.md)，Git 工作流见 [`GIT_WORKFLOW.md`](GIT_WORKFLOW.md)，问题清单见 [`BACKLOG.md`](BACKLOG.md)。
 
-最后更新：2026-11-20，by Antigravity · **悬浮窗瘦身重构、全端去 AI 冗余文案、大任务完成态与 7 项交互升级**：
+最后更新：2026-12-06，by Antigravity · **Phase 0.5A 迁移至干净目录 `~/Developer/TomatoBar` 并建立 `main` 个人主线**：
+- **离线备份与安全边界**：先在 `~/Backups/TomatoBarPersonal-Phase0.5A-20261206/` 完成四重冷备与 SHA-256 自检（完整 Git bundle + `.git` 快照 + 76 个未跟踪 `docs/` 文件归档 + 真实容器 `TomatoBarPersonal-AppSupport` 与 plist + `/Applications/TomatoBar Personal.app` 3.11.0-b8 备份），并经 `/tmp/verify-restore-05a` 恢复演练通过；原目录 `~/Developer/番茄钟项目/TomatoBar`、5 处历史桌宠预览目录、正式安装 App 与真实 `sessions.json` 均保持未改动。
+- **干净本地仓库与 `main` 主线**：由已验证的 Git bundle 原生克隆至 `~/Developer/TomatoBar`（0 处 `com.apple.fileprovider.fpfs#P` 属性，脱离 Google Drive 实时同步），对齐 `origin` / `upstream` 与 34 个 Tag；在 `main` 上以 `git merge --ff-only feature/personal-focus` 快进合入 `0e73840`，版本号维持 `3.11.0`（build `8` / V1.5.0）未提前升版。
+- **分模块适配提交（4 个独立提交）**：
+  - CI：`.github/workflows/main.yml` 移除 `branches-ignore: [main]`，改由 `main`、分支、`v*` 与 `pull_request` 触发纯验证流水线（不创建或修改 Release）；
+  - 忽略规则：根 `.gitignore` 补全构建产物、真实 `sessions.json`（保留 `!demo/sessions.json`）、凭证/环境文件及临时 QA 媒体，并保留 `docs/pet_designs/` 与 `docs/desktop-pet-vnext/assets/`（补 `!*.gif`）；
+  - 官网：`site/script.js` 将 `[data-release-version]` 刷新移入 `if (packages.dmg && packages.zip)` 门控块防版本号与安装包错配，`site/index.html` 页脚 `LICENSE` 链接改为 `blob/main/LICENSE`（未部署 `gh-pages`）；
+  - 文档：新建 [`GIT_WORKFLOW.md`](GIT_WORKFLOW.md)，并对齐更新 `README.md`、`AGENTS.md`、`CLAUDE.md`、`HANDOFF.md`、`BACKLOG.md`（未改 `V1.x` 历史文档）。
+
+历史更新：2026-11-20，by Antigravity · **悬浮窗瘦身重构、全端去 AI 冗余文案、大任务完成态与 7 项交互升级**：
 - **领域与桥接（`State.swift`、`Timer.swift`、`TomyDesktopPet.swift`）**：
   - `FocusProject` 新增 `isCompleted` / `completedAt` 并兼容解码旧 `isArchived`（同时双向写出兼容字段）；`toggleProjectCompleted(id:at:)` 无损隐藏已完成大任务下子任务（不改写子任务自身勾选态、保留运行中 `activeTodoID`），恢复时原样复原；`pendingTodos`/`currentTodo`/`selectCurrentTodo` 均过滤已完成大任务子任务。
   - 修复自由专注 `startWork()` 未解析输入框 `#标签` 的问题（与 `draftTags` 合并去重，行内首标签可作为主统计分类）；解除/完成/删除当前任务或完成所属大任务时自动清理残留 `eventName`（手动改名继续保留）；新增 `relocateTodo(id:toProject:before:)` 与 `clearCompletedLooseTodos()`；桌宠右键任务列表同步改用 `pendingTodos`。
@@ -164,16 +173,14 @@ popover 和到时提醒窗。上面的限制来自旧 System Events / screencapt
 
 | 项 | 值 |
 |---|---|
-| macOS安装历史 | 2026-10-09确认 **3.10.0（V1.4.1，build 7）**、完整坐姿双动作及安装进程身份；本轮未重检运行身份或更换安装副本 |
-| HEAD | macOS修复与简化源码、回归检查及文档提交；以 git log 为准 |
-| 工作区 / 运行 | 本轮修复macOS；独立进程TomatoBar Mac Fix QA使用真实视图及临时合成数据，已正常退出。签名universal App位于/tmp；正式安装副本、公开发布包/官网未改 |
-| 测试 | 本轮macOS：291领域、49动画、111真实桥接、8合成启动均通过，合计459项；真实Swift/TypeScript互通及签名universal构建通过。原生验证范围见本轮修复文档。上一轮Windows65项TS/6项Rust/9组浏览器等结果为历史证据 |
-| **CI** | 本轮修复提交的CI以GitHub Actions该SHA结果为准，本机459项及构建已通过。历史源码`6514f33`：[Windows安装包与65+6项检查](https://github.com/mikilolipop/TomatoBar-Personal/actions/runs/38119206589)、[macOS领域/动画/构建/桥接/启动](https://github.com/mikilolipop/TomatoBar-Personal/actions/runs/38119206582)均通过。后续文档提交以git log为准 |
-| 远程 | `origin` = `mikilolipop/TomatoBar-Personal`（**public**，2026-09-29 GitHub API 实测；默认分支 `feature/personal-focus`）；`upstream` = `ivoronin/TomatoBar` |
-| 发布入口 | [V1.4.1 / v3.10.0](https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v3.10.0)，已正式发布为 latest，DMG 与 ZIP 双附件已上传并经 CDN 302 下载核验；[官网下载页](https://mikilolipop.github.io/TomatoBar-Personal/) 已自动识别为最新版 |
-| 用户真实数据 | 本轮未读取或变更正式计时/记录；2026-10-09安装前后快照及字段一致性为历史证据，不能推断当前正在使用的状态。未提交个人事件名或截图 |
-| QA 隔离环境 | 桥接IO只用QA13新建临时子目录；原生QA独立bundle ID/进程名/合成数据目录，未操作既有QA13文件或正式数据。截图/日志副本在TomatoBarBuildBackups/mac-fixes-20261011。上一轮Windows浏览器/Rust检查为历史证据 |
-| git 身份 | 本仓库 `--local`：`mikilolipop <207336577+mikilolipop@users.noreply.github.com>`（全局仍未设置） |
+| 正式安装副本 | `/Applications/TomatoBar Personal.app` 当前为 **3.11.0（V1.5.0，build 8）**（Phase 0.5A 未修改或升级） |
+| HEAD | `main` 主线（Phase 0.5A 迁移与适配提交；以 `git log` 为准） |
+| 工作区 / 工程路径 | 正式本地仓已迁至 `~/Developer/TomatoBar`（脱离 Google Drive 实时同步，0 处 FileProvider 属性）；原目录 `~/Developer/番茄钟项目/TomatoBar` 仅作历史备份只读保留 |
+| 远程与分支 | `origin` = `mikilolipop/TomatoBar-Personal`（**public**；个人主线 `main` 已快进对齐 `feature/personal-focus`）；`upstream` = `ivoronin/TomatoBar`（只读基线） |
+| 发布入口 | [V1.5.0 / v3.11.0](https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v3.11.0) 为当前 `latest` Release（仅含 macOS 双架构 DMG/ZIP）；[官网下载页](https://mikilolipop.github.io/TomatoBar-Personal/)（Phase 0.5A 未部署） |
+| 用户真实数据 | 本轮仅离线只读备份至 `~/Backups/TomatoBarPersonal-Phase0.5A-20261206/user-data/` 并完成结构与校验和核验（40,026 字节，58 records / 15 todos / 5 projects），未修改正式容器数据 |
+| 测试与 CI | `.github/workflows/main.yml` 已恢复触发 `main`、分支、`v*` 与 PR 纯验证；本地验证以 `scripts/test.sh`、`scripts/build.sh`、`scripts/test-bridge.sh`、`scripts/test-launch-context.sh` 实测为准 |
+| git 身份 | 本仓库 `--local`：`mikilolipop <207336577+mikilolipop@users.noreply.github.com>` |
 
 ### 原版 TomatoBar 已退役
 
