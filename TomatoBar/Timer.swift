@@ -99,6 +99,8 @@ final class TBTimer: ObservableObject {
     @Published private(set) var storageError: String?
     private let store: FocusStore
     private var ticker: Foundation.Timer?
+    private var dayObserver: NSObjectProtocol?
+    var isTickerRunning: Bool { ticker != nil }
     private var lastSave = Date.distantPast
     // After a failed write the 0.25s tick would otherwise re-attempt persist() four times
     // a second forever (lastSave never advances, so the 5s condition stays true). The
@@ -128,12 +130,20 @@ final class TBTimer: ObservableObject {
         KeyboardShortcuts.onKeyUp(for: .startStopTimer) { [weak self] in
             DispatchQueue.main.async { self?.primaryAction() }
         }
-        ticker = Foundation.Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            self?.tick()
+        dayObserver = NotificationCenter.default.addObserver(
+            forName: .NSCalendarDayChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.refreshCalendarDay()
         }
+        syncTicker()
     }
 
-    deinit { ticker?.invalidate() }
+    deinit {
+        ticker?.invalidate()
+        if let dayObserver { NotificationCenter.default.removeObserver(dayObserver) }
+    }
 
     private static func clamped(_ value: Int, to range: ClosedRange<Int>) -> Int {
         min(max(value, range.lowerBound), range.upperBound)
@@ -515,8 +525,12 @@ final class TBTimer: ObservableObject {
             if let current = state.currentTodo { eventName = state.displayName(for: current) }
             loadFailed = false
             storageError = nil
-            lastSave = Date()
+            let freshNow = Date()
+            now = freshNow
+            lastSave = freshNow
+            history.updateCalendar(at: freshNow)
             history.update(from: state, storageError: storageError)
+            syncTicker()
             updateStatus()
         } catch {
             storageError = "仍然无法读取专注记录，原文件已保留。请修复文件后重试，或重启应用。"
@@ -535,23 +549,46 @@ final class TBTimer: ObservableObject {
         }
     }
 
+    private func syncTicker() {
+        let shouldRun = state.isTiming && !state.paused
+        if shouldRun {
+            guard ticker == nil else { return }
+            let timer = Foundation.Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                self?.tick()
+            }
+            timer.tolerance = 0.1
+            ticker = timer
+        } else {
+            ticker?.invalidate()
+            ticker = nil
+        }
+    }
+
+    private func refreshCalendarDay(at freshNow: Date = Date()) {
+        history.updateCalendar(at: freshNow)
+        if !Calendar.current.isDate(now, inSameDayAs: freshNow) {
+            now = freshNow
+        }
+    }
+
     private func change(_ mutation: (inout FocusState, Date) -> Void) {
         let previous = state.phase
         now = Date()
+        history.updateCalendar(at: now)
         mutation(&state, now)
         persist()
+        syncTicker()
         updateStatus()
         if state.needsAttention && previous != state.phase { onAttention?() }
     }
     private func tick() {
         let freshNow = Date()
         history.updateCalendar(at: freshNow)
-        // Keep the timer object cheap while idle/paused. We still wake once per second,
-        // but publish no SwiftUI change unless the calendar day rolls over.
         guard state.isTiming && !state.paused else {
             if !Calendar.current.isDate(now, inSameDayAs: freshNow) {
                 now = freshNow
             }
+            syncTicker()
             return
         }
         let previous = state.phase
@@ -560,6 +597,7 @@ final class TBTimer: ObservableObject {
         if previous != state.phase || (now.timeIntervalSince(lastSave) >= 5 && now.timeIntervalSince(lastFailedSave) >= 30) {
             persist()
         }
+        if previous != state.phase { syncTicker() }
         updateStatus()
         if state.needsAttention && previous != state.phase { onAttention?() }
     }

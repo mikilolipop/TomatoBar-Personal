@@ -1116,6 +1116,32 @@ do {
           "light warm-yellow swatch switches to Garden.ink for readable contrast")
     check(Garden.prefersDarkForeground(for: Garden.mutedPalette.rgb, opacity: 0.85),
           "uncategorized muted swatch uses Garden.ink for higher contrast")
+
+    // B3: TBTimer 1Hz ticker runs only during active unpaused timing and stops when idle/paused/finished
+    let tickerDir = scratch.appendingPathComponent("b3-ticker")
+    let tickerStore = FocusStore(url: tickerDir.appendingPathComponent("sessions.json"))
+    try tickerStore.save(FocusState())
+    let tickerTimer = TBTimer(store: tickerStore)
+    check(!tickerTimer.isTickerRunning, "idle timer does not schedule 1Hz wakeup timer")
+    tickerTimer.startWork()
+    check(tickerTimer.isTickerRunning, "active work schedules 1Hz wakeup timer")
+    tickerTimer.pause()
+    check(!tickerTimer.isTickerRunning, "pausing work invalidates 1Hz wakeup timer")
+    tickerTimer.togglePause()
+    check(tickerTimer.isTickerRunning, "resuming work restarts 1Hz wakeup timer")
+    tickerTimer.stop()
+    check(!tickerTimer.isTickerRunning, "stopping work invalidates 1Hz wakeup timer")
+
+    var finishedSeed = FocusState()
+    finishedSeed.phase = .workFinished
+    try tickerStore.save(finishedSeed)
+    let finishedTimer = TBTimer(store: tickerStore)
+    check(!finishedTimer.isTickerRunning, "attention phase keeps 1Hz wakeup timer stopped")
+    finishedTimer.startRest()
+    check(finishedTimer.isTickerRunning, "active rest schedules 1Hz wakeup timer")
+    finishedTimer.skipRest()
+    check(!finishedTimer.isTickerRunning, "skipRest invalidates 1Hz wakeup timer")
+    NotificationCenter.default.post(name: .NSCalendarDayChanged, object: nil)
 }
 
 print("PASS: \(checks) actual TBTimer bridge checks; isolated QA13 IO, no UI interaction")
