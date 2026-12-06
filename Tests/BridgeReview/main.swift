@@ -990,3 +990,91 @@ do {
 
 print("PASS: \(checks) actual TBTimer bridge checks; isolated QA13 IO, no UI interaction")
 withExtendedLifetime(observation) {}
+
+// MARK: - Phase 0.5B Pet Regression Tests
+
+do {
+    let petDir = scratch.appendingPathComponent("tomy-b2-5")
+    let petStore = FocusStore(url: petDir.appendingPathComponent("sessions.json"))
+    try petStore.save(FocusState())
+    let petTimer = TBTimer(store: petStore)
+
+    let suiteName = "com.dilyar.TomatoBarPersonal.BridgeReview.\(UUID().uuidString)"
+    let petDefaults = UserDefaults(suiteName: suiteName)!
+    defer { petDefaults.removePersistentDomain(forName: suiteName) }
+
+    let builtInScreen = CGRect(x: 0, y: 52, width: 1440, height: 848)
+    let externalScreen = CGRect(x: 1440, y: 0, width: 1920, height: 1080)
+    var activeScreens: [CGRect] = [builtInScreen, externalScreen]
+
+    let petController = TomyPetController(
+        timer: petTimer,
+        defaults: petDefaults,
+        visibleScreensProvider: { activeScreens },
+        primaryScreenProvider: { builtInScreen }
+    )
+    defer { petController.shutdown() }
+
+    // 1. User drags Tomy onto external monitor -> saved position persists at (2600, 140).
+    petDefaults.set(true, forKey: TomyPetController.showKey)
+    petController.setup()
+    let savedX = 2600.0
+    let savedY = 140.0
+    petController.beginDrag()
+    petController.movePanelDuringDrag(to: NSPoint(x: savedX, y: savedY), panelSize: TomyPetSize.medium.pointSize)
+    petController.finishDrag()
+    check(petDefaults.bool(forKey: TomyPetController.originSavedKey) &&
+          petDefaults.double(forKey: TomyPetController.originXKey) == savedX &&
+          petDefaults.double(forKey: TomyPetController.originYKey) == savedY,
+          "user drag end persists Tomy coordinates on external monitor")
+
+    // 2. External monitor disconnects -> Tomy clamps transiently to built-in screen WITHOUT overwriting saved coords.
+    activeScreens = [builtInScreen]
+    petController.screenParametersDidChange()
+    if let panel = petController.panel {
+        // Also simulate AppKit firing windowDidMove after programmatic or system clamp.
+        petController.windowDidMove(Notification(name: NSWindow.didMoveNotification, object: panel))
+        check(panel.frame.maxX <= builtInScreen.maxX && panel.frame.minX >= builtInScreen.minX,
+              "disconnecting external monitor transiently clamps panel onto remaining built-in screen")
+    } else {
+        check(false, "pet panel exists during disconnect test")
+    }
+    check(petDefaults.double(forKey: TomyPetController.originXKey) == savedX &&
+          petDefaults.double(forKey: TomyPetController.originYKey) == savedY,
+          "external monitor disconnect and windowDidMove do not overwrite saved UserDefaults coordinates")
+
+    // 3. Resizing while transiently off-screen keeps saved external coordinates intact.
+    petDefaults.set(TomyPetSize.large.rawValue, forKey: TomyPetController.sizeKey)
+    petController.applyConfiguredSize()
+    check(petDefaults.double(forKey: TomyPetController.originXKey) == savedX &&
+          petDefaults.double(forKey: TomyPetController.originYKey) == savedY,
+          "resizing while external monitor is disconnected preserves saved external coordinates")
+
+    // 4. External monitor reconnects -> Tomy restores its saved external monitor position.
+    activeScreens = [builtInScreen, externalScreen]
+    petController.screenParametersDidChange()
+    if let panel = petController.panel {
+        let largeSize = TomyPetSize.large.pointSize
+        let expectedReconnect = TomyPetPlacement.resolveOrigin(
+            savedOrigin: CGPoint(x: savedX, y: savedY),
+            size: largeSize,
+            visibleScreens: activeScreens,
+            primaryVisibleFrame: builtInScreen
+        )
+        check(panel.frame.origin == expectedReconnect,
+              "reconnecting external monitor restores Tomy to saved external monitor coordinates")
+    }
+
+    // 5. Explicit resetToDefaultCorner() is a user action and DOES persist the new corner
+    // (on the active screen Tomy currently occupies).
+    petController.resetToDefaultCorner()
+    let expectedDefault = TomyPetPlacement.defaultOrigin(
+        size: TomyPetSize.large.pointSize,
+        visibleFrame: externalScreen
+    )
+    check(petController.panel?.frame.origin == expectedDefault &&
+          petDefaults.double(forKey: TomyPetController.originXKey) == Double(expectedDefault.x) &&
+          petDefaults.double(forKey: TomyPetController.originYKey) == Double(expectedDefault.y),
+          "explicit resetToDefaultCorner updates panel and persisted coordinates")
+}
+print("PASS: \(checks) actual TBTimer bridge checks including Phase 0.5B pet regression tests")

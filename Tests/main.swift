@@ -1511,5 +1511,43 @@ do {
     check(midSwitchAfter == TomyPose(row: .idle, col: TomyAtlasRow.idle.staticFrame) &&
           midSwitchEngine.nextWakeDelay(at: 222.0, isVisible: true) == nil,
           "switching into Reduce Motion mid-sad still expires back to idle")
+
+    // B2-5: Multi-monitor placement resolution clamps transiently on disconnect and restores on reconnect.
+    let builtIn = CGRect(x: 0, y: 52, width: 1440, height: 848)
+    let external = CGRect(x: 1440, y: 0, width: 1920, height: 1080)
+    let petSize = CGSize(width: 80, height: 87)
+    let savedExternal = CGPoint(x: 2800, y: 120)
+
+    check(TomyPetPlacement.isOriginVisible(savedExternal, size: petSize, in: [builtIn, external]) &&
+          !TomyPetPlacement.isOriginVisible(savedExternal, size: petSize, in: [builtIn]),
+          "isOriginVisible detects when saved external monitor position becomes off-screen")
+
+    let connectedOrigin = TomyPetPlacement.resolveOrigin(
+        savedOrigin: savedExternal, size: petSize,
+        visibleScreens: [builtIn, external], primaryVisibleFrame: builtIn
+    )
+    check(connectedOrigin == savedExternal,
+          "resolveOrigin places Tomy on external monitor when external monitor is connected")
+
+    let disconnectedOrigin = TomyPetPlacement.resolveOrigin(
+        savedOrigin: savedExternal, size: petSize,
+        visibleScreens: [builtIn], primaryVisibleFrame: builtIn
+    )
+    check(disconnectedOrigin == CGPoint(x: 1440 - 80 - TomyPetPlacement.edgeMargin, y: 120),
+          "resolveOrigin transiently clamps off-screen external position onto remaining built-in screen")
+
+    let reconnectedOrigin = TomyPetPlacement.resolveOrigin(
+        savedOrigin: savedExternal, size: petSize,
+        visibleScreens: [builtIn, external], primaryVisibleFrame: builtIn
+    )
+    check(reconnectedOrigin == savedExternal,
+          "resolveOrigin restores original external monitor position upon reconnect")
+
+    let unsavedOrigin = TomyPetPlacement.resolveOrigin(
+        savedOrigin: nil, size: petSize,
+        visibleScreens: [builtIn, external], primaryVisibleFrame: builtIn
+    )
+    check(unsavedOrigin == TomyPetPlacement.defaultOrigin(size: petSize, visibleFrame: builtIn),
+          "resolveOrigin falls back to primary screen default corner when no position is saved")
 }
 print("PASS: \(checks) total checks including Phase 0.5B pet regression tests")

@@ -121,6 +121,51 @@ enum TomyPetPlacement {
         return CGPoint(x: x, y: y)
     }
 
+    static func activeScreenFrame(for frame: CGRect, in visibleScreens: [CGRect], fallback: CGRect) -> CGRect {
+        var bestFrame: CGRect?
+        var bestArea: CGFloat = 0
+        for screen in visibleScreens {
+            let intersection = screen.intersection(frame)
+            let area = intersection.isNull ? 0 : intersection.width * intersection.height
+            if area > bestArea {
+                bestArea = area
+                bestFrame = screen
+            }
+        }
+        if let bestFrame {
+            return bestFrame
+        }
+        if visibleScreens.contains(fallback) {
+            return fallback
+        }
+        return visibleScreens.first ?? fallback
+    }
+
+    static func isOriginVisible(_ origin: CGPoint, size: CGSize, in visibleScreens: [CGRect]) -> Bool {
+        let candidate = CGRect(origin: origin, size: size)
+        return visibleScreens.contains { screen in
+            let intersection = screen.intersection(candidate)
+            return !intersection.isNull && intersection.width > 0 && intersection.height > 0
+        }
+    }
+
+    static func resolveOrigin(
+        savedOrigin: CGPoint?,
+        size: CGSize,
+        visibleScreens: [CGRect],
+        primaryVisibleFrame: CGRect
+    ) -> CGPoint {
+        let fallback = visibleScreens.contains(primaryVisibleFrame)
+            ? primaryVisibleFrame
+            : (visibleScreens.first ?? primaryVisibleFrame)
+        guard let saved = savedOrigin, saved.x.isFinite, saved.y.isFinite else {
+            return defaultOrigin(size: size, visibleFrame: fallback)
+        }
+        let candidate = CGRect(origin: saved, size: size)
+        let targetVisible = activeScreenFrame(for: candidate, in: visibleScreens, fallback: fallback)
+        return clampAndSnap(origin: saved, size: size, visibleFrame: targetVisible)
+    }
+
     static func clampAndSnap(origin: CGPoint, size: CGSize, visibleFrame: CGRect) -> CGPoint {
         let minX = visibleFrame.minX + edgeMargin
         let maxX = max(minX, visibleFrame.maxX - size.width - edgeMargin)

@@ -432,10 +432,14 @@ final class TomyPetController: NSObject, NSWindowDelegate {
         let animations: Bool
     }
 
+    private let defaults: UserDefaults
+    private let visibleScreensProvider: () -> [CGRect]
+    private let primaryScreenProvider: () -> CGRect
     private var sleeping = false
     private var displaySleeping = false
     private var isOccluded = false
     private var dragging = false
+    private var isProgrammaticMove = false
     private var menuOpen = false
     private var wasNearPanel = false
     private var isHoveringOpaque = false
@@ -460,8 +464,18 @@ final class TomyPetController: NSObject, NSWindowDelegate {
         return "番茄仔，\(timer.phaseLabel)，\(timer.timeLeft)"
     }
 
-    init(timer: TBTimer) {
+    init(
+        timer: TBTimer,
+        defaults: UserDefaults = .standard,
+        visibleScreensProvider: (() -> [CGRect])? = nil,
+        primaryScreenProvider: (() -> CGRect)? = nil
+    ) {
         self.timer = timer
+        self.defaults = defaults
+        self.visibleScreensProvider = visibleScreensProvider ?? { NSScreen.screens.map(\.visibleFrame) }
+        self.primaryScreenProvider = primaryScreenProvider ?? {
+            NSScreen.main?.visibleFrame ?? NSScreen.screens.first?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        }
         super.init()
         Self.shared = self
 
@@ -480,7 +494,7 @@ final class TomyPetController: NSObject, NSWindowDelegate {
 
         NotificationCenter.default.addObserver(
             self, selector: #selector(defaultsDidChange),
-            name: UserDefaults.didChangeNotification, object: nil
+            name: UserDefaults.didChangeNotification, object: defaults
         )
         NotificationCenter.default.addObserver(
             self, selector: #selector(screenParametersDidChange),
@@ -515,7 +529,6 @@ final class TomyPetController: NSObject, NSWindowDelegate {
     }
 
     func setup() {
-        let defaults = UserDefaults.standard
         if defaults.object(forKey: Self.showKey) == nil {
             defaults.set(true, forKey: Self.showKey)
         }
@@ -549,16 +562,16 @@ final class TomyPetController: NSObject, NSWindowDelegate {
     // MARK: - Visibility, Sizing & Positioning
 
     private var configuredSize: TomyPetSize {
-        TomyPetSize.resolved(UserDefaults.standard.integer(forKey: Self.sizeKey))
+        TomyPetSize.resolved(defaults.integer(forKey: Self.sizeKey))
     }
 
     private var isLocked: Bool {
-        UserDefaults.standard.bool(forKey: Self.lockedKey)
+        defaults.bool(forKey: Self.lockedKey)
     }
 
     private var animationsEnabled: Bool {
-        UserDefaults.standard.object(forKey: Self.animationsKey) == nil
-            ? true : UserDefaults.standard.bool(forKey: Self.animationsKey)
+        defaults.object(forKey: Self.animationsKey) == nil
+            ? true : defaults.bool(forKey: Self.animationsKey)
     }
 
     private var reducedMotion: Bool {
@@ -567,8 +580,8 @@ final class TomyPetController: NSObject, NSWindowDelegate {
 
     private func currentObservedPrefs() -> ObservedPrefs {
         ObservedPrefs(
-            show: UserDefaults.standard.object(forKey: Self.showKey) == nil
-                ? true : UserDefaults.standard.bool(forKey: Self.showKey),
+            show: defaults.object(forKey: Self.showKey) == nil
+                ? true : defaults.bool(forKey: Self.showKey),
             size: configuredSize,
             locked: isLocked,
             animations: animationsEnabled
@@ -604,12 +617,13 @@ final class TomyPetController: NSObject, NSWindowDelegate {
     }
 
     func updateVisibility() {
-        let shouldShow = UserDefaults.standard.bool(forKey: Self.showKey) && !sleeping
+        let shouldShow = defaults.bool(forKey: Self.showKey) && !sleeping
         if shouldShow {
             if panel == nil {
                 createPanel()
             }
             applyConfiguredSize()
+            ensurePanelOnScreen()
             isOccluded = false
             panel?.orderFront(nil)
             installEventMonitorsIfNeeded()
@@ -652,15 +666,34 @@ final class TomyPetController: NSObject, NSWindowDelegate {
         guard let panel = panel else { return }
         let target = configuredSize.pointSize
         guard panel.frame.size != target else { return }
+        let prevSize = panel.frame.size
         // Anchor bottom-center when resizing so Tomy stays planted on the same spot.
         let newOrigin = CGPoint(
             x: panel.frame.midX - target.width * 0.5,
             y: panel.frame.minY
         )
-        let screenFrame = activeScreen(for: panel.frame)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let screenFrame = activeVisibleFrame(for: panel.frame)
         let clamped = TomyPetPlacement.clampAndSnap(origin: newOrigin, size: target, visibleFrame: screenFrame)
-        panel.setFrame(NSRect(origin: clamped, size: target), display: true)
-        saveCurrentPosition()
+        setPanelFrameProgrammatically(NSRect(origin: clamped, size: target))
+        let screens = visibleScreensProvider()
+        if let saved = storedSavedOrigin(),
+           TomyPetPlacement.isOriginVisible(saved, size: prevSize, in: screens) {
+            let anchoredSaved = CGPoint(
+                x: saved.x + prevSize.width * 0.5 - target.width * 0.5,
+                y: saved.y
+            )
+            let savedScreen = TomyPetPlacement.activeScreenFrame(
+                for: CGRect(origin: saved, size: prevSize),
+                in: screens,
+                fallback: primaryScreenProvider()
+            )
+            let updatedSaved = TomyPetPlacement.clampAndSnap(
+                origin: anchoredSaved,
+                size: target,
+                visibleFrame: savedScreen
+            )
+            persistPosition(updatedSaved)
+        }
         if hoverPanel?.isVisible == true {
             positionHoverCapsule()
         }
@@ -669,61 +702,73 @@ final class TomyPetController: NSObject, NSWindowDelegate {
     func resetToDefaultCorner() {
         let targetSize = panel?.frame.size ?? configuredSize.pointSize
         let referenceFrame = panel?.frame ?? NSRect(origin: .zero, size: targetSize)
-        let visible = activeScreen(for: referenceFrame)?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let visible = activeVisibleFrame(for: referenceFrame)
         let origin = TomyPetPlacement.defaultOrigin(size: targetSize, visibleFrame: visible)
-        if let panel = panel {
-            panel.setFrameOrigin(origin)
-            saveCurrentPosition()
+        if panel != nil {
+            setPanelOriginProgrammatically(origin)
+            persistPosition(origin)
             positionHoverCapsule()
         } else {
-            let defaults = UserDefaults.standard
-            defaults.set(Double(origin.x), forKey: Self.originXKey)
-            defaults.set(Double(origin.y), forKey: Self.originYKey)
-            defaults.set(true, forKey: Self.originSavedKey)
+            persistPosition(origin)
         }
     }
 
-    private func loadSavedOrigin(for size: CGSize) -> CGPoint {
-        let defaults = UserDefaults.standard
-        let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        guard defaults.bool(forKey: Self.originSavedKey) else {
-            return TomyPetPlacement.defaultOrigin(size: size, visibleFrame: visible)
-        }
+    private func storedSavedOrigin() -> CGPoint? {
+        guard defaults.bool(forKey: Self.originSavedKey) else { return nil }
         let x = defaults.double(forKey: Self.originXKey)
         let y = defaults.double(forKey: Self.originYKey)
-        guard x.isFinite, y.isFinite else {
-            return TomyPetPlacement.defaultOrigin(size: size, visibleFrame: visible)
-        }
-        let candidate = NSRect(origin: CGPoint(x: x, y: y), size: size)
-        let targetVisible = activeScreen(for: candidate)?.visibleFrame ?? visible
-        return TomyPetPlacement.clampAndSnap(origin: candidate.origin, size: size, visibleFrame: targetVisible)
+        guard x.isFinite, y.isFinite else { return nil }
+        return CGPoint(x: x, y: y)
+    }
+
+    private func loadSavedOrigin(for size: CGSize) -> CGPoint {
+        TomyPetPlacement.resolveOrigin(
+            savedOrigin: storedSavedOrigin(),
+            size: size,
+            visibleScreens: visibleScreensProvider(),
+            primaryVisibleFrame: primaryScreenProvider()
+        )
+    }
+
+    private func persistPosition(_ origin: CGPoint) {
+        defaults.set(Double(origin.x), forKey: Self.originXKey)
+        defaults.set(Double(origin.y), forKey: Self.originYKey)
+        defaults.set(true, forKey: Self.originSavedKey)
     }
 
     func saveCurrentPosition() {
         guard let panel = panel else { return }
-        let defaults = UserDefaults.standard
-        defaults.set(Double(panel.frame.minX), forKey: Self.originXKey)
-        defaults.set(Double(panel.frame.minY), forKey: Self.originYKey)
-        defaults.set(true, forKey: Self.originSavedKey)
+        persistPosition(panel.frame.origin)
+    }
+
+    private func setPanelOriginProgrammatically(_ origin: CGPoint) {
+        guard let panel = panel else { return }
+        isProgrammaticMove = true
+        defer { isProgrammaticMove = false }
+        panel.setFrameOrigin(origin)
+    }
+
+    private func setPanelFrameProgrammatically(_ frame: NSRect) {
+        guard let panel = panel else { return }
+        isProgrammaticMove = true
+        defer { isProgrammaticMove = false }
+        panel.setFrame(frame, display: true)
     }
 
     private func ensurePanelOnScreen() {
-        guard let panel = panel, let screen = activeScreen(for: panel.frame) else { return }
-        let clamped = TomyPetPlacement.clampAndSnap(origin: panel.frame.origin, size: panel.frame.size, visibleFrame: screen.visibleFrame)
-        if clamped != panel.frame.origin {
-            panel.setFrameOrigin(clamped)
-            saveCurrentPosition()
+        guard let panel = panel else { return }
+        let resolved = loadSavedOrigin(for: panel.frame.size)
+        if resolved != panel.frame.origin {
+            setPanelOriginProgrammatically(resolved)
         }
     }
 
-    private func activeScreen(for frame: NSRect) -> NSScreen? {
-        NSScreen.screens.max { a, b in
-            let ia = a.visibleFrame.intersection(frame)
-            let ib = b.visibleFrame.intersection(frame)
-            let areaA = ia.isNull ? 0 : ia.width * ia.height
-            let areaB = ib.isNull ? 0 : ib.width * ib.height
-            return areaA < areaB
-        } ?? NSScreen.main
+    private func activeVisibleFrame(for frame: NSRect) -> CGRect {
+        TomyPetPlacement.activeScreenFrame(
+            for: frame,
+            in: visibleScreensProvider(),
+            fallback: primaryScreenProvider()
+        )
     }
 
     // MARK: - Engine & Single-Shot Frame Scheduling (0% Idle CPU)
@@ -848,7 +893,7 @@ final class TomyPetController: NSObject, NSWindowDelegate {
     func movePanelDuringDrag(to proposedOrigin: NSPoint, panelSize: NSSize) {
         guard let panel = panel else { return }
         let probe = NSRect(origin: proposedOrigin, size: panelSize)
-        let visible = activeScreen(for: probe)?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let visible = activeVisibleFrame(for: probe)
         let minX = visible.minX + TomyPetPlacement.edgeMargin
         let maxX = max(minX, visible.maxX - panelSize.width - TomyPetPlacement.edgeMargin)
         let minY = visible.minY
@@ -881,11 +926,11 @@ final class TomyPetController: NSObject, NSWindowDelegate {
     func finishDrag() {
         dragging = false
         guard let panel = panel else { return }
-        let visible = activeScreen(for: panel.frame)?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let visible = activeVisibleFrame(for: panel.frame)
         let snapped = TomyPetPlacement.clampAndSnap(origin: preSnapDragOrigin, size: panel.frame.size, visibleFrame: visible)
         let snapDrop = max(0, Double(preSnapDragOrigin.y - snapped.y))
-        panel.setFrameOrigin(snapped)
-        saveCurrentPosition()
+        setPanelOriginProgrammatically(snapped)
+        persistPosition(snapped)
 
         // Always impart at least a light tactile settle (10pt equivalent) on drop, larger if snapped down to Dock.
         let effectiveDrop = max(10.0, snapDrop)
@@ -1080,7 +1125,7 @@ final class TomyPetController: NSObject, NSWindowDelegate {
 
     private func positionHoverCapsule() {
         guard let panel = panel, let bubble = hoverPanel else { return }
-        let visible = activeScreen(for: panel.frame)?.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let visible = activeVisibleFrame(for: panel.frame)
         let bSize = bubble.frame.size
         let aboveY = panel.frame.maxY + 4
         let belowY = panel.frame.minY - bSize.height - 4
@@ -1249,12 +1294,12 @@ final class TomyPetController: NSObject, NSWindowDelegate {
     }
 
     @objc private func menuSelectSize(_ sender: NSMenuItem) {
-        UserDefaults.standard.set(sender.tag, forKey: Self.sizeKey)
+        defaults.set(sender.tag, forKey: Self.sizeKey)
         reconcilePreferences()
     }
 
     @objc private func menuToggleLock() {
-        UserDefaults.standard.set(!isLocked, forKey: Self.lockedKey)
+        defaults.set(!isLocked, forKey: Self.lockedKey)
         reconcilePreferences()
     }
 
@@ -1267,7 +1312,7 @@ final class TomyPetController: NSObject, NSWindowDelegate {
     }
 
     @objc private func menuHidePet() {
-        UserDefaults.standard.set(false, forKey: Self.showKey)
+        defaults.set(false, forKey: Self.showKey)
         reconcilePreferences()
     }
 
@@ -1279,7 +1324,7 @@ final class TomyPetController: NSObject, NSWindowDelegate {
         }
     }
 
-    @objc private func screenParametersDidChange() {
+    @objc func screenParametersDidChange() {
         ensurePanelOnScreen()
         if hoverPanel?.isVisible == true {
             positionHoverCapsule()
@@ -1334,9 +1379,9 @@ final class TomyPetController: NSObject, NSWindowDelegate {
     }
 
     func windowDidMove(_ notification: Notification) {
-        if !dragging {
-            saveCurrentPosition()
-        }
+        // Never persist from windowDidMove: TomyPetPanel is borderless/non-movable by AppKit,
+        // so moves outside finishDrag()/resetToDefaultCorner() are programmatic or system clamps.
+        _ = isProgrammaticMove
         if hoverPanel?.isVisible == true {
             positionHoverCapsule()
         }
