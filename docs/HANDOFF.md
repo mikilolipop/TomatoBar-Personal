@@ -2,7 +2,16 @@
 
 **易变层** —— 每次会话结束时更新。稳定约定见 [`../AGENTS.md`](../AGENTS.md)，Git 工作流见 [`GIT_WORKFLOW.md`](GIT_WORKFLOW.md)，问题清单见 [`BACKLOG.md`](BACKLOG.md)。
 
-最后更新：2026-12-06，by Antigravity · **Phase 0.5C 原生深色模式「暖炭纸感」（已批准并通过 Fast-forward 合入 `main`）**：
+最后更新：2026-12-07，by Antigravity · **Phase 0.5D V1.6.0（`1.6.0` build `9`）正式发版、官网部署与本机安全安装完成**：
+- **升版与四重门禁（`d1cda64`、`856aff0`）**：将 `TomatoBar.xcodeproj/project.pbxproj` 统一升版为 `1.6.0`（build `9`）；运行全部 4 项验证门禁通过：`sh scripts/test.sh`（`405` PASS）、`sh scripts/build.sh`（universal Release `arm64 + x86_64` clean build + `codesign --verify --deep --strict`）、`TOMATOBAR_BUILD_DIR=/tmp/TomatoBar-personal-build sh scripts/test-bridge.sh`（`482` PASS）、`sh scripts/test-launch-context.sh`（`8` PASS）。
+- **Tag / 远程 CI / GitHub Release（`v1.6.0`）**：推送 `main`（`856aff0`）与带附注标签 `v1.6.0` 后，GitHub Actions CI（run `47741457712`：`v1.6.0` `4m7s` & `main` `2m45s`）全绿通过；制作去除了开发 profile 的 ad-hoc 重签公开包（分别经 unzip 与只读挂载 DMG + 严格验签核验）并发布 [V1.6.0 Release](https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v1.6.0)（latest）：
+  - `TomatoBarPersonal-1.6.0.dmg`：`7,323,239` 字节，SHA-256 `b60dacb20940874c4f60cd680bacc29c71fedfba14b658f2ed10f348ddbb892c`
+  - `TomatoBarPersonal-1.6.0.zip`：`6,635,349` 字节，SHA-256 `821dc262bce8b56dea0cfc088d4594051f7859b6f4491a65aa7318169f86bbd1`
+- **文档与官网（`gh-pages`）**：新增 [`V1.6.0更新说明.md`](V1.6.0更新说明.md)，更新 `README.md`、`AGENTS.md` 与 `site/index.html`，执行 `scripts/deploy-site.sh` 发布至 `gh-pages`（Pages build `621e74d`，线上实测已更新为 `V1.6.0` / `v1.6.0`）。
+- **本机覆盖安装与真实数据保护**：先将原 `/Applications/TomatoBar Personal.app`（`3.11.0 (8)`）完整备份至 `~/Backups/TomatoBarPersonal-Phase0.5D-pre-1.6.0-20261207/TomatoBar Personal 3.11.0-build8.app` 并通过严格验签；随后替换为 `1.6.0 (9)`（`x86_64 arm64`，可执行文件 SHA-256 `e824644ca546e37120c1b1c15655a38abd6b3a52e5c50ebba3915edce6e9395e`、`Assets.car` SHA-256 `8078345efd7331fbc24236a338024fa350142d8b87d482a44b989263181b29e0`），`codesign --verify --deep --strict` 通过并已启动唯一运行实例（PID `8421`，无崩溃报告）；安装前后真实 `sessions.json` `stat` 恒为 `40,026` 字节、mtime 维持 `Dec 6 16:20:09 2026`，未改动真实学习数据。
+- **仍留待人工实机确认的硬件/系统边界**：本机当前仅连接 1 块内置 Retina 屏（`2560×1664`），因此物理外接多显示器热插拔未实测；物理注销/重登 `LaunchAtLogin` 自启、以及实时点击状态栏 `.transient` Popover / `.intervals` 键盘输入 / 原生 `.alert` 弹窗待您在日常使用中顺手点开复核。
+
+历史更新：2026-12-06，by Antigravity · **Phase 0.5C 原生深色模式「暖炭纸感」（已批准并通过 Fast-forward 合入 `main`）**：
 - **分支与版本边界**：基于 `main`（`dfc505e`）在独立分支 `feat/dark-mode` 分模块提交（`12b9c74` 令牌与外观模型、`885a96e` 全界面原生深色适配、`88d0d3b` 外观/动态颜色/WCAG 回归测试、`7effeac` 交接记录），经用户视觉确认后通过 `--ff-only` 合入 `main` 并推送 `origin/main`，远程 CI 通过后已清理 `feat/dark-mode` 分支与临时预览/QA15 缓存；版本号保持 `3.11.0 (8)` 与 `TomatoBar.xcodeproj/project.pbxproj` 未改，`/Applications/TomatoBar Personal.app` 与真实容器 `sessions.json` 未触碰。
 - **外观模型与动态语义令牌（`State.swift`、`FocusCharts.swift`、`App.swift`）**：
   - `AppAppearance` 纯值枚举（`.system` 跟随系统 / `.light` 浅色 / `.dark` 深色，默认 `.system`，持久化至 `UserDefaults` `appAppearance`，不改 `sessions.json`）；
@@ -231,11 +240,11 @@ popover 和到时提醒窗。上面的限制来自旧 System Events / screencapt
 
 | 项 | 值 |
 |---|---|
-| 正式安装副本 | `/Applications/TomatoBar Personal.app` 当前为 **3.11.0（V1.5.0，build 8）**（Phase 0.5A 未修改或升级） |
-| HEAD | Phase 0.5C 原生深色模式已通过 Fast-forward 合入 `main` 并同步至 `origin/main`（以 `git log` 为准）；版本号维持 `3.11.0 (8)` / V1.5.0（未发布/未安装新版），待授权启动 Phase 0.5D |
+| 正式安装副本 | `/Applications/TomatoBar Personal.app` 当前为 **1.6.0（V1.6.0，build 9）**（`x86_64 arm64`，旧版 `3.11.0 (8)` 备份于 `~/Backups/TomatoBarPersonal-Phase0.5D-pre-1.6.0-20261207/`） |
+| HEAD | Phase 0.5D `V1.6.0 (9)` 已完成发版（`v1.6.0` tag + Release）、`gh-pages` 官网部署与本地安全覆盖安装（以 `git log` 为准） |
 | 工作区 / 工程路径 | 正式本地仓已迁至 `~/Developer/TomatoBar`（脱离 Google Drive 实时同步，0 处 FileProvider 属性）；原目录 `~/Developer/番茄钟项目/TomatoBar` 仅作历史备份只读保留 |
 | 远程与分支 | `origin` = `mikilolipop/TomatoBar-Personal`（**public**；个人主线 `main` 已快进对齐 `feature/personal-focus`）；`upstream` = `ivoronin/TomatoBar`（只读基线） |
-| 发布入口 | [V1.5.0 / v3.11.0](https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v3.11.0) 为当前 `latest` Release（仅含 macOS 双架构 DMG/ZIP）；[官网下载页](https://mikilolipop.github.io/TomatoBar-Personal/)（Phase 0.5A 未部署） |
+| 发布入口 | [V1.6.0 / v1.6.0](https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v1.6.0) 为当前 `latest` Release（仅含 macOS 双架构 DMG/ZIP）；[官网下载页](https://mikilolipop.github.io/TomatoBar-Personal/)（已同步部署 `V1.6.0`） |
 | 用户真实数据 | 本轮仅离线只读备份至 `~/Backups/TomatoBarPersonal-Phase0.5A-20261206/user-data/` 并完成结构与校验和核验（40,026 字节，58 records / 15 todos / 5 projects），未修改正式容器数据 |
 | 测试与 CI | `.github/workflows/main.yml` 已恢复触发 `main`、分支、`v*` 与 PR 纯验证；本地验证以 `scripts/test.sh`、`scripts/build.sh`、`scripts/test-bridge.sh`、`scripts/test-launch-context.sh` 实测为准 |
 | git 身份 | 本仓库 `--local`：`mikilolipop <207336577+mikilolipop@users.noreply.github.com>` |
