@@ -17,9 +17,12 @@ macOS 菜单栏番茄钟 · [TomatoBar](https://github.com/ivoronin/TomatoBar) �
 
 </div>
 
-![screenshot](screenshot.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="site/hero-day-dark.png">
+  <img alt="TomatoBar Personal V1.6.0 主窗口（示例数据）" src="screenshot.png">
+</picture>
 
-*主窗口日视图（截图为示例数据）*
+*主窗口日视图 · 支持原生浅／深色切换（截图为示例数据）*
 
 ## 这是什么
 
