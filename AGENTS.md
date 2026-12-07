@@ -17,7 +17,7 @@ macOS 菜单栏番茄钟，是 [ivoronin/TomatoBar](https://github.com/ivoronin/
 |---|---|
 | 产品名 | TomatoBar Personal |
 | Bundle ID | `com.dilyar.TomatoBarPersonal`（与上游共存，不迁移原版数据） |
-| 当前版本 | 3.11.0（对外称 V1.5.0，build 8） |
+| 当前版本 | 1.6.0（对外称 V1.6.0，build 9） |
 | 默认分支 | `main`（个人版主线；历史分支 `feature/personal-focus` 仅保留追溯） |
 | 上游基线 | `upstream/main`（`90a77d6` 起同步自 `ivoronin/TomatoBar`），仅用于对比 diff，**不要向 `upstream` 推送** |
 | `origin` | `mikilolipop/TomatoBar-Personal`（**public**，2026-09-29 GitHub API 实测确认） |

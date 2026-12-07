@@ -9,7 +9,7 @@ macOS 菜单栏番茄钟 · [TomatoBar](https://github.com/ivoronin/TomatoBar) �
 完全无声 · 事件记录 · 日／周／月复盘 · 原生桌面伴侣
 
 [![tests](https://github.com/mikilolipop/TomatoBar-Personal/actions/workflows/main.yml/badge.svg?branch=main)](https://github.com/mikilolipop/TomatoBar-Personal/actions/workflows/main.yml)
-[![download](https://img.shields.io/badge/下载-V1.5.0-orange)](https://github.com/mikilolipop/TomatoBar-Personal/releases/latest)
+[![download](https://img.shields.io/badge/下载-V1.6.0-orange)](https://github.com/mikilolipop/TomatoBar-Personal/releases/latest)
 [![website](https://img.shields.io/badge/官网-mikilolipop.github.io-8a6d3b)](https://mikilolipop.github.io/TomatoBar-Personal/)
 ![macOS](https://img.shields.io/badge/macOS-12.3%2B-blue)
 ![Swift](https://img.shields.io/badge/Swift-SwiftUI%20%2B%20AppKit-orange)
@@ -33,6 +33,7 @@ macOS 菜单栏番茄钟 · [TomatoBar](https://github.com/ivoronin/TomatoBar) �
 - **本地持久化** — 历史记录原子写入 `~/Library/Application Support/TomatoBarPersonal/sessions.json`，
   无网络请求、无遥测，数据不出这台 Mac
 - **原生主窗口** — 日／周／月三种视图复盘：色块流、堆叠柱、热力日历，像素风动画
+- **原生深色模式** — 「暖炭纸感」深色方案，支持跟随系统／浅色／深色三档切换，全场景 WCAG AA 可读性验证
 - **桌面伴侣 · 番茄仔 Tomy** — 原生 `@2x` Retina 悬浮桌宠（9 组 72 帧精细微动作：呼吸、敲键盘、捧杯喝茶、庆祝跃起、四向眼神跟随、拖拽钟摆惯性与锁定半透明自动避让穿透）
 - **可与原版共存** — 独立 Bundle ID（`com.dilyar.TomatoBarPersonal`）与独立数据目录
 
@@ -42,6 +43,7 @@ macOS 菜单栏番茄钟 · [TomatoBar](https://github.com/ivoronin/TomatoBar) �
 
 | 版本 | 内容 |
 |---|---|
+| V1.6.0（1.6.0） | 「暖炭纸感」原生深色模式（三档外观即时切换、全场景 WCAG AA 对比度验证）、菜单栏悬浮窗二级路由瘦身、大任务完成态与跨组拖拽、6 项数据一致性加固、零空闲轮询节能与冷启动/统计提速。[更新说明](docs/V1.6.0更新说明.md) |
 | V1.5.0（3.11.0） | Codex 级 8×9 @2x 桌面伴侣「番茄仔 Tomy」、四向眼神跟随、拖拽钟摆与碰撞逆变换、Auto-Ghost 自动避让、零轮询节能唤醒与提醒窗联动修复。[更新说明](docs/V1.5.0更新说明.md) |
 | V1.4.1（3.10.0） | 待办去拥挤重排、Hover Actions、大任务标签继承合并、齿轮图标。[更新说明](docs/V1.4.1更新说明.md) |
 | V1.4.0（3.10.0） | Bluebird 风格专注任务流、大任务体系、跳过休息、输入前选标签、Popover 面板折叠。[更新说明](docs/V1.4更新说明.md) |
