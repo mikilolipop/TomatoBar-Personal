@@ -1,6 +1,45 @@
 (function () {
   "use strict";
   var dialog = document.getElementById("preview-dialog");
+  var heroImg = document.getElementById("hero-screenshot-img");
+  var dialogImg = document.getElementById("dialog-screenshot-img");
+  var dialogRawLink = document.getElementById("dialog-raw-link");
+  var themeButtons = document.querySelectorAll("[data-hero-theme]");
+  var currentHeroTheme = "light";
+
+  function applyHeroTheme(mode) {
+    currentHeroTheme = mode === "dark" ? "dark" : "light";
+    var file = currentHeroTheme === "dark" ? "hero-day-dark.png" : "hero-day.png";
+    var src = file + "?v=1.6.0";
+    var alt = currentHeroTheme === "dark"
+      ? "TomatoBar Personal V1.6.0 主窗口（暖炭纸感深色模式，示例数据）"
+      : "TomatoBar Personal V1.6.0 主窗口（浅色模式，示例数据）";
+    if (heroImg) {
+      heroImg.src = src;
+      heroImg.alt = alt;
+    }
+    if (dialogImg) {
+      dialogImg.src = src;
+      dialogImg.alt = alt;
+    }
+    if (dialogRawLink) {
+      dialogRawLink.href = file;
+    }
+    themeButtons.forEach(function (btn) {
+      btn.setAttribute("aria-pressed", btn.dataset.heroTheme === currentHeroTheme ? "true" : "false");
+    });
+  }
+
+  themeButtons.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      applyHeroTheme(btn.dataset.heroTheme);
+    });
+  });
+
+  if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+    applyHeroTheme("dark");
+  }
+
   document.querySelectorAll("[data-preview]").forEach(function (button) {
     button.addEventListener("click", function () {
       dialog.showModal();
