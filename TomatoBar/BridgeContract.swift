@@ -1027,9 +1027,14 @@ enum BridgeContract {
         _ proposal: BridgePendingProposal,
         in state: inout FocusState,
         at now: Date
-    ) -> BridgeReceipt {
+    ) -> Result<BridgeReceipt, BridgeErrorCode> {
         let env = proposal.envelope
         let ledgerKey = "\(env.source)|\(env.idempotencyKey)"
+        if let existing = state.appliedRequestLedger[ledgerKey] {
+            if existing.status == .applied || existing.status == .rejectedByUser {
+                return .failure(.IDEMPOTENCY_CONFLICT)
+            }
+        }
         state.appliedRequestLedger[ledgerKey] = AppliedRequestRecord(
             localPayloadSHA256: proposal.localComputedContentHash,
             status: .rejectedByUser,
@@ -1039,14 +1044,14 @@ enum BridgeContract {
         )
         state.pruneExpiredLedgerEntries(at: now, retentionSeconds: ledgerRetentionSeconds)
         state.localStateRevision += 1
-        return makeReceipt(
+        return .success(makeReceipt(
             idempotencyKey: env.idempotencyKey,
             source: env.source,
             op: env.op.rawValue,
             status: "rejected_by_user",
             at: now,
             localPayloadSHA256: proposal.localComputedContentHash
-        )
+        ))
     }
 
     // MARK: - Row-Level Scope Filter & Field-Level Allowlist Export Builders (§5.4 & B4)

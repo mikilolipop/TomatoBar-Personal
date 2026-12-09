@@ -7,42 +7,45 @@ struct BridgePendingBanner: View {
     let onOpenSettings: () -> Void
 
     var body: some View {
-        if let err = bridge.bridgeError {
-            HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundColor(Garden.red)
-                Text(err)
-                    .font(.caption)
-                    .foregroundColor(Garden.red)
-                Spacer()
-                Button("前往桥接设置", action: onOpenSettings)
-                    .font(.caption)
+        VStack(alignment: .leading, spacing: 8) {
+            if let err = bridge.bridgeError {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundColor(Garden.red)
+                    Text(err)
+                        .font(.caption)
+                        .foregroundColor(Garden.red)
+                    Spacer()
+                    Button("前往桥接设置", action: onOpenSettings)
+                        .font(.caption)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Garden.red.opacity(0.08))
+                .cornerRadius(Garden.cornerMedium)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(Garden.red.opacity(0.08))
-            .cornerRadius(Garden.cornerMedium)
-        } else if !bridge.pendingProposals.isEmpty {
-            HStack(spacing: 10) {
-                Image(systemName: "tray.and.arrow.down.fill")
-                    .foregroundColor(Garden.red)
-                Text("Muse 有 \(bridge.pendingProposals.count) 项待确认更新（需您预览并确认后才会写入本地记录）")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundColor(Garden.ink)
-                Spacer()
-                Button("预览并确认", action: onOpenReview)
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(isStorageLocked || !bridge.config.bridgeEnabled || bridge.isMetadataCorrupt)
+            if !bridge.pendingProposals.isEmpty {
+                HStack(spacing: 10) {
+                    Image(systemName: "tray.and.arrow.down.fill")
+                        .foregroundColor(Garden.red)
+                    Text("Muse 有 \(bridge.pendingProposals.count) 项待确认更新（需您预览并确认后才会写入本地记录）")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundColor(Garden.ink)
+                    Spacer()
+                    Button("预览并确认", action: onOpenReview)
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(isStorageLocked || !bridge.config.bridgeEnabled || bridge.isMetadataCorrupt)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Garden.surface)
+                .overlay(
+                    RoundedRectangle(cornerRadius: Garden.cornerMedium)
+                        .stroke(Garden.red.opacity(0.35), lineWidth: 1)
+                )
+                .cornerRadius(Garden.cornerMedium)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(Garden.surface)
-            .overlay(
-                RoundedRectangle(cornerRadius: Garden.cornerMedium)
-                    .stroke(Garden.red.opacity(0.35), lineWidth: 1)
-            )
-            .cornerRadius(Garden.cornerMedium)
         }
     }
 }
@@ -302,7 +305,7 @@ struct BridgeProposalReviewSheet: View {
                     .font(.caption)
             }
 
-        case let .proposeManualSession(title, dayKey, tz, minutes, isEstimated, tags, _, _):
+        case let .proposeManualSession(title, dayKey, tz, minutes, isEstimated, tags, _, todoExternalID):
             VStack(alignment: .leading, spacing: 2) {
                 Text("补录「\(title)」· \(dayKey) · \(minutes) 分钟\(isEstimated ? "（估计）" : "")")
                     .font(.caption.weight(.medium))
@@ -315,13 +318,17 @@ struct BridgeProposalReviewSheet: View {
                     Text("关联任务：\(linked.title)")
                         .font(.caption2)
                         .foregroundColor(Garden.muted)
+                } else if let todoExternalID {
+                    Text("关联任务：当前本地未找到唯一匹配项（\(todoExternalID)），确认后将以无关联任务落库")
+                        .font(.caption2)
+                        .foregroundColor(Garden.red)
                 }
                 Text("仅按分钟数入账（不编造起止钟点，时区 \(tz)）")
                     .font(.caption2)
                     .foregroundColor(Garden.muted)
             }
 
-        case let .proposeReflection(dayKey, takeaway, blocker, moodTag, _, _):
+        case let .proposeReflection(dayKey, takeaway, blocker, moodTag, _, todoExternalID):
             VStack(alignment: .leading, spacing: 2) {
                 Text("笔记「\(takeaway)」(\(dayKey))")
                     .font(.caption.weight(.medium))
@@ -329,6 +336,10 @@ struct BridgeProposalReviewSheet: View {
                     Text("关联任务：\(linked.title)")
                         .font(.caption2)
                         .foregroundColor(Garden.muted)
+                } else if let todoExternalID {
+                    Text("关联任务：当前本地未找到唯一匹配项（\(todoExternalID)），确认后将以无关联任务落库")
+                        .font(.caption2)
+                        .foregroundColor(Garden.red)
                 }
                 if let blocker {
                     Text("卡点：\(blocker)")

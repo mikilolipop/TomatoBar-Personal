@@ -834,7 +834,10 @@ final class TBTimer: ObservableObject {
         }
         let freshNow = Date()
         var updated = state
-        let receipt = BridgeContract.rejectProposal(proposal, in: &updated, at: freshNow)
+        let result = BridgeContract.rejectProposal(proposal, in: &updated, at: freshNow)
+        guard case let .success(receipt) = result else {
+            return result
+        }
         updated.checkpoint = freshNow
         do {
             try store.save(updated)

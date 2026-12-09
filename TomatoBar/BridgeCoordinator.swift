@@ -15,14 +15,22 @@ struct BridgeTransportConfig: Codable, Equatable {
     var privacyDisclosureAcknowledged: Bool = false
 }
 
+struct BridgeFileIdentity: Equatable {
+    let dev: dev_t
+    let ino: ino_t
+    let rawSHA256: String
+}
+
 struct PendingBridgeItem: Identifiable, Equatable {
     var id: UUID { proposal.id }
     var proposal: BridgePendingProposal
     let sourceFileURL: URL
     let fileName: String
     let authorizedDirectoryPath: String
-    let sourceFileRawSHA256: String
+    let fileIdentity: BridgeFileIdentity
     var staleRefreshNotice: String?
+
+    var sourceFileRawSHA256: String { fileIdentity.rawSHA256 }
 }
 
 enum BridgeConfirmOutcome: Equatable {
@@ -51,12 +59,29 @@ final class BridgeCoordinator: ObservableObject {
     @Published private(set) var config = BridgeTransportConfig()
     @Published private(set) var pendingProposals: [PendingBridgeItem] = []
     @Published private(set) var isMetadataCorrupt = false
-    @Published private(set) var bridgeError: String?
+
+    // Channel-separated errors so unrelated export/scan successes cannot silently wipe outbox/quarantine/residual notices.
+    @Published private(set) var metadataError: String?
+    @Published private(set) var exportError: String?
+    @Published private(set) var receiptError: String?
+    @Published private(set) var quarantineError: String?
+    @Published private(set) var scanError: String?
+    @Published private(set) var stopClearError: String?
     @Published var statusNotice: String?
+
+    var bridgeError: String? {
+        let parts = [metadataError, stopClearError, receiptError, quarantineError, exportError, scanError]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: "；")
+    }
 
     let timer: TBTimer
     let metadataURL: URL
     private var testDirectoryOverrideURL: URL?
+
+    /// Test-only hook triggered during genuine PREVIEW_STALE refresh before descriptor-pinned re-read.
+    var onBeforeStaleRefreshForTesting: (() -> Void)? = nil
 
     static let maxIncomingRequestBytes = 1_048_576
     static let ownedExportFilenames: [String] = [
@@ -79,6 +104,7 @@ final class BridgeCoordinator: ObservableObject {
         case unsafeDirectoryBoundary(String)
         case unsafeFileType(String)
         case fileTooLarge(String, Int64)
+        case fileMissing(String)
         case readFailed(String)
         case writeFailed(String)
         case moveFailed(String)
@@ -87,7 +113,74 @@ final class BridgeCoordinator: ObservableObject {
 
     private struct ValidatedIncomingFile {
         let data: Data
-        let rawFileSHA256: String
+        let identity: BridgeFileIdentity
+    }
+
+    private enum QuarantineMoveResult: Equatable {
+        case movedWithSidecar(destName: String)
+        case movedWithoutSidecar(destName: String)
+        case skippedFileChanged
+    }
+
+    private enum RecentSessionsRemovalResult: Equatable {
+        case deleted
+        case confirmedAbsent
+    }
+
+    private enum PendingPrecheckOutcome {
+        case ok
+        case authorizationInvalidated(String)
+        case unauthorizedScope(String)
+        case fileChanged(String)
+    }
+
+    private final class AuthorizedDirectoryHandle {
+        let rootFD: Int32
+        let canonicalRootPath: String
+
+        init(rootFD: Int32, canonicalRootPath: String) {
+            self.rootFD = rootFD
+            self.canonicalRootPath = canonicalRootPath
+        }
+
+        deinit {
+            if rootFD >= 0 { close(rootFD) }
+        }
+
+        func openRoleFD(_ role: BridgeRoleDirectory, createIfMissing: Bool) throws -> Int32 {
+            var fd = openat(rootFD, role.rawValue, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            if fd < 0 && errno == ENOENT && createIfMissing {
+                guard mkdirat(rootFD, role.rawValue, 0o755) == 0 || errno == EEXIST else {
+                    throw BridgeFileBoundaryError.unsafeDirectoryBoundary(role.rawValue)
+                }
+                fd = openat(rootFD, role.rawValue, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            }
+            guard fd >= 0 else {
+                throw BridgeFileBoundaryError.unsafeDirectoryBoundary(role.rawValue)
+            }
+            var st = stat()
+            guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
+                close(fd)
+                throw BridgeFileBoundaryError.unsafeDirectoryBoundary(role.rawValue)
+            }
+            return fd
+        }
+
+        func openRoleFDIfExists(_ role: BridgeRoleDirectory) throws -> Int32? {
+            let fd = openat(rootFD, role.rawValue, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            if fd >= 0 {
+                var st = stat()
+                guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
+                    close(fd)
+                    throw BridgeFileBoundaryError.unsafeDirectoryBoundary(role.rawValue)
+                }
+                return fd
+            }
+            if errno == ENOENT {
+                return nil
+            }
+            throw BridgeFileBoundaryError.unsafeDirectoryBoundary(role.rawValue)
+        }
     }
 
     static var recommendedSyncDirectoryURL: URL {
@@ -119,7 +212,7 @@ final class BridgeCoordinator: ObservableObject {
         guard FileManager.default.fileExists(atPath: metadataURL.path) else {
             config = BridgeTransportConfig()
             isMetadataCorrupt = false
-            bridgeError = nil
+            metadataError = nil
             return
         }
         do {
@@ -127,14 +220,14 @@ final class BridgeCoordinator: ObservableObject {
             let decoded = try JSONDecoder().decode(BridgeTransportConfig.self, from: data)
             config = decoded
             isMetadataCorrupt = false
-            bridgeError = nil
+            metadataError = nil
         } catch {
             // B2/§5.1 fail-closed: keep corrupt metadata untouched and pause automation without clearing FocusState ledger.
             config = BridgeTransportConfig()
             config.bridgeEnabled = false
             pendingProposals = []
             isMetadataCorrupt = true
-            bridgeError = "桥接配置文件已损坏，已暂停自动消费与导出。主库防重账本未受影响，请重新选择同步目录恢复。"
+            metadataError = "桥接配置文件已损坏，已暂停自动消费与导出。主库防重账本未受影响，请重新选择同步目录恢复。"
         }
     }
 
@@ -173,11 +266,13 @@ final class BridgeCoordinator: ObservableObject {
             config.displayFolderPath = url.path
             pendingProposals = []
             isMetadataCorrupt = false
-            bridgeError = nil
+            metadataError = nil
+            stopClearError = nil
+            scanError = nil
             try saveMetadata()
             statusNotice = "已授权同步目录：\(url.lastPathComponent)"
         } catch {
-            bridgeError = "无法创建目录持久化授权，请重试选择目录。"
+            metadataError = "无法创建目录持久化授权，请重试选择目录。"
         }
     }
 
@@ -186,51 +281,54 @@ final class BridgeCoordinator: ObservableObject {
         config.displayFolderPath = url.path
         pendingProposals = []
         isMetadataCorrupt = false
-        bridgeError = nil
+        metadataError = nil
+        stopClearError = nil
+        scanError = nil
         try? saveMetadata()
     }
 
     func setBridgeEnabled(_ enabled: Bool, acknowledgeDisclosure: Bool = false) {
         guard !isMetadataCorrupt else {
             pendingProposals = []
-            bridgeError = "桥接配置已损坏，请先重新选择同步目录恢复。"
+            metadataError = "桥接配置已损坏，请先重新选择同步目录恢复。"
             return
         }
         if enabled {
             guard hasDirectoryConfigured else {
-                bridgeError = "请先选择专属同步目录后再启用桥接。"
+                metadataError = "请先选择专属同步目录后再启用桥接。"
                 return
             }
             if acknowledgeDisclosure {
                 config.privacyDisclosureAcknowledged = true
             }
             guard config.privacyDisclosureAcknowledged else {
-                bridgeError = "启用前请确认已知悉云端数据披露边界。"
+                metadataError = "启用前请确认已知悉云端数据披露边界。"
                 return
             }
             config.bridgeEnabled = true
             do {
                 try saveMetadata()
-                bridgeError = nil
+                metadataError = nil
+                stopClearError = nil
                 statusNotice = "Muse 受控目录桥接已启用（所有写入仍需应用内确认）"
                 refreshExports(now: Date())
-                if bridgeError == nil {
+                if exportError == nil {
                     scanInbox(now: Date())
                 }
             } catch {
                 config.bridgeEnabled = false
                 pendingProposals = []
-                bridgeError = "无法保存桥接配置，启用未生效。"
+                metadataError = "无法保存桥接配置，启用未生效。"
             }
         } else {
             config.bridgeEnabled = false
             pendingProposals = []
             do {
                 try saveMetadata()
-                bridgeError = nil
+                metadataError = nil
                 statusNotice = "已暂停 Muse 桥接发布，本机已有快照保留。"
             } catch {
-                bridgeError = "无法保存停用状态。"
+                metadataError = "无法保存停用状态。"
                 statusNotice = nil
             }
         }
@@ -241,11 +339,34 @@ final class BridgeCoordinator: ObservableObject {
         config.exportRecentSessions = enabled
         do {
             try saveMetadata()
+            metadataError = nil
+        } catch {
+            metadataError = "无法保存近期会话导出设置。"
+            statusNotice = nil
+            return
+        }
+
+        if !enabled {
+            if hasDirectoryConfigured {
+                do {
+                    let removedResult = try withAuthorizedDirectory(createSubdirs: false) { handle in
+                        try removeRecentSessionsExport(in: handle)
+                    }
+                    exportError = nil
+                    if removedResult == .deleted {
+                        statusNotice = "已关闭近期会话导出并删除本机 exports/recent_sessions.json。"
+                    }
+                } catch {
+                    exportError = "已关闭近期会话导出选项，但无法删除本机 exports/recent_sessions.json（文件可能仍残留于磁盘，请检查权限或手动清理）。"
+                    statusNotice = nil
+                    return
+                }
+            }
             if config.bridgeEnabled {
                 refreshExports(now: Date())
             }
-        } catch {
-            bridgeError = "无法保存近期会话导出设置。"
+        } else if config.bridgeEnabled {
+            refreshExports(now: Date())
         }
     }
 
@@ -256,18 +377,19 @@ final class BridgeCoordinator: ObservableObject {
         pendingProposals = []
         do {
             try saveMetadata()
+            metadataError = nil
             if config.bridgeEnabled {
                 refreshExports(now: Date())
             }
         } catch {
-            bridgeError = "无法保存授权计划范围。"
+            metadataError = "无法保存授权计划范围。"
         }
     }
 
     func openDirectoryInFinder() {
         do {
-            _ = try withAuthorizedDirectory(createSubdirs: false) { dir in
-                _ = NSWorkspace.shared.open(dir)
+            _ = try withAuthorizedDirectory(createSubdirs: false) { handle in
+                _ = NSWorkspace.shared.open(URL(fileURLWithPath: handle.canonicalRootPath, isDirectory: true))
             }
         } catch {
             if let path = config.displayFolderPath {
@@ -276,7 +398,7 @@ final class BridgeCoordinator: ObservableObject {
         }
     }
 
-    // MARK: - Authorized Directory & POSIX Safe File Boundaries (R1)
+    // MARK: - Descriptor-Pinned POSIX File Boundary Helpers (R1)
 
     private func trimmedPath(_ url: URL) -> String {
         let p = url.path
@@ -287,38 +409,7 @@ final class BridgeCoordinator: ObservableObject {
         !fileName.isEmpty && !fileName.contains("/") && fileName != "." && fileName != ".."
     }
 
-    private func validatedRoleDirectory(
-        _ role: BridgeRoleDirectory,
-        in canonicalRoot: URL,
-        createIfMissing: Bool
-    ) throws -> URL {
-        let subURL = canonicalRoot.appendingPathComponent(role.rawValue, isDirectory: true)
-        let subPath = trimmedPath(subURL)
-        var st = stat()
-        if lstat(subPath, &st) == 0 {
-            guard (st.st_mode & S_IFMT) == S_IFDIR else {
-                throw BridgeFileBoundaryError.unsafeDirectoryBoundary(role.rawValue)
-            }
-        } else if errno == ENOENT {
-            guard createIfMissing else {
-                throw BridgeFileBoundaryError.unsafeDirectoryBoundary(role.rawValue)
-            }
-            try FileManager.default.createDirectory(at: subURL, withIntermediateDirectories: false)
-            guard lstat(subPath, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
-                throw BridgeFileBoundaryError.unsafeDirectoryBoundary(role.rawValue)
-            }
-        } else {
-            throw BridgeFileBoundaryError.unsafeDirectoryBoundary(role.rawValue)
-        }
-
-        let resolvedSub = subURL.resolvingSymlinksInPath().standardizedFileURL
-        guard trimmedPath(resolvedSub.deletingLastPathComponent()) == trimmedPath(canonicalRoot) else {
-            throw BridgeFileBoundaryError.unsafeDirectoryBoundary(role.rawValue)
-        }
-        return resolvedSub
-    }
-
-    private func withAuthorizedDirectory<T>(createSubdirs: Bool = true, _ work: (URL) throws -> T) throws -> T {
+    private func withAuthorizedDirectory<T>(createSubdirs: Bool = true, _ work: (AuthorizedDirectoryHandle) throws -> T) throws -> T {
         let rawDirURL: URL
         var needsStop = false
         if let override = testDirectoryOverrideURL {
@@ -349,37 +440,81 @@ final class BridgeCoordinator: ObservableObject {
             if needsStop { rawDirURL.stopAccessingSecurityScopedResource() }
         }
 
-        var rootStat = stat()
         let rawPath = trimmedPath(rawDirURL)
-        guard lstat(rawPath, &rootStat) == 0, (rootStat.st_mode & S_IFMT) == S_IFDIR else {
+        let rootFD = open(rawPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard rootFD >= 0 else {
             throw BridgeFileBoundaryError.unsafeDirectoryBoundary("(root)")
         }
-        let canonicalRoot = rawDirURL.resolvingSymlinksInPath().standardizedFileURL
+        var rootStat = stat()
+        guard fstat(rootFD, &rootStat) == 0, (rootStat.st_mode & S_IFMT) == S_IFDIR else {
+            close(rootFD)
+            throw BridgeFileBoundaryError.unsafeDirectoryBoundary("(root)")
+        }
+
+        let canonicalPath = trimmedPath(rawDirURL.resolvingSymlinksInPath().standardizedFileURL)
+        let handle = AuthorizedDirectoryHandle(rootFD: rootFD, canonicalRootPath: canonicalPath)
 
         if createSubdirs {
             for role in BridgeRoleDirectory.allCases {
-                _ = try validatedRoleDirectory(role, in: canonicalRoot, createIfMissing: true)
+                let roleFD = try handle.openRoleFD(role, createIfMissing: true)
+                close(roleFD)
             }
         }
-        return try work(canonicalRoot)
+        return try work(handle)
     }
 
-    private func readValidatedIncomingFile(named fileName: String, in inboxDir: URL) throws -> ValidatedIncomingFile {
+    private func listRequestFilenames(inInboxFD inboxFD: Int32) throws -> [String] {
+        let dupFD = dup(inboxFD)
+        guard dupFD >= 0 else {
+            throw BridgeFileBoundaryError.unsafeDirectoryBoundary("inbox")
+        }
+        guard let dir = fdopendir(dupFD) else {
+            close(dupFD)
+            throw BridgeFileBoundaryError.unsafeDirectoryBoundary("inbox")
+        }
+        defer { closedir(dir) }
+
+        var names: [String] = []
+        while let entryPtr = readdir(dir) {
+            var entry = entryPtr.pointee
+            let name = withUnsafePointer(to: &entry.d_name) { ptr -> String in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { cStr in
+                    String(cString: cStr)
+                }
+            }
+            guard !name.isEmpty, !name.hasPrefix("."), name.hasSuffix(".req.json") else { continue }
+            names.append(name)
+        }
+        return names.sorted()
+    }
+
+    private func readValidatedIncomingFile(named fileName: String, inInboxFD inboxFD: Int32) throws -> ValidatedIncomingFile {
         guard isSafeSingleFileName(fileName), fileName.hasSuffix(".req.json") else {
             throw BridgeFileBoundaryError.unsafeFileType(fileName)
         }
-        let inboxFD = open(trimmedPath(inboxDir), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard inboxFD >= 0 else {
-            throw BridgeFileBoundaryError.unsafeDirectoryBoundary("inbox")
-        }
-        defer { close(inboxFD) }
 
-        let fileFD = openat(inboxFD, fileName, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        var preStat = stat()
+        guard fstatat(inboxFD, fileName, &preStat, AT_SYMLINK_NOFOLLOW) == 0 else {
+            if errno == ENOENT {
+                throw BridgeFileBoundaryError.fileMissing(fileName)
+            }
+            throw BridgeFileBoundaryError.readFailed(fileName)
+        }
+        guard (preStat.st_mode & S_IFMT) == S_IFREG else {
+            throw BridgeFileBoundaryError.unsafeFileType(fileName)
+        }
+        guard preStat.st_size >= 0 && preStat.st_size <= Int64(Self.maxIncomingRequestBytes) else {
+            throw BridgeFileBoundaryError.fileTooLarge(fileName, preStat.st_size)
+        }
+
+        // O_NONBLOCK protects against opening a non-regular special node swapped after fstatat.
+        let fileFD = openat(inboxFD, fileName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         if fileFD < 0 {
-            var st = stat()
-            if errno == ELOOP || errno == EISDIR ||
-                (fstatat(inboxFD, fileName, &st, AT_SYMLINK_NOFOLLOW) == 0 && (st.st_mode & S_IFMT) != S_IFREG) {
+            if errno == ELOOP || errno == EISDIR {
                 throw BridgeFileBoundaryError.unsafeFileType(fileName)
+            }
+            if errno == ENOENT {
+                throw BridgeFileBoundaryError.fileMissing(fileName)
             }
             throw BridgeFileBoundaryError.readFailed(fileName)
         }
@@ -415,19 +550,16 @@ final class BridgeCoordinator: ObservableObject {
             }
         }
         let rawSHA = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        return ValidatedIncomingFile(data: data, rawFileSHA256: rawSHA)
+        return ValidatedIncomingFile(
+            data: data,
+            identity: BridgeFileIdentity(dev: st.st_dev, ino: st.st_ino, rawSHA256: rawSHA)
+        )
     }
 
-    private func writeDataAtomicSafely(_ data: Data, named fileName: String, in roleDir: URL) throws {
+    private func writeDataAtomicSafely(_ data: Data, named fileName: String, inDirFD dirFD: Int32) throws {
         guard isSafeSingleFileName(fileName) else {
             throw BridgeFileBoundaryError.unsafeFileType(fileName)
         }
-        let dirFD = open(trimmedPath(roleDir), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard dirFD >= 0 else {
-            throw BridgeFileBoundaryError.unsafeDirectoryBoundary(roleDir.lastPathComponent)
-        }
-        defer { close(dirFD) }
-
         var st = stat()
         if fstatat(dirFD, fileName, &st, AT_SYMLINK_NOFOLLOW) == 0,
            (st.st_mode & S_IFMT) != S_IFREG {
@@ -473,28 +605,114 @@ final class BridgeCoordinator: ObservableObject {
         }
     }
 
-    private func writeJSONAtomicSafely<T: Encodable>(_ value: T, named fileName: String, in roleDir: URL) throws {
+    private func writeJSONAtomicSafely<T: Encodable>(_ value: T, named fileName: String, inDirFD dirFD: Int32) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         let data = try encoder.encode(value)
-        try writeDataAtomicSafely(data, named: fileName, in: roleDir)
+        try writeDataAtomicSafely(data, named: fileName, inDirFD: dirFD)
     }
 
-    private func removeVerifiedInboxFile(named fileName: String, expectedRawSHA256: String, in canonicalRoot: URL) throws -> Bool {
-        let inboxDir = try validatedRoleDirectory(.inbox, in: canonicalRoot, createIfMissing: false)
-        let current = try readValidatedIncomingFile(named: fileName, in: inboxDir)
-        guard current.rawFileSHA256 == expectedRawSHA256 else {
+    private func removeVerifiedInboxFile(
+        named fileName: String,
+        expectedIdentity: BridgeFileIdentity,
+        inInboxFD inboxFD: Int32
+    ) throws -> Bool {
+        let current = try readValidatedIncomingFile(named: fileName, inInboxFD: inboxFD)
+        guard current.identity == expectedIdentity else {
             return false
         }
-        let inboxFD = open(trimmedPath(inboxDir), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard inboxFD >= 0 else {
-            throw BridgeFileBoundaryError.unsafeDirectoryBoundary("inbox")
+        var curStat = stat()
+        guard fstatat(inboxFD, fileName, &curStat, AT_SYMLINK_NOFOLLOW) == 0,
+              curStat.st_dev == expectedIdentity.dev,
+              curStat.st_ino == expectedIdentity.ino else {
+            return false
         }
-        defer { close(inboxFD) }
         guard unlinkat(inboxFD, fileName, 0) == 0 else {
             throw BridgeFileBoundaryError.deleteFailed(fileName)
         }
         return true
+    }
+
+    private func uniqueRejectedName(for fileName: String, inRejectedFD rejectedFD: Int32) -> String {
+        var destName = fileName
+        var st = stat()
+        if fstatat(rejectedFD, destName, &st, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT {
+            let baseURL = URL(fileURLWithPath: fileName)
+            let stem = baseURL.deletingPathExtension().lastPathComponent
+            let ext = baseURL.pathExtension
+            repeat {
+                destName = ext.isEmpty
+                    ? "\(stem)-\(UUID().uuidString.prefix(8))"
+                    : "\(stem)-\(UUID().uuidString.prefix(8)).\(ext)"
+            } while fstatat(rejectedFD, destName, &st, AT_SYMLINK_NOFOLLOW) == 0
+        }
+        return destName
+    }
+
+    private func quarantineUnsafeInboxEntry(
+        named fileName: String,
+        errorCode: BridgeErrorCode,
+        reason: String,
+        inInboxFD inboxFD: Int32,
+        rejectedFD: Int32
+    ) throws -> QuarantineMoveResult {
+        guard isSafeSingleFileName(fileName) else {
+            throw BridgeFileBoundaryError.unsafeFileType(fileName)
+        }
+        var st = stat()
+        guard fstatat(inboxFD, fileName, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
+            throw BridgeFileBoundaryError.moveFailed(fileName)
+        }
+        let destName = uniqueRejectedName(for: fileName, inRejectedFD: rejectedFD)
+        guard renameat(inboxFD, fileName, rejectedFD, destName) == 0 else {
+            throw BridgeFileBoundaryError.moveFailed(fileName)
+        }
+        do {
+            let errObj: [String: String] = ["error_code": errorCode.rawValue, "reason": reason]
+            let data = try JSONSerialization.data(withJSONObject: errObj, options: [.prettyPrinted, .sortedKeys])
+            try writeDataAtomicSafely(data, named: "\(destName).error.json", inDirFD: rejectedFD)
+            return .movedWithSidecar(destName: destName)
+        } catch {
+            return .movedWithoutSidecar(destName: destName)
+        }
+    }
+
+    private func moveVerifiedInboxFileToRejected(
+        named fileName: String,
+        expectedIdentity: BridgeFileIdentity,
+        errorCode: BridgeErrorCode? = nil,
+        receipt: BridgeReceipt? = nil,
+        inInboxFD inboxFD: Int32,
+        rejectedFD: Int32
+    ) throws -> QuarantineMoveResult {
+        let current = try readValidatedIncomingFile(named: fileName, inInboxFD: inboxFD)
+        guard current.identity == expectedIdentity else {
+            return .skippedFileChanged
+        }
+        var curStat = stat()
+        guard fstatat(inboxFD, fileName, &curStat, AT_SYMLINK_NOFOLLOW) == 0,
+              curStat.st_dev == expectedIdentity.dev,
+              curStat.st_ino == expectedIdentity.ino else {
+            return .skippedFileChanged
+        }
+
+        let destName = uniqueRejectedName(for: fileName, inRejectedFD: rejectedFD)
+        guard renameat(inboxFD, fileName, rejectedFD, destName) == 0 else {
+            throw BridgeFileBoundaryError.moveFailed(fileName)
+        }
+
+        do {
+            if let receipt {
+                try writeJSONAtomicSafely(receipt, named: "\(destName).error.json", inDirFD: rejectedFD)
+            } else if let errorCode {
+                let errObj = ["error_code": errorCode.rawValue]
+                let data = try JSONSerialization.data(withJSONObject: errObj, options: [.prettyPrinted])
+                try writeDataAtomicSafely(data, named: "\(destName).error.json", inDirFD: rejectedFD)
+            }
+            return .movedWithSidecar(destName: destName)
+        } catch {
+            return .movedWithoutSidecar(destName: destName)
+        }
     }
 
     private func safeReceiptFilename(for idempotencyKey: String, source: String) -> String {
@@ -517,63 +735,39 @@ final class BridgeCoordinator: ObservableObject {
         return "\(sanitized)_\(shortHash).receipt.json"
     }
 
-    private func writeReceipt(_ receipt: BridgeReceipt, in canonicalRoot: URL) throws {
-        let outboxDir = try validatedRoleDirectory(.outbox, in: canonicalRoot, createIfMissing: true)
+    private func writeReceipt(_ receipt: BridgeReceipt, inOutboxFD outboxFD: Int32) throws {
         let key = receipt.request_idempotency_key.isEmpty ? UUID().uuidString : receipt.request_idempotency_key
         let source = receipt.source.isEmpty ? "unknown" : receipt.source
         let fileName = safeReceiptFilename(for: key, source: source)
-        try writeJSONAtomicSafely(receipt, named: fileName, in: outboxDir)
+        try writeJSONAtomicSafely(receipt, named: fileName, inDirFD: outboxFD)
     }
 
-    private func moveVerifiedInboxFileToRejected(
-        named fileName: String,
-        expectedRawSHA256: String,
-        errorCode: BridgeErrorCode? = nil,
-        receipt: BridgeReceipt? = nil,
-        in canonicalRoot: URL
-    ) throws -> Bool {
-        let inboxDir = try validatedRoleDirectory(.inbox, in: canonicalRoot, createIfMissing: false)
-        let rejectedDir = try validatedRoleDirectory(.rejected, in: canonicalRoot, createIfMissing: true)
-        let current = try readValidatedIncomingFile(named: fileName, in: inboxDir)
-        guard current.rawFileSHA256 == expectedRawSHA256 else {
-            return false
-        }
+    // MARK: - Shared Identity & Authorization Precheck (R2)
 
-        let inboxFD = open(trimmedPath(inboxDir), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard inboxFD >= 0 else {
-            throw BridgeFileBoundaryError.unsafeDirectoryBoundary("inbox")
+    private func precheckPendingItem(_ item: PendingBridgeItem) -> PendingPrecheckOutcome {
+        guard config.bridgeEnabled, !isMetadataCorrupt else {
+            return .authorizationInvalidated("桥接未启用或配置已损坏，待确认提案已作废。")
         }
-        defer { close(inboxFD) }
-
-        let rejectedFD = open(trimmedPath(rejectedDir), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard rejectedFD >= 0 else {
-            throw BridgeFileBoundaryError.unsafeDirectoryBoundary("rejected")
+        let scopes = Set(config.authorizedScopes)
+        if let scope = item.proposal.scope, !scopes.contains(scope) {
+            return .unauthorizedScope("作用域「\(scope)」已撤销授权，原提案已作废。")
         }
-        defer { close(rejectedFD) }
-
-        var destName = fileName
-        var st = stat()
-        if fstatat(rejectedFD, destName, &st, AT_SYMLINK_NOFOLLOW) == 0 || errno != ENOENT {
-            let baseURL = URL(fileURLWithPath: fileName)
-            let stem = baseURL.deletingPathExtension().lastPathComponent
-            let ext = baseURL.pathExtension
-            repeat {
-                destName = "\(stem)-\(UUID().uuidString.prefix(8)).\(ext)"
-            } while fstatat(rejectedFD, destName, &st, AT_SYMLINK_NOFOLLOW) == 0
+        do {
+            return try withAuthorizedDirectory(createSubdirs: false) { handle in
+                guard handle.canonicalRootPath == item.authorizedDirectoryPath else {
+                    return .authorizationInvalidated("同步目录授权已变更，原待确认提案已作废。")
+                }
+                let inboxFD = try handle.openRoleFD(.inbox, createIfMissing: false)
+                defer { close(inboxFD) }
+                let current = try readValidatedIncomingFile(named: item.fileName, inInboxFD: inboxFD)
+                guard current.identity == item.fileIdentity else {
+                    return .fileChanged("原提案文件已变更（磁盘存在新版或不同文件），已取消本次操作且保留磁盘文件，请重新扫描预览。")
+                }
+                return .ok
+            }
+        } catch {
+            return .fileChanged("原提案文件不可读、已移除或目录边界不合规，已取消本次操作且未删除磁盘文件，请重新扫描预览。")
         }
-
-        guard renameat(inboxFD, fileName, rejectedFD, destName) == 0 else {
-            throw BridgeFileBoundaryError.moveFailed(fileName)
-        }
-
-        if let receipt {
-            try writeJSONAtomicSafely(receipt, named: "\(destName).error.json", in: rejectedDir)
-        } else if let errorCode {
-            let errObj = ["error_code": errorCode.rawValue]
-            let data = try JSONSerialization.data(withJSONObject: errObj, options: [.prettyPrinted])
-            try writeDataAtomicSafely(data, named: "\(destName).error.json", in: rejectedDir)
-        }
-        return true
     }
 
     // MARK: - Inbox Scanning & Preview-Confirm Workflow
@@ -587,7 +781,7 @@ final class BridgeCoordinator: ObservableObject {
         guard config.bridgeEnabled else { return }
         guard !isMetadataCorrupt else {
             pendingProposals = []
-            bridgeError = "桥接配置已损坏，已暂停读取 inbox/。"
+            metadataError = "桥接配置已损坏，已暂停读取 inbox/。"
             return
         }
         guard timer.storageError == nil else {
@@ -595,39 +789,88 @@ final class BridgeCoordinator: ObservableObject {
             return
         }
         do {
-            try withAuthorizedDirectory { canonicalRoot in
-                let inboxDir = try validatedRoleDirectory(.inbox, in: canonicalRoot, createIfMissing: true)
-                let entryNames = try FileManager.default.contentsOfDirectory(atPath: trimmedPath(inboxDir))
-                    .filter { $0.hasSuffix(".req.json") }
-                    .sorted()
+            try withAuthorizedDirectory { handle in
+                let inboxFD = try handle.openRoleFD(.inbox, createIfMissing: true)
+                defer { close(inboxFD) }
+                let rejectedFD = try handle.openRoleFD(.rejected, createIfMissing: true)
+                defer { close(rejectedFD) }
+                let outboxFD = try handle.openRoleFD(.outbox, createIfMissing: true)
+                defer { close(outboxFD) }
 
+                let inboxURL = URL(fileURLWithPath: handle.canonicalRootPath, isDirectory: true)
+                    .appendingPathComponent("inbox", isDirectory: true)
+                let entryNames = try listRequestFilenames(inInboxFD: inboxFD)
                 let scopes = Set(config.authorizedScopes)
+
                 pendingProposals.removeAll { item in
-                    guard item.authorizedDirectoryPath == canonicalRoot.path else { return true }
+                    guard item.authorizedDirectoryPath == handle.canonicalRootPath else { return true }
                     if let scope = item.proposal.scope, !scopes.contains(scope) { return true }
-                    guard let validated = try? readValidatedIncomingFile(named: item.fileName, in: inboxDir),
-                          validated.rawFileSHA256 == item.sourceFileRawSHA256 else {
+                    guard let validated = try? readValidatedIncomingFile(named: item.fileName, inInboxFD: inboxFD),
+                          validated.identity == item.fileIdentity else {
                         return true
                     }
                     return false
                 }
 
-                var scanErrors: [String] = []
+                var receiptErrs: [String] = []
+                var quarantineErrs: [String] = []
+                var scanErrs: [String] = []
+
                 for fileName in entryNames {
                     let validated: ValidatedIncomingFile
                     do {
-                        validated = try readValidatedIncomingFile(named: fileName, in: inboxDir)
-                    } catch BridgeFileBoundaryError.unsafeFileType, BridgeFileBoundaryError.fileTooLarge {
+                        validated = try readValidatedIncomingFile(named: fileName, inInboxFD: inboxFD)
+                    } catch BridgeFileBoundaryError.unsafeFileType {
                         pendingProposals.removeAll { $0.fileName == fileName }
-                        scanErrors.append("跳过不合规或超限文件 \(fileName)（未读取且未移动）")
+                        do {
+                            let moveRes = try quarantineUnsafeInboxEntry(
+                                named: fileName,
+                                errorCode: .INVALID_SCHEMA,
+                                reason: "unsafe_non_regular_inbox_entry",
+                                inInboxFD: inboxFD,
+                                rejectedFD: rejectedFD
+                            )
+                            switch moveRes {
+                            case .movedWithSidecar(let dest):
+                                quarantineErrs.append("已安全隔离非普通文件 \(fileName) 至 rejected/\(dest)（未读取内容）")
+                            case .movedWithoutSidecar(let dest):
+                                quarantineErrs.append("非普通文件 \(fileName) 已移入 rejected/\(dest)（未读取内容），但错误诊断文件写入失败")
+                            case .skippedFileChanged:
+                                break
+                            }
+                        } catch {
+                            quarantineErrs.append("无法隔离非普通文件 \(fileName)，文件仍在 inbox/（未读取内容）")
+                        }
+                        continue
+                    } catch BridgeFileBoundaryError.fileTooLarge {
+                        pendingProposals.removeAll { $0.fileName == fileName }
+                        do {
+                            let moveRes = try quarantineUnsafeInboxEntry(
+                                named: fileName,
+                                errorCode: .INVALID_SCHEMA,
+                                reason: "incoming_request_exceeds_1mb_limit",
+                                inInboxFD: inboxFD,
+                                rejectedFD: rejectedFD
+                            )
+                            switch moveRes {
+                            case .movedWithSidecar(let dest):
+                                quarantineErrs.append("已安全隔离超限文件 \(fileName) 至 rejected/\(dest)（未读取内容）")
+                            case .movedWithoutSidecar(let dest):
+                                quarantineErrs.append("超限文件 \(fileName) 已移入 rejected/\(dest)（未读取内容），但错误诊断文件写入失败")
+                            case .skippedFileChanged:
+                                break
+                            }
+                        } catch {
+                            quarantineErrs.append("无法隔离超限文件 \(fileName)，文件仍在 inbox/（未读取内容）")
+                        }
                         continue
                     } catch {
-                        scanErrors.append("读取收件箱文件失败：\(fileName)")
+                        scanErrs.append("读取收件箱文件失败：\(fileName)")
                         continue
                     }
 
                     pendingProposals.removeAll {
-                        $0.fileName == fileName && $0.sourceFileRawSHA256 != validated.rawFileSHA256
+                        $0.fileName == fileName && $0.fileIdentity != validated.identity
                     }
 
                     let eval = BridgeContract.evaluateIncomingRequest(
@@ -657,16 +900,25 @@ final class BridgeCoordinator: ObservableObject {
                                     local_payload_sha256: proposal.localComputedContentHash
                                 )
                                 do {
-                                    try writeReceipt(conflictReceipt, in: canonicalRoot)
-                                    _ = try moveVerifiedInboxFileToRejected(
+                                    try writeReceipt(conflictReceipt, inOutboxFD: outboxFD)
+                                } catch {
+                                    receiptErrs.append("写入幂等冲突回执失败（\(fileName) 已保留在 inbox/ 待重试）")
+                                    continue
+                                }
+                                do {
+                                    let moveRes = try moveVerifiedInboxFileToRejected(
                                         named: fileName,
-                                        expectedRawSHA256: validated.rawFileSHA256,
+                                        expectedIdentity: validated.identity,
                                         errorCode: .IDEMPOTENCY_CONFLICT,
                                         receipt: conflictReceipt,
-                                        in: canonicalRoot
+                                        inInboxFD: inboxFD,
+                                        rejectedFD: rejectedFD
                                     )
+                                    if case let .movedWithoutSidecar(dest) = moveRes {
+                                        quarantineErrs.append("幂等冲突文件已移入 rejected/\(dest)，但错误诊断文件写入失败（未留在 inbox/）")
+                                    }
                                 } catch {
-                                    scanErrors.append("写入幂等冲突回执或隔离失败（\(fileName) 已保留待重试）")
+                                    quarantineErrs.append("幂等冲突回执已写入 outbox/，但移入 rejected/ 失败（\(fileName) 仍在 inbox/）")
                                 }
                             } else {
                                 continue
@@ -674,68 +926,93 @@ final class BridgeCoordinator: ObservableObject {
                         } else {
                             pendingProposals.append(PendingBridgeItem(
                                 proposal: proposal,
-                                sourceFileURL: inboxDir.appendingPathComponent(fileName),
+                                sourceFileURL: inboxURL.appendingPathComponent(fileName),
                                 fileName: fileName,
-                                authorizedDirectoryPath: canonicalRoot.path,
-                                sourceFileRawSHA256: validated.rawFileSHA256,
+                                authorizedDirectoryPath: handle.canonicalRootPath,
+                                fileIdentity: validated.identity,
                                 staleRefreshNotice: nil
                             ))
                         }
 
                     case let .duplicateIgnored(receipt):
                         do {
-                            try writeReceipt(receipt, in: canonicalRoot)
+                            try writeReceipt(receipt, inOutboxFD: outboxFD)
+                        } catch {
+                            receiptErrs.append("写入重复请求回执失败（\(fileName) 已保留在 inbox/ 待重试）")
+                            continue
+                        }
+                        do {
                             _ = try removeVerifiedInboxFile(
                                 named: fileName,
-                                expectedRawSHA256: validated.rawFileSHA256,
-                                in: canonicalRoot
+                                expectedIdentity: validated.identity,
+                                inInboxFD: inboxFD
                             )
                             pendingProposals.removeAll { $0.fileName == fileName }
                         } catch {
-                            scanErrors.append("写入重复请求回执失败（\(fileName) 已保留待重试）")
+                            quarantineErrs.append("重复请求回执已写入 outbox/，但清理 inbox/\(fileName) 失败（仍在 inbox/）")
                         }
 
                     case let .previouslyRejected(receipt):
                         do {
-                            try writeReceipt(receipt, in: canonicalRoot)
-                            _ = try moveVerifiedInboxFileToRejected(
+                            try writeReceipt(receipt, inOutboxFD: outboxFD)
+                        } catch {
+                            receiptErrs.append("写入已拒绝回执失败（\(fileName) 已保留在 inbox/ 待重试）")
+                            continue
+                        }
+                        do {
+                            let moveRes = try moveVerifiedInboxFileToRejected(
                                 named: fileName,
-                                expectedRawSHA256: validated.rawFileSHA256,
+                                expectedIdentity: validated.identity,
                                 receipt: receipt,
-                                in: canonicalRoot
+                                inInboxFD: inboxFD,
+                                rejectedFD: rejectedFD
                             )
                             pendingProposals.removeAll { $0.fileName == fileName }
+                            if case let .movedWithoutSidecar(dest) = moveRes {
+                                quarantineErrs.append("已拒绝重投已移入 rejected/\(dest)，但错误诊断文件写入失败（未留在 inbox/）")
+                            }
                         } catch {
-                            scanErrors.append("写入已拒绝回执或隔离失败（\(fileName) 已保留待重试）")
+                            quarantineErrs.append("已拒绝回执已写入 outbox/，但移入 rejected/ 失败（\(fileName) 仍在 inbox/）")
                         }
 
                     case .alreadyQueued:
                         continue
 
                     case let .rejected(code, receipt):
-                        do {
-                            if !receipt.request_idempotency_key.isEmpty {
-                                try writeReceipt(receipt, in: canonicalRoot)
+                        if !receipt.request_idempotency_key.isEmpty {
+                            do {
+                                try writeReceipt(receipt, inOutboxFD: outboxFD)
+                            } catch {
+                                receiptErrs.append("写入拒绝回执失败（\(fileName) 已保留在 inbox/ 待重试）")
+                                continue
                             }
-                            _ = try moveVerifiedInboxFileToRejected(
+                        }
+                        do {
+                            let moveRes = try moveVerifiedInboxFileToRejected(
                                 named: fileName,
-                                expectedRawSHA256: validated.rawFileSHA256,
+                                expectedIdentity: validated.identity,
                                 errorCode: code,
                                 receipt: receipt,
-                                in: canonicalRoot
+                                inInboxFD: inboxFD,
+                                rejectedFD: rejectedFD
                             )
                             pendingProposals.removeAll { $0.fileName == fileName }
+                            if case let .movedWithoutSidecar(dest) = moveRes {
+                                quarantineErrs.append("无效请求已移入 rejected/\(dest)，但错误诊断文件写入失败（未留在 inbox/）")
+                            }
                         } catch {
-                            scanErrors.append("写入拒绝回执或隔离失败（\(fileName) 已保留待重试）")
+                            quarantineErrs.append("拒绝回执已写入 outbox/，但移入 rejected/ 失败（\(fileName) 仍在 inbox/）")
                         }
                     }
                 }
                 config.lastScannedAt = now
                 try? saveMetadata()
-                bridgeError = scanErrors.isEmpty ? nil : scanErrors.joined(separator: "；")
+                receiptError = receiptErrs.isEmpty ? nil : receiptErrs.joined(separator: "；")
+                quarantineError = quarantineErrs.isEmpty ? nil : quarantineErrs.joined(separator: "；")
+                scanError = scanErrs.isEmpty ? nil : scanErrs.joined(separator: "；")
             }
         } catch {
-            bridgeError = "无法安全扫描同步目录 inbox/，请检查目录授权或角色子目录是否被替换为链接。"
+            scanError = "无法安全扫描同步目录 inbox/，请检查目录授权或角色子目录是否被替换为链接。"
         }
     }
 
@@ -745,56 +1022,27 @@ final class BridgeCoordinator: ObservableObject {
         userChoices: [String: BridgeConflictChoice]? = nil,
         now: Date = Date()
     ) -> BridgeConfirmOutcome {
-        guard config.bridgeEnabled, !isMetadataCorrupt else {
-            pendingProposals = []
-            bridgeError = "桥接未启用或配置已损坏，待确认提案已作废。"
-            return .authorizationInvalidated
-        }
         guard timer.storageError == nil else {
             return .storageLocked
         }
-        guard let index = pendingProposals.firstIndex(where: { $0.id == id }) else {
+        guard let item = pendingProposals.first(where: { $0.id == id }) else {
             return .missingItem
         }
-        let item = pendingProposals[index]
-        let scopes = Set(config.authorizedScopes)
-        if let scope = item.proposal.scope, !scopes.contains(scope) {
-            pendingProposals.removeAll { $0.id == id }
-            bridgeError = "作用域「\(scope)」已撤销授权，原提案已作废。"
-            return .rejected(.UNAUTHORIZED_SCOPE)
-        }
 
-        // Pre-verify directory & unchanged regular file before mutating main store.
-        enum PrecheckResult { case ok, authorizationInvalidated, fileChanged }
-        let precheckState: PrecheckResult
-        do {
-            precheckState = try withAuthorizedDirectory(createSubdirs: false) { canonicalRoot in
-                guard canonicalRoot.path == item.authorizedDirectoryPath else {
-                    return .authorizationInvalidated
-                }
-                let inboxDir = try validatedRoleDirectory(.inbox, in: canonicalRoot, createIfMissing: false)
-                let current = try readValidatedIncomingFile(named: item.fileName, in: inboxDir)
-                guard current.rawFileSHA256 == item.sourceFileRawSHA256 else {
-                    return .fileChanged
-                }
-                return .ok
-            }
-        } catch {
-            pendingProposals.removeAll { $0.id == id }
-            bridgeError = "原提案文件已变更或目录边界不合规，已取消本次确认且未删除磁盘文件，请重新扫描预览。"
-            return .fileChanged
-        }
-
-        switch precheckState {
+        switch precheckPendingItem(item) {
         case .ok:
             break
-        case .authorizationInvalidated:
+        case let .authorizationInvalidated(msg):
             pendingProposals = []
-            bridgeError = "同步目录授权已变更，原待确认提案已作废。"
+            scanError = msg
             return .authorizationInvalidated
-        case .fileChanged:
+        case let .unauthorizedScope(msg):
             pendingProposals.removeAll { $0.id == id }
-            bridgeError = "原提案文件在确认前已发生变更，已取消本次确认且保留磁盘新文件，请重新扫描预览。"
+            scanError = msg
+            return .rejected(.UNAUTHORIZED_SCOPE)
+        case let .fileChanged(msg):
+            pendingProposals.removeAll { $0.id == id }
+            scanError = msg
             return .fileChanged
         }
 
@@ -802,31 +1050,38 @@ final class BridgeCoordinator: ObservableObject {
 
         switch outcome {
         case let .success(receipt):
-            var receiptFailureMessage: String? = nil
             var fileReplacedNote: String? = nil
             do {
-                try withAuthorizedDirectory { canonicalRoot in
-                    try writeReceipt(receipt, in: canonicalRoot)
-                    let removed = try removeVerifiedInboxFile(
-                        named: item.fileName,
-                        expectedRawSHA256: item.sourceFileRawSHA256,
-                        in: canonicalRoot
-                    )
-                    if !removed {
-                        fileReplacedNote = "（磁盘已有新版文件，未误删）"
+                try withAuthorizedDirectory { handle in
+                    let outboxFD = try handle.openRoleFD(.outbox, createIfMissing: true)
+                    defer { close(outboxFD) }
+                    try writeReceipt(receipt, inOutboxFD: outboxFD)
+                    receiptError = nil
+
+                    let inboxFD = try handle.openRoleFD(.inbox, createIfMissing: false)
+                    defer { close(inboxFD) }
+                    do {
+                        let removed = try removeVerifiedInboxFile(
+                            named: item.fileName,
+                            expectedIdentity: item.fileIdentity,
+                            inInboxFD: inboxFD
+                        )
+                        if !removed {
+                            fileReplacedNote = "（磁盘已有新版文件，未误删）"
+                        }
+                    } catch {
+                        quarantineError = "记录已写入且回执已送达 outbox/，但删除 inbox/\(item.fileName) 失败（原文件仍在 inbox/，下次重扫会按幂等跳过）。"
                     }
                 }
             } catch {
-                receiptFailureMessage = "记录已写入主库，但回执写入 outbox/ 或收尾失败；原请求文件已保留在 inbox/，修复权限后重新扫描将按幂等账本自动补写回执。"
+                receiptError = "记录已写入主库，但回执写入 outbox/ 失败；原请求文件已保留在 inbox/，修复权限后重新扫描将按幂等账本自动补写回执。"
             }
             pendingProposals.removeAll { $0.id == id }
             refreshExports(now: now)
-            let exportError = bridgeError
-            if let receiptFailureMessage {
-                bridgeError = exportError.map { "\(receiptFailureMessage)；\($0)" } ?? receiptFailureMessage
-                statusNotice = nil
-            } else if exportError == nil {
+            if bridgeError == nil {
                 statusNotice = "已确认并原子写入：\(item.fileName)\(fileReplacedNote ?? "")"
+            } else if receiptError != nil || quarantineError != nil {
+                statusNotice = nil
             }
             return .applied(receipt)
 
@@ -835,16 +1090,20 @@ final class BridgeCoordinator: ObservableObject {
                 return .storageLocked
             }
             if code == .PREVIEW_STALE {
+                onBeforeStaleRefreshForTesting?()
                 do {
-                    let refreshOutcome: BridgeConfirmOutcome = try withAuthorizedDirectory(createSubdirs: false) { canonicalRoot in
-                        guard canonicalRoot.path == item.authorizedDirectoryPath else {
+                    let refreshOutcome: BridgeConfirmOutcome = try withAuthorizedDirectory(createSubdirs: false) { handle in
+                        guard handle.canonicalRootPath == item.authorizedDirectoryPath else {
                             return .authorizationInvalidated
                         }
-                        let inboxDir = try validatedRoleDirectory(.inbox, in: canonicalRoot, createIfMissing: false)
-                        let validated = try readValidatedIncomingFile(named: item.fileName, in: inboxDir)
-                        guard validated.rawFileSHA256 == item.sourceFileRawSHA256 else {
+                        let inboxFD = try handle.openRoleFD(.inbox, createIfMissing: false)
+                        defer { close(inboxFD) }
+                        let validated = try readValidatedIncomingFile(named: item.fileName, inInboxFD: inboxFD)
+                        guard validated.identity == item.fileIdentity else {
                             return .fileChanged
                         }
+                        let inboxURL = URL(fileURLWithPath: handle.canonicalRootPath, isDirectory: true)
+                            .appendingPathComponent("inbox", isDirectory: true)
                         let eval = BridgeContract.evaluateIncomingRequest(
                             rawJSONData: validated.data,
                             against: timer.state,
@@ -856,26 +1115,40 @@ final class BridgeCoordinator: ObservableObject {
                             if let currentIndex = pendingProposals.firstIndex(where: { $0.id == id }) {
                                 pendingProposals[currentIndex] = PendingBridgeItem(
                                     proposal: refreshed,
-                                    sourceFileURL: inboxDir.appendingPathComponent(item.fileName),
+                                    sourceFileURL: inboxURL.appendingPathComponent(item.fileName),
                                     fileName: item.fileName,
-                                    authorizedDirectoryPath: canonicalRoot.path,
-                                    sourceFileRawSHA256: validated.rawFileSHA256,
+                                    authorizedDirectoryPath: handle.canonicalRootPath,
+                                    fileIdentity: validated.identity,
                                     staleRefreshNotice: "预览期间本地任务或状态发生了变化，已为您刷新最新差异并重置冲突选项，请复核后再确认。"
                                 )
                             }
                             return .previewStaleRefreshed
                         } else if case let .rejected(rejCode, rejReceipt) = eval {
+                            let outboxFD = try handle.openRoleFD(.outbox, createIfMissing: true)
+                            defer { close(outboxFD) }
                             do {
-                                try writeReceipt(rejReceipt, in: canonicalRoot)
-                                _ = try moveVerifiedInboxFileToRejected(
+                                try writeReceipt(rejReceipt, inOutboxFD: outboxFD)
+                            } catch {
+                                receiptError = "提案已失效，且写入回执失败（\(item.fileName) 已保留在 inbox/ 待重试）。"
+                                pendingProposals.removeAll { $0.id == id }
+                                return .rejected(rejCode)
+                            }
+                            let rejectedFD = try handle.openRoleFD(.rejected, createIfMissing: true)
+                            defer { close(rejectedFD) }
+                            do {
+                                let moveRes = try moveVerifiedInboxFileToRejected(
                                     named: item.fileName,
-                                    expectedRawSHA256: validated.rawFileSHA256,
+                                    expectedIdentity: validated.identity,
                                     errorCode: rejCode,
                                     receipt: rejReceipt,
-                                    in: canonicalRoot
+                                    inInboxFD: inboxFD,
+                                    rejectedFD: rejectedFD
                                 )
+                                if case let .movedWithoutSidecar(dest) = moveRes {
+                                    quarantineError = "失效提案已移入 rejected/\(dest)，但错误诊断文件写入失败（未留在 inbox/）"
+                                }
                             } catch {
-                                bridgeError = "提案已失效，且写入回执或隔离失败（\(item.fileName) 已保留待重试）。"
+                                quarantineError = "失效提案回执已写入 outbox/，但移入 rejected/ 失败（\(item.fileName) 仍在 inbox/）"
                             }
                             pendingProposals.removeAll { $0.id == id }
                             return .rejected(rejCode)
@@ -886,15 +1159,15 @@ final class BridgeCoordinator: ObservableObject {
                     }
                     if refreshOutcome == .authorizationInvalidated {
                         pendingProposals = []
-                        bridgeError = "同步目录授权已变更，原待确认提案已作废。"
+                        scanError = "同步目录授权已变更，原待确认提案已作废。"
                     } else if refreshOutcome == .fileChanged {
                         pendingProposals.removeAll { $0.id == id }
-                        bridgeError = "原提案文件已变更或不再合规，已取消刷新且保留磁盘新文件，请重新扫描预览。"
+                        scanError = "原提案文件在刷新预览时已变更或不再合规，已取消刷新且保留磁盘文件，请重新扫描预览。"
                     }
                     return refreshOutcome
                 } catch {
                     pendingProposals.removeAll { $0.id == id }
-                    bridgeError = "刷新预览失败（文件不合规、超限或目录边界异常），已保留磁盘文件且未读取。"
+                    scanError = "刷新预览失败（文件不合规、超限或目录边界异常），已保留磁盘文件且未读取。"
                     return .fileChanged
                 }
             }
@@ -911,19 +1184,34 @@ final class BridgeCoordinator: ObservableObject {
                 local_payload_sha256: item.proposal.localComputedContentHash
             )
             do {
-                try withAuthorizedDirectory { canonicalRoot in
-                    guard canonicalRoot.path == item.authorizedDirectoryPath else { return }
-                    try writeReceipt(receipt, in: canonicalRoot)
-                    _ = try moveVerifiedInboxFileToRejected(
-                        named: item.fileName,
-                        expectedRawSHA256: item.sourceFileRawSHA256,
-                        errorCode: code,
-                        receipt: receipt,
-                        in: canonicalRoot
-                    )
+                try withAuthorizedDirectory { handle in
+                    guard handle.canonicalRootPath == item.authorizedDirectoryPath else { return }
+                    let outboxFD = try handle.openRoleFD(.outbox, createIfMissing: true)
+                    defer { close(outboxFD) }
+                    try writeReceipt(receipt, inOutboxFD: outboxFD)
+
+                    let inboxFD = try handle.openRoleFD(.inbox, createIfMissing: false)
+                    defer { close(inboxFD) }
+                    let rejectedFD = try handle.openRoleFD(.rejected, createIfMissing: true)
+                    defer { close(rejectedFD) }
+                    do {
+                        let moveRes = try moveVerifiedInboxFileToRejected(
+                            named: item.fileName,
+                            expectedIdentity: item.fileIdentity,
+                            errorCode: code,
+                            receipt: receipt,
+                            inInboxFD: inboxFD,
+                            rejectedFD: rejectedFD
+                        )
+                        if case let .movedWithoutSidecar(dest) = moveRes {
+                            quarantineError = "被拒文件已移入 rejected/\(dest)，但错误诊断文件写入失败（未留在 inbox/）"
+                        }
+                    } catch {
+                        quarantineError = "拒绝回执已写入 outbox/，但移入 rejected/ 失败（\(item.fileName) 仍在 inbox/）"
+                    }
                 }
             } catch {
-                bridgeError = "写入拒绝回执或隔离失败（\(item.fileName) 已保留待重试）。"
+                receiptError = "写入拒绝回执失败（\(item.fileName) 已保留在 inbox/ 待重试）。"
             }
             pendingProposals.removeAll { $0.id == id }
             return .rejected(code)
@@ -932,50 +1220,68 @@ final class BridgeCoordinator: ObservableObject {
 
     @discardableResult
     func rejectPendingItem(id: UUID, now: Date = Date()) -> Bool {
-        guard config.bridgeEnabled, !isMetadataCorrupt else {
-            pendingProposals = []
-            bridgeError = "桥接未启用或配置已损坏，待确认提案已作废。"
-            return false
-        }
         guard timer.storageError == nil else { return false }
         guard let item = pendingProposals.first(where: { $0.id == id }) else { return false }
 
-        // Verify current authorized directory still matches item before mutating ledger.
-        let sameDir: Bool
-        do {
-            sameDir = try withAuthorizedDirectory(createSubdirs: false) { canonicalRoot in
-                canonicalRoot.path == item.authorizedDirectoryPath
-            }
-        } catch {
-            sameDir = false
-        }
-        guard sameDir else {
+        // R2: Reject MUST share the exact same authorization, scope & object-identity precheck as confirm;
+        // stale/invalidated previews NEVER mutate appliedRequestLedger or emit outbox receipts.
+        switch precheckPendingItem(item) {
+        case .ok:
+            break
+        case let .authorizationInvalidated(msg):
             pendingProposals = []
-            bridgeError = "同步目录授权已变更，原待确认提案已作废。"
+            scanError = msg
+            return false
+        case let .unauthorizedScope(msg), let .fileChanged(msg):
+            pendingProposals.removeAll { $0.id == id }
+            scanError = msg
             return false
         }
 
         let res = timer.rejectBridgeProposal(item.proposal)
-        guard case let .success(receipt) = res else { return false }
+        guard case let .success(receipt) = res else {
+            scanError = "无法拒绝提案：请求已被终结（已应用或已拒绝）或存储不可用。"
+            pendingProposals.removeAll { $0.id == id }
+            return false
+        }
 
-        var preservedNewerFile = false
         do {
-            try withAuthorizedDirectory { canonicalRoot in
-                try writeReceipt(receipt, in: canonicalRoot)
-                let moved = try moveVerifiedInboxFileToRejected(
-                    named: item.fileName,
-                    expectedRawSHA256: item.sourceFileRawSHA256,
-                    receipt: receipt,
-                    in: canonicalRoot
-                )
-                preservedNewerFile = !moved
+            try withAuthorizedDirectory { handle in
+                let outboxFD = try handle.openRoleFD(.outbox, createIfMissing: true)
+                defer { close(outboxFD) }
+                try writeReceipt(receipt, inOutboxFD: outboxFD)
+                receiptError = nil
+
+                let inboxFD = try handle.openRoleFD(.inbox, createIfMissing: false)
+                defer { close(inboxFD) }
+                let rejectedFD = try handle.openRoleFD(.rejected, createIfMissing: true)
+                defer { close(rejectedFD) }
+
+                do {
+                    let moveRes = try moveVerifiedInboxFileToRejected(
+                        named: item.fileName,
+                        expectedIdentity: item.fileIdentity,
+                        receipt: receipt,
+                        inInboxFD: inboxFD,
+                        rejectedFD: rejectedFD
+                    )
+                    switch moveRes {
+                    case .movedWithSidecar:
+                        quarantineError = nil
+                        statusNotice = "已拒绝提案：\(item.fileName)（不会再次自动排队）"
+                    case let .movedWithoutSidecar(dest):
+                        quarantineError = "已记录拒绝并移入 rejected/\(dest)，但错误诊断文件写入失败（原文件未留在 inbox/）"
+                        statusNotice = nil
+                    case .skippedFileChanged:
+                        statusNotice = "已拒绝原提案：\(item.fileName)（磁盘已有新版文件，已原样保留）"
+                    }
+                } catch {
+                    quarantineError = "已在主库记录拒绝且回执已写入 outbox/，但移入 rejected/ 失败（\(item.fileName) 仍在 inbox/）"
+                    statusNotice = nil
+                }
             }
-            bridgeError = nil
-            statusNotice = preservedNewerFile
-                ? "已拒绝原提案：\(item.fileName)（磁盘已有新版文件，已原样保留）"
-                : "已拒绝提案：\(item.fileName)（不会再次自动排队）"
         } catch {
-            bridgeError = "已在主库记录拒绝，但回执写入 outbox/ 或隔离失败；原请求文件已保留在 inbox/，修复后重新扫描将自动补写回执。"
+            receiptError = "已在主库记录拒绝，但回执写入 outbox/ 失败；原请求文件已保留在 inbox/，修复后重新扫描将自动补写回执。"
             statusNotice = nil
         }
         pendingProposals.removeAll { $0.id == id }
@@ -983,6 +1289,26 @@ final class BridgeCoordinator: ObservableObject {
     }
 
     // MARK: - Whitelist Exports & Clear/Stop Semantics (B4 & R4)
+
+    private func removeRecentSessionsExport(in handle: AuthorizedDirectoryHandle) throws -> RecentSessionsRemovalResult {
+        guard let exportsFD = try handle.openRoleFDIfExists(.exports) else {
+            return .confirmedAbsent
+        }
+        defer { close(exportsFD) }
+
+        var st = stat()
+        if fstatat(exportsFD, "recent_sessions.json", &st, AT_SYMLINK_NOFOLLOW) != 0 {
+            if errno == ENOENT {
+                return .confirmedAbsent
+            }
+            throw BridgeFileBoundaryError.deleteFailed("recent_sessions.json")
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG,
+              unlinkat(exportsFD, "recent_sessions.json", 0) == 0 else {
+            throw BridgeFileBoundaryError.deleteFailed("recent_sessions.json")
+        }
+        return .deleted
+    }
 
     func refreshExportsIfEnabled() {
         guard config.bridgeEnabled, !isMetadataCorrupt, timer.storageError == nil else { return }
@@ -992,8 +1318,9 @@ final class BridgeCoordinator: ObservableObject {
     func refreshExports(now: Date = Date()) {
         guard config.bridgeEnabled, !isMetadataCorrupt, timer.storageError == nil else { return }
         do {
-            try withAuthorizedDirectory { canonicalRoot in
-                let exportsDir = try validatedRoleDirectory(.exports, in: canonicalRoot, createIfMissing: true)
+            try withAuthorizedDirectory { handle in
+                let exportsFD = try handle.openRoleFD(.exports, createIfMissing: true)
+                defer { close(exportsFD) }
                 let scopes = Set(config.authorizedScopes)
                 let cal = Calendar.current
 
@@ -1004,7 +1331,7 @@ final class BridgeCoordinator: ObservableObject {
                     exportedAt: now,
                     calendar: cal
                 )
-                try writeJSONAtomicSafely(summary, named: "summary.json", in: exportsDir)
+                try writeJSONAtomicSafely(summary, named: "summary.json", inDirFD: exportsFD)
 
                 let tasks = BridgeContract.buildTasksExport(
                     state: timer.state,
@@ -1012,14 +1339,14 @@ final class BridgeCoordinator: ObservableObject {
                     exportedAt: now,
                     calendar: cal
                 )
-                try writeJSONAtomicSafely(tasks, named: "tasks.json", in: exportsDir)
+                try writeJSONAtomicSafely(tasks, named: "tasks.json", inDirFD: exportsFD)
 
                 let reflections = BridgeContract.buildSharedReflectionsExport(
                     state: timer.state,
                     authorizedScopes: scopes,
                     exportedAt: now
                 )
-                try writeJSONAtomicSafely(reflections, named: "reflections_shared.json", in: exportsDir)
+                try writeJSONAtomicSafely(reflections, named: "reflections_shared.json", inDirFD: exportsFD)
 
                 if config.exportRecentSessions {
                     let recent = BridgeContract.buildRecentSessionsExport(
@@ -1029,36 +1356,25 @@ final class BridgeCoordinator: ObservableObject {
                         exportedAt: now,
                         calendar: cal
                     )
-                    try writeJSONAtomicSafely(recent, named: "recent_sessions.json", in: exportsDir)
+                    try writeJSONAtomicSafely(recent, named: "recent_sessions.json", inDirFD: exportsFD)
                 } else {
-                    let exportsFD = open(trimmedPath(exportsDir), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-                    guard exportsFD >= 0 else {
-                        throw BridgeFileBoundaryError.unsafeDirectoryBoundary("exports")
-                    }
-                    defer { close(exportsFD) }
-                    var st = stat()
-                    if fstatat(exportsFD, "recent_sessions.json", &st, AT_SYMLINK_NOFOLLOW) == 0 {
-                        guard (st.st_mode & S_IFMT) == S_IFREG,
-                              unlinkat(exportsFD, "recent_sessions.json", 0) == 0 else {
-                            throw BridgeFileBoundaryError.deleteFailed("recent_sessions.json")
-                        }
-                    }
+                    _ = try removeRecentSessionsExport(in: handle)
                 }
 
                 config.lastExportedAt = now
                 try? saveMetadata()
-                bridgeError = nil
+                exportError = nil
             }
         } catch BridgeFileBoundaryError.deleteFailed(let file) {
-            bridgeError = "撤回并删除 \(file) 失败，请检查 exports/ 目录权限。"
+            exportError = "撤回并删除 exports/\(file) 失败，文件可能仍残留于磁盘，请检查目录权限。"
             statusNotice = nil
         } catch {
-            bridgeError = "导出本地快照失败，请检查所选目录权限与子目录边界是否仍然有效。"
+            exportError = "导出本地快照失败，请检查所选目录权限与子目录边界是否仍然有效。"
         }
     }
 
     /// B4 / R4: Stops in-memory publishing, persists disable, deletes ONLY app-owned export files,
-    /// and accurately reports any persistence/directory/deletion failure without false success claims.
+    /// distinguishes ENOENT from access/boundary errors, and accurately reports any residual failure.
     @discardableResult
     func stopAndClearLocalExports() -> BridgeStopAndClearResult {
         config.bridgeEnabled = false
@@ -1078,23 +1394,9 @@ final class BridgeCoordinator: ObservableObject {
         var directoryError: String? = nil
 
         do {
-            try withAuthorizedDirectory(createSubdirs: false) { canonicalRoot in
-                let exportsURL = canonicalRoot.appendingPathComponent(BridgeRoleDirectory.exports.rawValue, isDirectory: true)
-                let exportsPath = trimmedPath(exportsURL)
-                var dirStat = stat()
-                if lstat(exportsPath, &dirStat) != 0 {
-                    if errno == ENOENT {
-                        return
-                    }
-                    throw BridgeFileBoundaryError.unsafeDirectoryBoundary("exports")
-                }
-                guard (dirStat.st_mode & S_IFMT) == S_IFDIR,
-                      trimmedPath(exportsURL.resolvingSymlinksInPath().standardizedFileURL.deletingLastPathComponent()) == trimmedPath(canonicalRoot) else {
-                    throw BridgeFileBoundaryError.unsafeDirectoryBoundary("exports")
-                }
-                let exportsFD = open(exportsPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-                guard exportsFD >= 0 else {
-                    throw BridgeFileBoundaryError.unsafeDirectoryBoundary("exports")
+            try withAuthorizedDirectory(createSubdirs: false) { handle in
+                guard let exportsFD = try handle.openRoleFDIfExists(.exports) else {
+                    return
                 }
                 defer { close(exportsFD) }
 
@@ -1114,9 +1416,9 @@ final class BridgeCoordinator: ObservableObject {
                 }
             }
         } catch BridgeFileBoundaryError.unsafeDirectoryBoundary(let name) {
-            directoryError = "子目录边界校验失败（\(name)），未删除其中文件"
+            directoryError = "子目录边界校验失败（\(name)），未删除其中文件（如此前已写入，文件可能仍残留）"
         } catch {
-            directoryError = "无法访问同步目录清理 exports/"
+            directoryError = "无法访问同步目录清理 exports/（文件可能仍残留）"
         }
 
         let result = BridgeStopAndClearResult(
@@ -1128,16 +1430,18 @@ final class BridgeCoordinator: ObservableObject {
         )
 
         if result.isFullyClean {
-            bridgeError = nil
+            stopClearError = nil
+            exportError = nil
+            scanError = nil
             statusNotice = "当前进程已停止发布并已持久化停用；已删除 \(deletedFiles.count) 个应用导出文件（其它自建文件保留）。仅停止后续本机披露，无法收回此前已被 Muse 读入 Meta 云端的数据。"
         } else {
             var issues: [String] = ["当前进程已停止发布（注意：本机清理无法收回此前已被 Muse 读入 Meta 云端的数据）"]
             if let persistError { issues.append(persistError) }
             if let directoryError { issues.append(directoryError) }
             if !failedFiles.isEmpty {
-                issues.append("以下应用导出文件删除失败：\(failedFiles.joined(separator: ", "))")
+                issues.append("以下应用导出文件删除失败（仍可能残留）：\(failedFiles.joined(separator: ", "))")
             }
-            bridgeError = issues.joined(separator: "；")
+            stopClearError = issues.joined(separator: "；")
             statusNotice = nil
         }
         return result
@@ -1149,16 +1453,10 @@ final class BridgeCoordinator: ObservableObject {
             return
         }
         refreshExports(now: now)
-        let exportError = bridgeError
         scanInbox(now: now)
-        let scanError = bridgeError
-
-        let errors = [exportError, scanError].compactMap { $0 }
-        if errors.isEmpty {
-            bridgeError = nil
+        if bridgeError == nil {
             statusNotice = "已刷新本机快照并扫描收件箱（不代表远端 Muse 当前在线）。"
         } else {
-            bridgeError = Array(Set(errors)).sorted().joined(separator: "；")
             statusNotice = nil
         }
     }

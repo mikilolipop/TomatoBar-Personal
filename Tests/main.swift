@@ -2096,8 +2096,17 @@ do {
     guard case let .pendingConfirmation(rejProp) = BridgeContract.evaluateIncomingRequest(
         rawJSONData: rejBackfillReq, against: bState, authorizedScopes: allowedScopes, at: bridgeNow
     ) else { fatalError("reject test proposal failed") }
-    let rejRec = BridgeContract.rejectProposal(rejProp, in: &bState, at: bridgeNow)
+    guard case let .success(rejRec) = BridgeContract.rejectProposal(rejProp, in: &bState, at: bridgeNow) else {
+        fatalError("user rejection should succeed on non-finalized proposal")
+    }
     check(rejRec.status == "rejected_by_user" && bState.records.count == 1, "user rejection records ledger status without adding session")
+    if case let .failure(dupRejErr) = BridgeContract.rejectProposal(rejProp, in: &bState, at: bridgeNow.addingTimeInterval(5)) {
+        check(dupRejErr == .IDEMPOTENCY_CONFLICT, "R2 rejecting an already-rejected proposal returns IDEMPOTENCY_CONFLICT")
+    } else { fatalError("rejectProposal must reject finalized ledger entries") }
+    if case let .failure(appliedRejErr) = BridgeContract.rejectProposal(syncV1Prop, in: &bState, at: bridgeNow.addingTimeInterval(5)),
+       bState.appliedRequestLedger["muse|sync-v1-key"]?.status == .applied {
+        check(appliedRejErr == .IDEMPOTENCY_CONFLICT, "R2 rejecting an already-applied proposal refuses to overwrite finalized ledger")
+    } else { fatalError("rejectProposal must never overwrite an .applied ledger entry") }
     if case let .previouslyRejected(prevRec) = BridgeContract.evaluateIncomingRequest(
         rawJSONData: rejBackfillReq, against: bState, authorizedScopes: allowedScopes, at: bridgeNow.addingTimeInterval(30)
     ) {
@@ -2365,7 +2374,9 @@ do {
         let r7Sessions2 = r7Dir2.appendingPathComponent("sessions.json")
         try v16Bytes.write(to: r7Sessions2)
         let r7Store2 = FocusStore(url: r7Sessions2)
-        try Data("{\"schemaVersion\":2,\"records\":[]}".utf8).write(to: r7Store2.preV17BackupURL)
+        var unrelatedState = FocusState()
+        unrelatedState.name = "另一个有效v2备份"
+        try JSONEncoder().encode(unrelatedState).write(to: r7Store2.preV17BackupURL)
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: r7Dir2.path)
         let loadedR7_2 = try r7Store2.load()
         var r7Threw2 = false
@@ -2405,6 +2416,66 @@ do {
         let r7Replaced4 = try Data(contentsOf: r7Store4.preV17BackupURL)
         check(!r7Store4.pendingPreV17Backup && r7Replaced4 == v16Bytes,
               "R7 corrupt pre-v1.7 regular file in writable dir is replaced with verified source bytes")
+
+        // 5) Post-load backup removal before first save: save() MUST re-verify and refuse overwrite until backup exists again
+        let r7Dir5 = FileManager.default.temporaryDirectory.appendingPathComponent("r7-postload-tamper-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: r7Dir5, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: r7Dir5.path)
+            try? FileManager.default.removeItem(at: r7Dir5)
+        }
+        let r7Sessions5 = r7Dir5.appendingPathComponent("sessions.json")
+        try v16Bytes.write(to: r7Sessions5)
+        let r7Store5 = FocusStore(url: r7Sessions5)
+        let loadedR7_5 = try r7Store5.load()
+        check(!r7Store5.pendingPreV17Backup && FileManager.default.fileExists(atPath: r7Store5.preV17BackupURL.path),
+              "R7 initial writable load succeeds")
+        try FileManager.default.removeItem(at: r7Store5.preV17BackupURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: r7Dir5.path)
+        var r7Threw5 = false
+        do { try r7Store5.save(loadedR7_5) } catch FocusStoreError.preV17BackupUnavailable { r7Threw5 = true }
+        let untouchedR7_5 = try Data(contentsOf: r7Sessions5)
+        check(r7Threw5 && r7Store5.pendingPreV17Backup && untouchedR7_5 == v16Bytes,
+              "R7 deleting backup after load and locking dir blocks save and keeps sole V1.6 original intact")
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: r7Dir5.path)
+        try r7Store5.save(loadedR7_5)
+        let recreatedBackup5 = try Data(contentsOf: r7Store5.preV17BackupURL)
+        check(recreatedBackup5 == v16Bytes && !r7Store5.pendingPreV17Backup,
+              "R7 once writable again, save restores verified backup before migrating sessions.json")
+
+        // 6) Existing distinct recoverable historical backup is preserved untouched while current unmigrated bytes are saved to versioned backup
+        let r7Dir6 = FileManager.default.temporaryDirectory.appendingPathComponent("r7-distinct-keep-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: r7Dir6, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: r7Dir6) }
+        let r7Sessions6 = r7Dir6.appendingPathComponent("sessions.json")
+        try v16Bytes.write(to: r7Sessions6)
+        let r7Store6 = FocusStore(url: r7Sessions6)
+        var distinctHistoryState = FocusState()
+        distinctHistoryState.records = [FocusRecord(
+            id: UUID(),
+            name: "早期历史备份记录",
+            startedAt: dec09Morning,
+            endedAt: dec09Morning.addingTimeInterval(600),
+            plannedSeconds: 600,
+            completed: true,
+            segments: [FocusSegment(start: dec09Morning, end: dec09Morning.addingTimeInterval(600))],
+            tags: ["历史"]
+        )]
+        let distinctHistoryBytes = try JSONEncoder().encode(distinctHistoryState)
+        try distinctHistoryBytes.write(to: r7Store6.preV17BackupURL)
+        let loadedR7_6 = try r7Store6.load()
+        try r7Store6.save(loadedR7_6)
+        let keptOriginalBackup = try Data(contentsOf: r7Store6.preV17BackupURL)
+        let r7Files6 = try FileManager.default.contentsOfDirectory(at: r7Dir6, includingPropertiesForKeys: nil)
+        let versionedBackups = r7Files6.filter {
+            $0.lastPathComponent.hasPrefix("sessions.pre-v1.7.") && $0.lastPathComponent != "sessions.pre-v1.7.json"
+        }
+        let versionedBytes6 = try versionedBackups.first.map { try Data(contentsOf: $0) }
+        check(!r7Store6.pendingPreV17Backup &&
+              keptOriginalBackup == distinctHistoryBytes &&
+              versionedBackups.count == 1 &&
+              versionedBytes6 == v16Bytes,
+              "R7 distinct recoverable pre-v1.7 snapshot is preserved untouched and current original is saved under versioned backup name")
     }
 }
 print("PASS: \(checks) total checks including Phase 4.1 V1.7 domain, migration and BridgeContract tests")

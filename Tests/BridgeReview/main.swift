@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import AppKit
 import Combine
 import SwiftUI
@@ -2148,15 +2149,19 @@ do {
     coord.setExportRecentSessions(false)
     check(!FileManager.default.fileExists(atPath: recentExportURL.path), "recent_sessions.json deleted when opted back out")
 
-    // 8b. R1: Symlink, directory, and >1 MB oversized files in inbox/ are rejected WITHOUT reading or moving, while valid siblings still queue
+    // 8b. R1: Symlink, directory, FIFO (non-blocking), and >1 MB oversized files in inbox/ are safely quarantined to rejected/
+    // WITHOUT dereferencing/reading contents, while valid siblings still queue cleanly.
     let symlinkReqURL = inboxDir.appendingPathComponent("08_symlink.req.json")
     try FileManager.default.createSymbolicLink(at: symlinkReqURL, withDestinationURL: p43Store.url)
     let dirReqURL = inboxDir.appendingPathComponent("08b_dir.req.json")
     try FileManager.default.createDirectory(at: dirReqURL, withIntermediateDirectories: true)
+    let fifoReqURL = inboxDir.appendingPathComponent("08c_fifo.req.json")
+    check(mkfifo(fifoReqURL.path, 0o600) == 0, "R1 mkfifo test fixture created")
     let oversizeReqURL = inboxDir.appendingPathComponent("09_oversize.req.json")
     let oversizeData = Data(repeating: 0x20, count: BridgeCoordinator.maxIncomingRequestBytes + 64)
     try oversizeData.write(to: oversizeReqURL)
     let validSiblingURL = inboxDir.appendingPathComponent("09b_sibling_valid.req.json")
+    let symlinkTargetBefore = try Data(contentsOf: p43Store.url)
     try jsonBytes([
         "schema_version": 1, "source": "muse", "created_at": bridgeNowUTC,
         "idempotency_key": "sibling-valid-1", "op": "propose_reflection",
@@ -2164,22 +2169,23 @@ do {
     ]).write(to: validSiblingURL)
     coord.scanInbox(now: bridgeNow)
     let rejectedAfterGuard = try FileManager.default.contentsOfDirectory(at: rejectedDir, includingPropertiesForKeys: nil).map(\.lastPathComponent)
-    check(!rejectedAfterGuard.contains("08_symlink.req.json") &&
-          !rejectedAfterGuard.contains("08b_dir.req.json") &&
-          !rejectedAfterGuard.contains("09_oversize.req.json") &&
-          FileManager.default.fileExists(atPath: symlinkReqURL.path) &&
-          FileManager.default.fileExists(atPath: dirReqURL.path) &&
-          FileManager.default.fileExists(atPath: oversizeReqURL.path) &&
-          coord.bridgeError != nil &&
+    let symlinkTargetAfter = try Data(contentsOf: p43Store.url)
+    check(rejectedAfterGuard.contains(where: { $0.hasPrefix("08_symlink") }) &&
+          rejectedAfterGuard.contains(where: { $0.hasPrefix("08b_dir") }) &&
+          rejectedAfterGuard.contains(where: { $0.hasPrefix("08c_fifo") }) &&
+          rejectedAfterGuard.contains(where: { $0.hasPrefix("09_oversize") }) &&
+          !FileManager.default.fileExists(atPath: symlinkReqURL.path) &&
+          !FileManager.default.fileExists(atPath: dirReqURL.path) &&
+          !FileManager.default.fileExists(atPath: fifoReqURL.path) &&
+          !FileManager.default.fileExists(atPath: oversizeReqURL.path) &&
+          symlinkTargetAfter == symlinkTargetBefore &&
+          coord.quarantineError != nil &&
           coord.pendingProposals.count == 1 &&
           coord.pendingProposals[0].fileName == "09b_sibling_valid.req.json",
-          "R1 inbox symlink/directory/>1MB files are skipped without reading or moving while valid sibling queues")
+          "R1 inbox symlink/directory/FIFO/>1MB entries are safely quarantined into rejected/ without hanging/reading while valid sibling queues")
     if let sibID = coord.pendingProposals.first?.id {
         _ = coord.rejectPendingItem(id: sibID, now: bridgeNow)
     }
-    try FileManager.default.removeItem(at: symlinkReqURL)
-    try FileManager.default.removeItem(at: dirReqURL)
-    try FileManager.default.removeItem(at: oversizeReqURL)
 
     // 9. stopAndClearLocalExports disables bridgeEnabled and prevents subsequent refresh recreation
     let stopCleanResult = coord.stopAndClearLocalExports()
@@ -2240,29 +2246,67 @@ do {
               r1Coord.bridgeError != nil,
               "R1 stopAndClearLocalExports refuses symlinked exports/ and never deletes files in target")
 
-        // PREVIEW_STALE refresh when inbox file was replaced by a symlink or >1MB file
+        // Genuine PREVIEW_STALE refresh boundary: swap file AFTER .PREVIEW_STALE fires and BEFORE refresh read
         coord.setAuthorizedScopes(["daily_study_plan"])
         coord.setBridgeEnabled(true, acknowledgeDisclosure: true)
-        let r1RefreshReq = inboxDir.appendingPathComponent("11_r1_refresh.req.json")
-        try jsonBytes([
-            "schema_version": 1, "source": "muse", "created_at": bridgeNowUTC,
-            "idempotency_key": "r1-stale-swap-1", "op": "upsert_task",
-            "scope": "daily_study_plan", "external_id": "m-1",
-            "title": "准备刷新预览", "tags": ["数学"]
-        ]).write(to: r1RefreshReq)
-        coord.scanInbox(now: bridgeNow)
-        check(coord.pendingProposals.count == 1, "R1 stale swap proposal queued")
-        let swapItemID = coord.pendingProposals[0].id
-        // Swap file on disk to a symlink BEFORE confirmPendingItem runs
-        try FileManager.default.removeItem(at: r1RefreshReq)
-        try FileManager.default.createSymbolicLink(at: r1RefreshReq, withDestinationURL: p43Store.url)
-        let symConfirmOutcome = coord.confirmPendingItem(id: swapItemID, now: bridgeNow)
-        check(symConfirmOutcome == .fileChanged &&
+
+        func runStaleSwapBoundaryCase(key: String, swapAction: @escaping (URL) -> Void) throws -> (BridgeConfirmOutcome, URL) {
+            let reqURL = inboxDir.appendingPathComponent("11_\(key).req.json")
+            try jsonBytes([
+                "schema_version": 1, "source": "muse", "created_at": bridgeNowUTC,
+                "idempotency_key": key, "op": "upsert_task",
+                "scope": "daily_study_plan", "external_id": "m-1",
+                "title": "触发刷新边界-\(key)", "tags": ["数学"]
+            ]).write(to: reqURL)
+            coord.scanInbox(now: bridgeNow)
+            check(coord.pendingProposals.count == 1, "R1 stale refresh case \(key) queued")
+            let propID = coord.pendingProposals[0].id
+            p43Timer.renameTodo(id: m1ID, title: "本地drift-\(key)")
+            coord.onBeforeStaleRefreshForTesting = { swapAction(reqURL) }
+            let outcome = coord.confirmPendingItem(id: propID, now: bridgeNow)
+            coord.onBeforeStaleRefreshForTesting = nil
+            return (outcome, reqURL)
+        }
+
+        // Case A: swapped to symlink right before PREVIEW_STALE refresh read
+        let (staleSymOutcome, staleSymURL) = try runStaleSwapBoundaryCase(key: "r1-stale-symlink") { url in
+            try? FileManager.default.removeItem(at: url)
+            try? FileManager.default.createSymbolicLink(at: url, withDestinationURL: p43Store.url)
+        }
+        check(staleSymOutcome == .fileChanged &&
               coord.pendingProposals.isEmpty &&
-              coord.bridgeError != nil &&
-              FileManager.default.fileExists(atPath: r1RefreshReq.path),
-              "R1 swapping queued file to symlink aborts confirm as .fileChanged without reading or deleting")
-        try FileManager.default.removeItem(at: r1RefreshReq)
+              coord.scanError != nil &&
+              FileManager.default.fileExists(atPath: staleSymURL.path),
+              "R1 swapping to symlink during PREVIEW_STALE refresh aborts as .fileChanged without reading or deleting")
+        try FileManager.default.removeItem(at: staleSymURL)
+
+        // Case B: swapped to >1 MiB file right before PREVIEW_STALE refresh read
+        let (staleBigOutcome, staleBigURL) = try runStaleSwapBoundaryCase(key: "r1-stale-oversize") { url in
+            let big = Data(repeating: 0x20, count: BridgeCoordinator.maxIncomingRequestBytes + 128)
+            try? big.write(to: url)
+        }
+        check(staleBigOutcome == .fileChanged &&
+              coord.pendingProposals.isEmpty &&
+              FileManager.default.fileExists(atPath: staleBigURL.path),
+              "R1 swapping to >1MB file during PREVIEW_STALE refresh aborts as .fileChanged without reading")
+        try FileManager.default.removeItem(at: staleBigURL)
+
+        // Case C: swapped to newer valid file right before PREVIEW_STALE refresh read -> newer bytes preserved!
+        let newerRefreshBytes = try jsonBytes([
+            "schema_version": 1, "source": "muse", "created_at": bridgeNowUTC,
+            "idempotency_key": "r1-stale-newer-v2", "op": "upsert_task",
+            "scope": "daily_study_plan", "external_id": "m-1",
+            "title": "更新版本不得被刷新误清", "tags": ["数学"]
+        ])
+        let (staleNewOutcome, staleNewURL) = try runStaleSwapBoundaryCase(key: "r1-stale-newer") { url in
+            try? newerRefreshBytes.write(to: url)
+        }
+        let preservedNewerOnRefresh = try Data(contentsOf: staleNewURL)
+        check(staleNewOutcome == .fileChanged &&
+              coord.pendingProposals.isEmpty &&
+              preservedNewerOnRefresh == newerRefreshBytes,
+              "R1 swapping to newer request during PREVIEW_STALE refresh aborts cleanly and preserves newer file")
+        try FileManager.default.removeItem(at: staleNewURL)
     }
 
     // 12. R2 Authorization invalidation + newer file preservation on confirm/reject
@@ -2322,7 +2366,7 @@ do {
               r2DiskBytesAfterConfirm == r2BytesV2,
               "R2 confirm detects file changed on disk, refuses old confirm, and preserves newer file")
 
-        // Now scan v2, replace disk file with v3 BEFORE reject -> reject preserves v3 on disk
+        // Now scan v2, replace disk file with v3 BEFORE reject -> R2 MUST refuse stale reject with ZERO ledger write and ZERO receipt!
         coord.scanInbox(now: bridgeNow)
         check(coord.pendingProposals.count == 1, "R2 v2 queued before reject swap")
         let v2RejectID = coord.pendingProposals[0].id
@@ -2332,60 +2376,83 @@ do {
             "day_key": FocusRecord.dayKey(for: bridgeNow), "takeaway": "保留的最新文件"
         ])
         try r2BytesV3.write(to: r2Req)
+        let outboxBeforeR2Reject = Set(try FileManager.default.contentsOfDirectory(at: outboxDir, includingPropertiesForKeys: nil).map(\.lastPathComponent))
         let rejectPreservedOK = coord.rejectPendingItem(id: v2RejectID, now: bridgeNow)
         let r2DiskBytesAfterReject = try Data(contentsOf: r2Req)
-        check(rejectPreservedOK && r2DiskBytesAfterReject == r2BytesV3,
-              "R2 reject records v2 rejection in ledger and preserves newer v3 file on disk")
+        let outboxAfterR2Reject = Set(try FileManager.default.contentsOfDirectory(at: outboxDir, includingPropertiesForKeys: nil).map(\.lastPathComponent))
+        check(!rejectPreservedOK &&
+              p43Timer.state.appliedRequestLedger["muse|r2-auth-2"] == nil &&
+              outboxAfterR2Reject == outboxBeforeR2Reject &&
+              coord.pendingProposals.isEmpty &&
+              r2DiskBytesAfterReject == r2BytesV3,
+              "R2 stale reject refuses without writing ledger or outbox receipt and preserves newer v3 file on disk")
+        // Verify genuine unmodified reject on v3 still works
         coord.scanInbox(now: bridgeNow)
         if let v3ID = coord.pendingProposals.first?.id {
-            _ = coord.rejectPendingItem(id: v3ID, now: bridgeNow)
-        }
+            check(coord.rejectPendingItem(id: v3ID, now: bridgeNow), "R2 unmodified rejectPendingItem succeeds cleanly")
+        } else { fatalError("v3 should queue after stale v2 aborted") }
     }
 
-    // 13. R4 Exact owned export file cleanup + metadata/exports error surfacing
+    // 13. R4 Exact owned export file cleanup + independent recent_sessions removal + residual reporting
     do {
         coord.setExportRecentSessions(true)
         let userFile = exportsDir.appendingPathComponent("user_notes.json")
         try Data("{\"keep\":true}".utf8).write(to: userFile)
 
-        // Read-only exports/ surfaces recent_sessions.json deletion failure and stopAndClearLocalExports failure
+        // (a) Read-only exports/ prevents recent_sessions.json deletion -> independent error names recent_sessions.json & 残留
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: exportsDir.path)
         coord.setExportRecentSessions(false)
-        let deleteFailError = coord.bridgeError
+        let deleteFailError = coord.exportError
+        let recentStillPresent = FileManager.default.fileExists(atPath: recentExportURL.path)
         let partialStop = coord.stopAndClearLocalExports()
         try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: exportsDir.path)
-        check(deleteFailError != nil &&
+        check(recentStillPresent &&
+              deleteFailError?.contains("recent_sessions.json") == true &&
+              deleteFailError?.contains("残留") == true &&
               !partialStop.isFullyClean &&
-              !partialStop.failedFiles.isEmpty &&
-              coord.bridgeError != nil &&
+              partialStop.failedFiles.contains("recent_sessions.json") &&
+              coord.stopClearError != nil &&
               coord.statusNotice == nil &&
               FileManager.default.fileExists(atPath: userFile.path),
-              "R4 unwritable exports/ surfaces deletion errors cleanly and never touches user_notes.json")
+              "R4 unwritable exports/ reports recent_sessions.json residual error cleanly and leaves user_notes.json untouched")
 
-        // Writable exports/ with user_notes.json + read-only metadata dir
+        // (b) Even when another export (summary.json) is obstructed by a directory, setExportRecentSessions(false) STILL deletes recent_sessions.json independently
         coord.setBridgeEnabled(true, acknowledgeDisclosure: true)
+        coord.setExportRecentSessions(true)
+        check(FileManager.default.fileExists(atPath: recentExportURL.path), "recent_sessions.json re-created")
+        let summaryURL = exportsDir.appendingPathComponent("summary.json")
+        try FileManager.default.removeItem(at: summaryURL)
+        try FileManager.default.createDirectory(at: summaryURL, withIntermediateDirectories: true)
+        coord.setExportRecentSessions(false)
+        check(!FileManager.default.fileExists(atPath: recentExportURL.path) &&
+              coord.exportError != nil,
+              "R4 setExportRecentSessions(false) deletes recent_sessions.json independently even when summary.json refresh is obstructed")
+        try FileManager.default.removeItem(at: summaryURL)
+
+        // (c) Writable exports/ with user_notes.json + read-only metadata dir
+        coord.refreshExports(now: bridgeNow)
         let metaParent = metaURL.deletingLastPathComponent()
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: metaParent.path)
         let metaFailStop = coord.stopAndClearLocalExports()
         try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: metaParent.path)
         check(!metaFailStop.persistedDisabled &&
               !metaFailStop.isFullyClean &&
-              coord.bridgeError != nil &&
+              coord.stopClearError != nil &&
               coord.statusNotice == nil &&
               FileManager.default.fileExists(atPath: userFile.path) &&
-              !FileManager.default.fileExists(atPath: exportsDir.appendingPathComponent("summary.json").path),
-              "R4 metadata save failure reports persistedDisabled=false cleanly while still deleting ONLY owned exports")
+              !FileManager.default.fileExists(atPath: summaryURL.path),
+              "R4 metadata save failure reports persistedDisabled=false cleanly while deleting ONLY owned exports")
         try? FileManager.default.removeItem(at: userFile)
     }
 
-    // 14. R5 Outbox write failure preserves inbox retry clue without repeating mutations
+    // 14. R5 Channel separation, receipt JSON content verification & quarantine sidecar honesty
     do {
         let r5MetaURL = scratch.appendingPathComponent("r5-bridge-state.json")
         let r5Coord = BridgeCoordinator(timer: p43Timer, metadataURL: r5MetaURL, testDirectoryOverrideURL: p43SyncDir)
         r5Coord.configureDirectoryForTesting(p43SyncDir)
         r5Coord.setBridgeEnabled(true, acknowledgeDisclosure: true)
 
-        // (a) Confirm while outbox/ is read-only -> master commits once, bridgeError preserved after refreshExports, inbox file kept for retry
+        // (a) Confirm while outbox/ is read-only -> master commits once, receiptError survives unrelated refreshExports(), inbox kept
         let r5ConfirmReq = inboxDir.appendingPathComponent("14_r5_confirm.req.json")
         try jsonBytes([
             "schema_version": 1, "source": "muse", "created_at": bridgeNowUTC,
@@ -2399,29 +2466,39 @@ do {
 
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: outboxDir.path)
         let r5Outcome = r5Coord.confirmPendingItem(id: confirmID, now: bridgeNow)
-        let errAfterConfirmFail = r5Coord.bridgeError
-        // Re-scan while still read-only: duplicate_ignored cannot land receipt, still keeps file and surfaces error
+        let errAfterConfirmFail = r5Coord.receiptError
+        r5Coord.refreshExports(now: bridgeNow)
+        let receiptErrAfterUnrelatedExport = r5Coord.receiptError
         r5Coord.scanInbox(now: bridgeNow)
-        let errAfterRoRescan = r5Coord.bridgeError
+        let errAfterRoRescan = r5Coord.receiptError
         try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: outboxDir.path)
 
         if case .applied = r5Outcome {
             check(p43Timer.state.records.count == recsBeforeR5 + 1 &&
                   errAfterConfirmFail != nil &&
+                  receiptErrAfterUnrelatedExport != nil &&
                   errAfterRoRescan != nil &&
                   FileManager.default.fileExists(atPath: r5ConfirmReq.path),
-                  "R5 outbox write failure preserves bridgeError and keeps inbox file for retryable receipt")
+                  "R5 outbox write failure keeps receiptError intact across unrelated export refresh and retains inbox file")
         } else { fatalError("R5 confirm should commit master store once") }
 
         r5Coord.scanInbox(now: bridgeNow)
-        let r5Receipts = try FileManager.default.contentsOfDirectory(at: outboxDir, includingPropertiesForKeys: nil)
-            .map(\.lastPathComponent)
+        let r5OutboxFiles = try FileManager.default.contentsOfDirectory(at: outboxDir, includingPropertiesForKeys: nil)
+        let confirmReceiptURL = r5OutboxFiles.first { $0.lastPathComponent.contains("r5-confirm-retry") }
+        let decodedConfirmReceipt = try confirmReceiptURL.map {
+            try JSONDecoder().decode(BridgeReceipt.self, from: Data(contentsOf: $0))
+        }
         check(!FileManager.default.fileExists(atPath: r5ConfirmReq.path) &&
               p43Timer.state.records.count == recsBeforeR5 + 1 &&
-              r5Receipts.contains { $0.contains("r5-confirm-retry") },
-              "R5 restoring outbox/ writable lands duplicate_ignored receipt on retry with zero duplicate records")
+              r5Coord.receiptError == nil &&
+              decodedConfirmReceipt?.request_idempotency_key == "r5-confirm-retry" &&
+              decodedConfirmReceipt?.source == "muse" &&
+              decodedConfirmReceipt?.op == "propose_manual_session" &&
+              decodedConfirmReceipt?.status == "duplicate_ignored" &&
+              decodedConfirmReceipt?.local_payload_sha256 != nil,
+              "R5 retry lands decoded BridgeReceipt JSON (duplicate_ignored) in outbox/ with zero duplicate records")
 
-        // (b) Reject while outbox/ is read-only -> ledger records rejection, inbox file kept, writable rescan delivers previously_rejected receipt
+        // (b) Reject while outbox/ is read-only -> ledger records rejection, inbox kept, writable rescan lands previously_rejected receipt JSON
         let r5RejectReq = inboxDir.appendingPathComponent("14_r5_reject.req.json")
         try jsonBytes([
             "schema_version": 1, "source": "muse", "created_at": bridgeNowUTC,
@@ -2432,19 +2509,40 @@ do {
         let rejectID = r5Coord.pendingProposals[0].id
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: outboxDir.path)
         let rejectedOK = r5Coord.rejectPendingItem(id: rejectID, now: bridgeNow)
-        let errAfterRejectFail = r5Coord.bridgeError
+        let errAfterRejectFail = r5Coord.receiptError
         try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: outboxDir.path)
         check(rejectedOK && errAfterRejectFail != nil &&
               FileManager.default.fileExists(atPath: r5RejectReq.path) &&
               r5Coord.pendingProposals.isEmpty,
-              "R5 reject while outbox/ read-only sets bridgeError and retains inbox file")
+              "R5 reject while outbox/ read-only sets receiptError and retains inbox file")
 
         r5Coord.scanInbox(now: bridgeNow)
-        let r5ReceiptsAfterReject = try FileManager.default.contentsOfDirectory(at: outboxDir, includingPropertiesForKeys: nil)
-            .map(\.lastPathComponent)
+        let r5OutboxFiles2 = try FileManager.default.contentsOfDirectory(at: outboxDir, includingPropertiesForKeys: nil)
+        let rejectReceiptURL = r5OutboxFiles2.first { $0.lastPathComponent.contains("r5-reject-retry") }
+        let decodedRejectReceipt = try rejectReceiptURL.map {
+            try JSONDecoder().decode(BridgeReceipt.self, from: Data(contentsOf: $0))
+        }
         check(!FileManager.default.fileExists(atPath: r5RejectReq.path) &&
-              r5ReceiptsAfterReject.contains { $0.contains("r5-reject-retry") },
-              "R5 restoring outbox/ writable delivers previously_rejected receipt and quarantines inbox file")
+              r5Coord.receiptError == nil &&
+              decodedRejectReceipt?.request_idempotency_key == "r5-reject-retry" &&
+              decodedRejectReceipt?.status == "previously_rejected",
+              "R5 writable retry lands decoded BridgeReceipt JSON (previously_rejected) and quarantines inbox file")
+
+        // (c) Quarantine sidecar write failure reports move accurately without falsely claiming original stayed in inbox/
+        let sidecarObstructionDir = rejectedDir.appendingPathComponent("14_r5_sidecar.req.json.error.json")
+        try FileManager.default.createDirectory(at: sidecarObstructionDir, withIntermediateDirectories: true)
+        let sidecarReqURL = inboxDir.appendingPathComponent("14_r5_sidecar.req.json")
+        try jsonBytes([
+            "schema_version": 1, "source": "muse", "created_at": bridgeNowUTC,
+            "idempotency_key": "r5-sidecar-honesty", "op": "start_timer"
+        ]).write(to: sidecarReqURL)
+        r5Coord.scanInbox(now: bridgeNow)
+        check(!FileManager.default.fileExists(atPath: sidecarReqURL.path) &&
+              FileManager.default.fileExists(atPath: rejectedDir.appendingPathComponent("14_r5_sidecar.req.json").path) &&
+              r5Coord.quarantineError?.contains("未留在 inbox/") == true &&
+              r5Coord.receiptError == nil,
+              "R5 quarantine sidecar failure accurately reports file moved to rejected/ instead of falsely claiming it stayed in inbox/")
+        try? FileManager.default.removeItem(at: sidecarObstructionDir)
     }
 }
 print("PASS: \(checks) total TBTimer bridge checks including Phase 4.3/4.5 Round 2 closure tests")
