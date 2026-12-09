@@ -2,9 +2,99 @@ import Foundation
 
 enum FocusPhase: String, Codable { case idle, work, rest, workFinished, restFinished }
 enum FocusRestKind: String, Codable, Equatable { case short, long }
+enum FocusTimingMode: String, Codable, Equatable, CaseIterable { case fixed, gentle }
+enum FocusRecordSource: String, Codable, Equatable { case liveTimer, manualLocal, museAssistedConfirmed }
+enum FocusRecordPrecision: String, Codable, Equatable { case timedSegments, durationOnly }
+enum FocusTaskSource: String, Codable, Equatable { case local, muse }
+
+enum AppliedRequestStatus: String, Codable, Equatable {
+    case applied
+    case rejectedByUser = "rejected_by_user"
+    case queued
+}
+
+struct AppliedRequestRecord: Codable, Equatable {
+    let localPayloadSHA256: String
+    let status: AppliedRequestStatus
+    let appliedAt: Date
+    let requestCreatedAt: Date
+    let targetID: UUID?
+}
+
+struct FocusReflection: Codable, Identifiable, Equatable {
+    let id: UUID
+    let createdAt: Date
+    var updatedAt: Date
+    var dayKey: String
+    var todoID: UUID?
+    var recordID: UUID?
+    var takeaway: String
+    var blocker: String?
+    var moodTag: String?
+    /// Privacy default (Decision 4 / B4): always local-only unless explicitly opted in.
+    var shareWithMuse: Bool
+    var source: FocusTaskSource
+
+    init(id: UUID = UUID(), createdAt: Date, updatedAt: Date? = nil, dayKey: String,
+         todoID: UUID? = nil, recordID: UUID? = nil, takeaway: String,
+         blocker: String? = nil, moodTag: String? = nil,
+         shareWithMuse: Bool = false, source: FocusTaskSource = .local) {
+        self.id = id
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt ?? createdAt
+        self.dayKey = dayKey
+        self.todoID = todoID
+        self.recordID = recordID
+        self.takeaway = takeaway.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBlocker = blocker?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.blocker = (trimmedBlocker?.isEmpty == true) ? nil : trimmedBlocker
+        let trimmedMood = moodTag?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.moodTag = (trimmedMood?.isEmpty == true) ? nil : trimmedMood
+        self.shareWithMuse = shareWithMuse
+        self.source = source
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, createdAt, updatedAt, dayKey, todoID, recordID, takeaway, blocker, moodTag, shareWithMuse, source
+    }
+
+    init(from decoder: Decoder) throws {
+        let v = try decoder.container(keyedBy: CodingKeys.self)
+        id = try v.decode(UUID.self, forKey: .id)
+        createdAt = try v.decode(Date.self, forKey: .createdAt)
+        updatedAt = try v.decodeIfPresent(Date.self, forKey: .updatedAt) ?? createdAt
+        dayKey = try v.decode(String.self, forKey: .dayKey)
+        todoID = try v.decodeIfPresent(UUID.self, forKey: .todoID)
+        recordID = try v.decodeIfPresent(UUID.self, forKey: .recordID)
+        takeaway = try v.decode(String.self, forKey: .takeaway)
+        blocker = try v.decodeIfPresent(String.self, forKey: .blocker)
+        moodTag = try v.decodeIfPresent(String.self, forKey: .moodTag)
+        shareWithMuse = try v.decodeIfPresent(Bool.self, forKey: .shareWithMuse) ?? false
+        source = try v.decodeIfPresent(FocusTaskSource.self, forKey: .source) ?? .local
+    }
+}
+
+struct FocusOverlapInfo: Equatable {
+    let recordID: UUID
+    let recordName: String
+    let overlapSeconds: TimeInterval
+}
+
+enum BackfillError: LocalizedError, Equatable {
+    case emptyName, invalidDayKey, invalidDuration, invalidTimeRange
+    var errorDescription: String? {
+        switch self {
+        case .emptyName: return "请输入补录内容名称。"
+        case .invalidDayKey: return "补录日期格式无效。"
+        case .invalidDuration: return "补录时长需在 1 至 600 分钟之间。"
+        case .invalidTimeRange: return "结束时间必须晚于开始时间。"
+        }
+    }
+}
 
 final class LegacyDecodeTracker {
     var sawUntaggedRecord = false
+    var sawPreV17Schema = false
 }
 
 extension CodingUserInfoKey {
@@ -20,9 +110,12 @@ struct FocusSegment: Codable, Equatable {
 struct FocusRecord: Codable, Identifiable, Equatable {
     let id: UUID
     var name: String
-    let startedAt: Date
-    let endedAt: Date
-    let plannedSeconds: TimeInterval
+    let createdAt: Date?
+    var updatedAt: Date?
+    let startedAt: Date?
+    let endedAt: Date?
+    let plannedSeconds: TimeInterval?
+    let recordedSeconds: TimeInterval?
     let completed: Bool
     let segments: [FocusSegment]
     var tags: [String]
@@ -30,34 +123,59 @@ struct FocusRecord: Codable, Identifiable, Equatable {
     let todoID: UUID?
     /// Optional parent project link. Older records decode with nil.
     let projectID: UUID?
+    let source: FocusRecordSource
+    let precision: FocusRecordPrecision
+    let isEstimated: Bool
+    let occurredDayKey: String?
+    let timeZoneIdentifier: String?
 
-    init(id: UUID, name: String, startedAt: Date, endedAt: Date, plannedSeconds: TimeInterval,
-         completed: Bool, segments: [FocusSegment], tags: [String] = [], todoID: UUID? = nil, projectID: UUID? = nil) {
+    init(id: UUID, name: String, startedAt: Date?, endedAt: Date?, plannedSeconds: TimeInterval?,
+         completed: Bool, segments: [FocusSegment], tags: [String] = [], todoID: UUID? = nil, projectID: UUID? = nil,
+         createdAt: Date? = nil, updatedAt: Date? = nil, recordedSeconds: TimeInterval? = nil,
+         source: FocusRecordSource = .liveTimer, precision: FocusRecordPrecision = .timedSegments,
+         isEstimated: Bool = false, occurredDayKey: String? = nil, timeZoneIdentifier: String? = nil) {
         self.id = id
         self.name = name
-        self.startedAt = startedAt
-        self.endedAt = endedAt
-        self.plannedSeconds = plannedSeconds
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
         self.completed = completed
-        self.segments = segments
         self.tags = Self.normalizedTags(tags)
         self.todoID = todoID
         self.projectID = projectID
+        self.source = source
+        self.precision = precision
+        self.isEstimated = isEstimated
+        self.occurredDayKey = occurredDayKey
+        self.timeZoneIdentifier = timeZoneIdentifier
+        if precision == .durationOnly {
+            // Honest .durationOnly invariant (B3): never fabricate clock timestamps or segments.
+            self.startedAt = nil
+            self.endedAt = nil
+            self.plannedSeconds = nil
+            self.segments = []
+            self.recordedSeconds = max(0, recordedSeconds ?? 0)
+        } else {
+            self.startedAt = startedAt
+            self.endedAt = endedAt
+            self.plannedSeconds = plannedSeconds
+            self.segments = segments
+            self.recordedSeconds = nil
+        }
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, startedAt, endedAt, plannedSeconds, completed, segments, tags, todoID, projectID
+        case id, name, createdAt, updatedAt, startedAt, endedAt, plannedSeconds, recordedSeconds,
+             completed, segments, tags, todoID, projectID, source, precision, isEstimated,
+             occurredDayKey, timeZoneIdentifier
     }
 
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         id = try values.decode(UUID.self, forKey: .id)
         name = try values.decode(String.self, forKey: .name)
-        startedAt = try values.decode(Date.self, forKey: .startedAt)
-        endedAt = try values.decode(Date.self, forKey: .endedAt)
-        plannedSeconds = try values.decode(TimeInterval.self, forKey: .plannedSeconds)
+        createdAt = try values.decodeIfPresent(Date.self, forKey: .createdAt)
+        updatedAt = try values.decodeIfPresent(Date.self, forKey: .updatedAt)
         completed = try values.decode(Bool.self, forKey: .completed)
-        segments = try values.decode([FocusSegment].self, forKey: .segments)
         let decodedTags = try values.decodeIfPresent([String].self, forKey: .tags)
         if decodedTags == nil,
            let tracker = decoder.userInfo[.legacyDecodeTracker] as? LegacyDecodeTracker {
@@ -66,6 +184,74 @@ struct FocusRecord: Codable, Identifiable, Equatable {
         tags = Self.normalizedTags(decodedTags ?? [])
         todoID = try values.decodeIfPresent(UUID.self, forKey: .todoID)
         projectID = try values.decodeIfPresent(UUID.self, forKey: .projectID)
+        source = try values.decodeIfPresent(FocusRecordSource.self, forKey: .source) ?? .liveTimer
+        precision = try values.decodeIfPresent(FocusRecordPrecision.self, forKey: .precision) ?? .timedSegments
+        isEstimated = try values.decodeIfPresent(Bool.self, forKey: .isEstimated) ?? false
+        occurredDayKey = try values.decodeIfPresent(String.self, forKey: .occurredDayKey)
+        timeZoneIdentifier = try values.decodeIfPresent(String.self, forKey: .timeZoneIdentifier)
+        if precision == .durationOnly {
+            startedAt = nil
+            endedAt = nil
+            plannedSeconds = nil
+            segments = []
+            recordedSeconds = max(0, (try values.decodeIfPresent(TimeInterval.self, forKey: .recordedSeconds)) ?? 0)
+        } else {
+            startedAt = try values.decode(Date.self, forKey: .startedAt)
+            endedAt = try values.decode(Date.self, forKey: .endedAt)
+            plannedSeconds = try values.decodeIfPresent(TimeInterval.self, forKey: .plannedSeconds)
+            segments = try values.decode([FocusSegment].self, forKey: .segments)
+            recordedSeconds = nil
+        }
+    }
+
+    static func dayKey(for date: Date, calendar: Calendar = .current) -> String {
+        let comps = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", comps.year ?? 0, comps.month ?? 0, comps.day ?? 0)
+    }
+
+    static func parseDayKey(_ key: String) -> (year: Int, month: Int, day: Int)? {
+        guard key.utf8.count == 10 else { return nil }
+        let bytes = Array(key.utf8)
+        guard bytes[4] == 45, bytes[7] == 45 else { return nil }
+        for (idx, b) in bytes.enumerated() where idx != 4 && idx != 7 {
+            guard b >= 48 && b <= 57 else { return nil }
+        }
+        let parts = key.split(separator: "-")
+        guard parts.count == 3,
+              let year = Int(parts[0]),
+              let month = Int(parts[1]),
+              let day = Int(parts[2]),
+              (1...9999).contains(year),
+              (1...12).contains(month),
+              (1...31).contains(day)
+        else { return nil }
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        var comps = DateComponents()
+        comps.calendar = cal
+        comps.timeZone = cal.timeZone
+        comps.year = year
+        comps.month = month
+        comps.day = day
+        comps.hour = 12
+        guard let date = cal.date(from: comps) else { return nil }
+        let roundTrip = cal.dateComponents([.year, .month, .day], from: date)
+        guard roundTrip.year == year, roundTrip.month == month, roundTrip.day == day else { return nil }
+        return (year, month, day)
+    }
+
+    static func dayInterval(for key: String, timeZoneIdentifier: String?,
+                            fallbackCalendar: Calendar = .current) -> DateInterval? {
+        guard let parsed = parseDayKey(key) else { return nil }
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = timeZoneIdentifier.flatMap(TimeZone.init(identifier:)) ?? fallbackCalendar.timeZone
+        var comps = DateComponents()
+        comps.year = parsed.year
+        comps.month = parsed.month
+        comps.day = parsed.day
+        comps.hour = 12
+        guard let noon = cal.date(from: comps) else { return nil }
+        return cal.dateInterval(of: .day, for: noon)
     }
 
     static func normalizedTags(_ tags: [String]) -> [String] {
@@ -125,8 +311,32 @@ struct FocusRecord: Codable, Identifiable, Equatable {
     func hasTag(_ tag: String) -> Bool {
         tags.contains { Self.sameTag($0, tag) }
     }
-    var seconds: TimeInterval { segments.reduce(0) { $0 + $1.seconds } }
+    var seconds: TimeInterval {
+        precision == .durationOnly
+            ? max(0, recordedSeconds ?? 0)
+            : segments.reduce(0) { $0 + $1.seconds }
+    }
+    var sortTimestamp: Date {
+        if let startedAt { return startedAt }
+        if let dayKey = occurredDayKey,
+           let interval = Self.dayInterval(for: dayKey, timeZoneIdentifier: timeZoneIdentifier) {
+            return interval.start
+        }
+        return createdAt ?? .distantPast
+    }
+    func resolvedOccurredDayKey(calendar: Calendar = .current) -> String? {
+        if let occurredDayKey, Self.parseDayKey(occurredDayKey) != nil {
+            return occurredDayKey
+        }
+        if let startedAt { return Self.dayKey(for: startedAt, calendar: calendar) }
+        if let endedAt { return Self.dayKey(for: endedAt, calendar: calendar) }
+        return nil
+    }
     func seconds(on day: Date, calendar: Calendar = .current) -> TimeInterval {
+        if precision == .durationOnly {
+            return resolvedOccurredDayKey(calendar: calendar) == Self.dayKey(for: day, calendar: calendar)
+                ? seconds : 0
+        }
         guard let interval = calendar.dateInterval(of: .day, for: day) else { return 0 }
         return segments.reduce(0) { sum, segment in
             sum + max(0, min(segment.end, interval.end).timeIntervalSince(max(segment.start, interval.start)))
@@ -198,9 +408,18 @@ struct FocusTodo: Codable, Identifiable, Equatable {
     var tags: [String]
     /// Optional parent project / goal ID.
     var projectID: UUID?
+    var source: FocusTaskSource
+    var externalScope: String?
+    var externalID: String?
+    var isArchivedBySync: Bool
+    var archivedBySyncAt: Date?
+    var authorizedForBridgeExport: Bool?
 
     init(id: UUID = UUID(), title: String, isCompleted: Bool = false,
-         createdAt: Date, completedAt: Date? = nil, tags: [String] = [], projectID: UUID? = nil) {
+         createdAt: Date, completedAt: Date? = nil, tags: [String] = [], projectID: UUID? = nil,
+         source: FocusTaskSource = .local, externalScope: String? = nil, externalID: String? = nil,
+         isArchivedBySync: Bool = false, archivedBySyncAt: Date? = nil,
+         authorizedForBridgeExport: Bool? = nil) {
         self.id = id
         self.title = title.trimmingCharacters(in: .whitespacesAndNewlines)
         self.isCompleted = isCompleted
@@ -208,10 +427,18 @@ struct FocusTodo: Codable, Identifiable, Equatable {
         self.completedAt = completedAt
         self.tags = FocusRecord.normalizedTags(tags)
         self.projectID = projectID
+        self.source = source
+        self.externalScope = externalScope
+        self.externalID = externalID
+        self.isArchivedBySync = isArchivedBySync
+        self.archivedBySyncAt = archivedBySyncAt
+        self.authorizedForBridgeExport = authorizedForBridgeExport
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, title, isCompleted, createdAt, completedAt, tags, projectID
+        case id, title, isCompleted, createdAt, completedAt, tags, projectID,
+             source, externalScope, externalID, isArchivedBySync, archivedBySyncAt,
+             authorizedForBridgeExport
     }
 
     /// Todos written before tags or projects existed decode with empty list and nil.
@@ -224,6 +451,12 @@ struct FocusTodo: Codable, Identifiable, Equatable {
         completedAt = try v.decodeIfPresent(Date.self, forKey: .completedAt)
         tags = FocusRecord.normalizedTags(try v.decodeIfPresent([String].self, forKey: .tags) ?? [])
         projectID = try v.decodeIfPresent(UUID.self, forKey: .projectID)
+        source = try v.decodeIfPresent(FocusTaskSource.self, forKey: .source) ?? .local
+        externalScope = try v.decodeIfPresent(String.self, forKey: .externalScope)
+        externalID = try v.decodeIfPresent(String.self, forKey: .externalID)
+        isArchivedBySync = try v.decodeIfPresent(Bool.self, forKey: .isArchivedBySync) ?? false
+        archivedBySyncAt = try v.decodeIfPresent(Date.self, forKey: .archivedBySyncAt)
+        authorizedForBridgeExport = try v.decodeIfPresent(Bool.self, forKey: .authorizedForBridgeExport)
     }
 
     /// Parses inline #tag expressions from quick user input (e.g. "阅读章节 #学习").
@@ -287,20 +520,31 @@ struct FocusState: Codable {
     /// stable across pause, recovery, and mid-break setting edits. Nil outside `.rest` and
     /// for pre-existing `.rest` saves (which treat nil as `.short`).
     var restKind: FocusRestKind?
+    static let currentSchemaVersion = 2
+    var schemaVersion: Int = FocusState.currentSchemaVersion
+    /// Monotonically incremented whenever local tasks, projects, records, or reflections change.
+    var localStateRevision: Int = 0
+    var appliedSnapshotVersions: [String: Int] = [:]
+    var appliedRequestLedger: [String: AppliedRequestRecord] = [:]
+    var reflections: [FocusReflection] = []
+    /// Decision 1A: fixed is always default; gentle applies to the active session only.
+    var timingMode: FocusTimingMode = .fixed
+    var reachedTarget: Bool = false
 
     private enum CodingKeys: String, CodingKey {
         case phase, paused, name, startedAt, segmentStart, deadline, remaining, planned,
              segments, rounds, records, todos, projects, activeTodoID, seriesTodoID, currentTodoID,
-             draftTags, activeTags, checkpoint, categoryStyles, restKind
+             draftTags, activeTags, checkpoint, categoryStyles, restKind,
+             schemaVersion, localStateRevision, appliedSnapshotVersions, appliedRequestLedger,
+             reflections, timingMode, reachedTarget
     }
 
     /// Declaring any init suppresses the implicit memberwise one, and every property has
     /// a default, so this restores the `FocusState()` callers rely on.
     init() {}
 
-    /// Hand-written so `categoryStyles` can be optional on decode. A synthesized decoder
-    /// would require the key and fail on every pre-existing sessions.json, which would
-    /// surface as a corrupt file and block all timing.
+    /// Hand-written so `categoryStyles` and V1.7 fields can be optional on decode. A synthesized
+    /// decoder would fail on pre-existing sessions.json, blocking all timing.
     init(from decoder: Decoder) throws {
         let v = try decoder.container(keyedBy: CodingKeys.self)
         phase = try v.decode(FocusPhase.self, forKey: .phase)
@@ -333,6 +577,19 @@ struct FocusState: Codable {
         checkpoint = try v.decode(Date.self, forKey: .checkpoint)
         categoryStyles = try v.decodeIfPresent([String: String].self, forKey: .categoryStyles) ?? [:]
         restKind = try v.decodeIfPresent(FocusRestKind.self, forKey: .restKind)
+        let decodedSchema = try v.decodeIfPresent(Int.self, forKey: .schemaVersion)
+        let resolvedSchema = decodedSchema ?? 1
+        if resolvedSchema < FocusState.currentSchemaVersion,
+           let tracker = decoder.userInfo[.legacyDecodeTracker] as? LegacyDecodeTracker {
+            tracker.sawPreV17Schema = true
+        }
+        schemaVersion = max(resolvedSchema, FocusState.currentSchemaVersion)
+        localStateRevision = try v.decodeIfPresent(Int.self, forKey: .localStateRevision) ?? 0
+        appliedSnapshotVersions = try v.decodeIfPresent([String: Int].self, forKey: .appliedSnapshotVersions) ?? [:]
+        appliedRequestLedger = try v.decodeIfPresent([String: AppliedRequestRecord].self, forKey: .appliedRequestLedger) ?? [:]
+        reflections = try v.decodeIfPresent([FocusReflection].self, forKey: .reflections) ?? []
+        timingMode = try v.decodeIfPresent(FocusTimingMode.self, forKey: .timingMode) ?? .fixed
+        reachedTarget = try v.decodeIfPresent(Bool.self, forKey: .reachedTarget) ?? false
     }
 
     /// Every tag the user has ever typed: records, task tags and the free-focus draft.
@@ -349,7 +606,7 @@ struct FocusState: Codable {
 
     func validTodo(for id: UUID?) -> FocusTodo? {
         guard let id else { return nil }
-        return todos.first { $0.id == id && !$0.isCompleted && !isProjectCompleted($0.projectID) }
+        return todos.first { $0.id == id && !$0.isCompleted && !$0.isArchivedBySync && !isProjectCompleted($0.projectID) }
     }
 
     func matchesTodoName(_ rawName: String, todo: FocusTodo) -> Bool {
@@ -387,7 +644,7 @@ struct FocusState: Codable {
     }
 
     var pendingTodos: [FocusTodo] {
-        todos.filter { !$0.isCompleted && !isProjectCompleted($0.projectID) }
+        todos.filter { !$0.isCompleted && !$0.isArchivedBySync && !isProjectCompleted($0.projectID) }
     }
 
     func focusSeconds(forTodo id: UUID) -> TimeInterval {
@@ -408,6 +665,7 @@ struct FocusState: Codable {
         }
         let todo = FocusTodo(title: trimmed, createdAt: now, tags: resolvedTags, projectID: projectID)
         todos.append(todo)
+        localStateRevision += 1
         return todo.id
     }
 
@@ -415,6 +673,7 @@ struct FocusState: Codable {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let index = todos.firstIndex(where: { $0.id == id }) else { return }
         todos[index].title = trimmed
+        localStateRevision += 1
     }
 
     mutating func toggleTodo(id: UUID, at now: Date) {
@@ -425,18 +684,22 @@ struct FocusState: Codable {
         // activeTodoID so a currently running focus still records the task it started from.
         if todos[index].isCompleted, seriesTodoID == id { seriesTodoID = nil }
         if todos[index].isCompleted, currentTodoID == id { currentTodoID = nil }
+        localStateRevision += 1
     }
 
     mutating func deleteTodo(id: UUID) {
+        let prevCount = todos.count
         todos.removeAll { $0.id == id }
         if activeTodoID == id { activeTodoID = nil }
         if seriesTodoID == id { seriesTodoID = nil }
         if currentTodoID == id { currentTodoID = nil }
+        if todos.count != prevCount { localStateRevision += 1 }
     }
 
     mutating func setTodoTags(id: UUID, tags: [String]) {
         guard let index = todos.firstIndex(where: { $0.id == id }) else { return }
         todos[index].tags = FocusRecord.normalizedTags(tags)
+        localStateRevision += 1
     }
 
     mutating func setDraftTags(_ tags: [String]) {
@@ -466,9 +729,11 @@ struct FocusState: Codable {
         guard let targetID = targetID,
               let target = todos.firstIndex(where: { $0.id == targetID }) else {
             todos.append(item)
+            localStateRevision += 1
             return
         }
         todos.insert(item, at: target)
+        localStateRevision += 1
     }
 
     /// Moves a todo across project boundaries (or into loose todos) and updates order.
@@ -491,6 +756,7 @@ struct FocusState: Codable {
         if let id = activeTodoID, removedIDs.contains(id) { activeTodoID = nil }
         if let id = seriesTodoID, removedIDs.contains(id) { seriesTodoID = nil }
         if let id = currentTodoID, removedIDs.contains(id) { currentTodoID = nil }
+        localStateRevision += 1
     }
 
     @discardableResult
@@ -499,6 +765,7 @@ struct FocusState: Codable {
         guard !trimmed.isEmpty else { return nil }
         let project = FocusProject(name: trimmed, tags: tags, color: color, createdAt: now)
         projects.append(project)
+        localStateRevision += 1
         return project.id
     }
 
@@ -516,14 +783,17 @@ struct FocusState: Codable {
         if let color = color {
             projects[index].color = color
         }
+        localStateRevision += 1
     }
 
     mutating func deleteProject(id: UUID) {
+        let prevCount = projects.count
         projects.removeAll { $0.id == id }
         // Keep tasks safe by detaching them into loose tasks rather than deleting
         for index in todos.indices where todos[index].projectID == id {
             todos[index].projectID = nil
         }
+        if projects.count != prevCount { localStateRevision += 1 }
     }
 
     private mutating func clearSelection(forProject projectID: UUID) {
@@ -544,6 +814,7 @@ struct FocusState: Codable {
         if projects[index].isCompleted {
             clearSelection(forProject: id)
         }
+        localStateRevision += 1
     }
 
     mutating func toggleProjectArchived(id: UUID) {
@@ -554,6 +825,7 @@ struct FocusState: Codable {
         } else {
             clearSelection(forProject: id)
         }
+        localStateRevision += 1
     }
 
     mutating func setTodoProject(todoID: UUID, projectID: UUID?) {
@@ -567,6 +839,7 @@ struct FocusState: Codable {
         } else {
             todos[index].projectID = nil
         }
+        localStateRevision += 1
     }
 
     func project(for id: UUID?) -> FocusProject? {
@@ -598,9 +871,17 @@ struct FocusState: Codable {
     /// update) — refuse the write instead. Style-only edits never trip it: overrides live
     /// in `categoryStyles`, and P13's key-level delta merge already makes them concurrent
     /// safe without touching these two fields.
+    func canonicalizedTags(_ tags: [String]) -> [String] {
+        let known = allTags
+        return FocusRecord.normalizedTags(tags).map { tag in
+            known.first { FocusRecord.sameTag($0, tag) } ?? tag
+        }
+    }
+
     mutating func editRecord(id: UUID, name: String, tags: [String],
                              styleChanges: [String: String?]? = nil,
-                             expected: FocusRecord? = nil) throws {
+                             expected: FocusRecord? = nil,
+                             at updatedAt: Date? = nil) throws {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw RecordEditError.emptyName }
         guard let index = records.firstIndex(where: { $0.id == id }) else { throw RecordEditError.missingRecord }
@@ -610,12 +891,13 @@ struct FocusState: Codable {
                 throw RecordEditError.concurrentEdit
             }
         }
-        let known = allTags
-        let canonicalTags = FocusRecord.normalizedTags(tags).map { tag in
-            known.first { FocusRecord.sameTag($0, tag) } ?? tag
-        }
+        let canonicalTags = canonicalizedTags(tags)
         records[index].name = trimmed
         records[index].tags = canonicalTags
+        if let updatedAt {
+            // Preserve createdAt & occurredDayKey; only record edit wall time if supplied.
+            records[index].updatedAt = updatedAt
+        }
         // Merge only the keys this edit touched, so two editors holding separate drafts
         // cannot wipe each other's saved overrides (P13). Keys are re-spelled to the
         // canonical tag before storage, because caseInsensitiveCompare and lowercased()
@@ -636,6 +918,7 @@ struct FocusState: Codable {
                 categoryStyles[FocusRecord.styleStorageKey(for: canonical)] = value
             }
         }
+        localStateRevision += 1
     }
 
     /// Whether an active category filter still matches anything. The overview filters by
@@ -698,6 +981,7 @@ struct FocusState: Codable {
     mutating func deleteRecord(id: UUID) throws {
         guard let index = records.firstIndex(where: { $0.id == id }) else { throw RecordEditError.missingRecord }
         records.remove(at: index)
+        localStateRevision += 1
     }
 
     var isTiming: Bool { phase == .work || phase == .rest }
@@ -706,11 +990,24 @@ struct FocusState: Codable {
         max(0, deadline?.timeIntervalSince(now) ?? remaining)
     }
 
+    func elapsedWorkSeconds(at now: Date) -> TimeInterval {
+        let closed = segments.reduce(0) { $0 + $1.seconds }
+        guard phase == .work, !paused, let segStart = segmentStart else { return closed }
+        let effectiveEnd = (timingMode == .fixed) ? min(now, deadline ?? now) : now
+        return closed + max(0, effectiveEnd.timeIntervalSince(segStart))
+    }
+
+    func overtimeSeconds(at now: Date) -> TimeInterval {
+        guard phase == .work, timingMode == .gentle, reachedTarget else { return 0 }
+        return max(0, elapsedWorkSeconds(at: now) - planned)
+    }
+
     /// `tags == nil` means "use the linked task's tags". Free focus passes its draft tags
     /// explicitly. Spelling is canonicalized against existing record tags, matching
     /// editRecord, so starting with 「学习」 never forks a second 「学习」 category.
+    /// `timingMode` defaults to `.fixed` (Decision 1A: gentle is strictly per-session).
     mutating func startWork(name: String, seconds: TimeInterval, todoID: UUID? = nil,
-                            tags: [String]? = nil, at now: Date) {
+                            tags: [String]? = nil, timingMode: FocusTimingMode = .fixed, at now: Date) {
         guard phase == .idle || phase == .restFinished else { return }
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         self.name = trimmedName.isEmpty ? "未命名专注" : trimmedName
@@ -733,20 +1030,45 @@ struct FocusState: Codable {
         if todoTags.isEmpty, let pid = todo?.projectID, let proj = project(for: pid) {
             todoTags = proj.tags
         }
-        let known = allTags
-        activeTags = FocusRecord.normalizedTags(tags ?? todoTags).map { tag in
-            known.first { FocusRecord.sameTag($0, tag) } ?? tag
-        }
+        activeTags = canonicalizedTags(tags ?? todoTags)
         phase = .work
+        self.timingMode = timingMode
+        reachedTarget = false
         restKind = nil
         startedAt = now
         segments = []
         begin(seconds: seconds, at: now)
     }
 
+    mutating func setActiveTimingMode(_ mode: FocusTimingMode, at now: Date) {
+        guard phase == .work, !reachedTarget else { return }
+        timingMode = mode
+        if !paused {
+            tick(at: now)
+        }
+    }
+
+    mutating func finishGentleWork(at now: Date) {
+        guard phase == .work, timingMode == .gentle else { return }
+        if !paused { tick(at: now) }
+        guard reachedTarget else { return }
+        closeSegment(at: now)
+        addRecord(completed: true, at: now)
+        rounds += 1
+        phase = .workFinished
+        timingMode = .fixed
+        reachedTarget = false
+        remaining = 0
+        deadline = nil
+        paused = false
+        checkpoint = now
+    }
+
     mutating func startRest(seconds: TimeInterval, kind: FocusRestKind = .short, at now: Date) {
         guard phase == .workFinished else { return }
         phase = .rest
+        timingMode = .fixed
+        reachedTarget = false
         restKind = kind
         begin(seconds: seconds, at: now)
     }
@@ -758,6 +1080,8 @@ struct FocusState: Codable {
     mutating func skipRest(at now: Date) {
         guard phase == .rest || phase == .workFinished else { return }
         phase = .restFinished
+        timingMode = .fixed
+        reachedTarget = false
         restKind = nil
         deadline = nil
         segmentStart = nil
@@ -778,10 +1102,18 @@ struct FocusState: Codable {
     mutating func tick(at now: Date) {
         guard isTiming, !paused, let end = deadline, now >= end else { return }
         if phase == .work {
+            if timingMode == .gentle {
+                reachedTarget = true
+                remaining = 0
+                deadline = nil
+                return
+            }
             closeSegment(at: end)
             addRecord(completed: true, at: end)
             rounds += 1
             phase = .workFinished
+            timingMode = .fixed
+            reachedTarget = false
         } else {
             phase = .restFinished
             restKind = nil
@@ -794,7 +1126,7 @@ struct FocusState: Codable {
     mutating func pause(at now: Date) {
         tick(at: now)
         guard isTiming, !paused else { return }
-        remaining = timeLeft(at: now)
+        remaining = (phase == .work && timingMode == .gentle && reachedTarget) ? 0 : timeLeft(at: now)
         closeSegment(at: now)
         deadline = nil
         paused = true
@@ -802,8 +1134,14 @@ struct FocusState: Codable {
 
     mutating func resume(at now: Date) {
         guard isTiming, paused else { return }
-        deadline = now.addingTimeInterval(remaining)
-        if phase == .work { segmentStart = now }
+        if phase == .work && timingMode == .gentle && reachedTarget {
+            deadline = nil
+            remaining = 0
+            segmentStart = now
+        } else {
+            deadline = now.addingTimeInterval(remaining)
+            if phase == .work { segmentStart = now }
+        }
         paused = false
     }
 
@@ -811,9 +1149,11 @@ struct FocusState: Codable {
         tick(at: now)
         if phase == .work {
             closeSegment(at: now)
-            addRecord(completed: false, at: now)
+            addRecord(completed: timingMode == .gentle && reachedTarget, at: now)
         }
         phase = .idle
+        timingMode = .fixed
+        reachedTarget = false
         restKind = nil
         deadline = nil
         segmentStart = nil
@@ -832,6 +1172,8 @@ struct FocusState: Codable {
     mutating func cancel(at now: Date) {
         guard phase == .work else { return }
         phase = .idle
+        timingMode = .fixed
+        reachedTarget = false
         restKind = nil
         startedAt = nil
         segments = []
@@ -862,11 +1204,220 @@ struct FocusState: Codable {
         let projectID = activeTodoID.flatMap { id in todos.first { $0.id == id }?.projectID }
         records.insert(FocusRecord(id: UUID(), name: name, startedAt: start, endedAt: now,
                                    plannedSeconds: planned, completed: completed, segments: segments,
-                                   tags: activeTags, todoID: activeTodoID, projectID: projectID), at: 0)
+                                   tags: activeTags, todoID: activeTodoID, projectID: projectID,
+                                   createdAt: now, source: .liveTimer, precision: .timedSegments,
+                                   isEstimated: false, occurredDayKey: nil, timeZoneIdentifier: nil), at: 0)
         startedAt = nil
         segments = []
         activeTodoID = nil
         activeTags = []
+        localStateRevision += 1
+    }
+
+    // MARK: - Backfill, Overlap, Reflections & Bridge Ledger Pruning
+
+    func overlappingTimedRecords(start: Date, end: Date) -> [FocusOverlapInfo] {
+        guard end > start else { return [] }
+        var result: [FocusOverlapInfo] = []
+        for record in records where record.precision == .timedSegments {
+            let overlap = record.segments.reduce(0.0) { sum, segment in
+                sum + max(0, min(segment.end, end).timeIntervalSince(max(segment.start, start)))
+            }
+            if overlap > 0 {
+                result.append(FocusOverlapInfo(recordID: record.id, recordName: record.name, overlapSeconds: overlap))
+            }
+        }
+        return result
+    }
+
+    func similarDurationOnlyCandidates(occurredDayKey: String, todoID: UUID?, name: String) -> [FocusRecord] {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return records.filter { record in
+            guard record.precision == .durationOnly,
+                  record.resolvedOccurredDayKey() == occurredDayKey else { return false }
+            if let todoID, record.todoID == todoID { return true }
+            return !trimmed.isEmpty && FocusRecord.sameTag(record.name, trimmed)
+        }
+    }
+
+    @discardableResult
+    mutating func addDurationOnlyBackfill(
+        id: UUID = UUID(),
+        name: String,
+        occurredDayKey: String,
+        timeZoneIdentifier: String,
+        minutes: Int,
+        tags: [String]? = nil,
+        todoID: UUID? = nil,
+        projectID: UUID? = nil,
+        source: FocusRecordSource = .manualLocal,
+        isEstimated: Bool = true,
+        completed: Bool = true,
+        at now: Date
+    ) throws -> FocusRecord {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw BackfillError.emptyName }
+        guard FocusRecord.parseDayKey(occurredDayKey) != nil else { throw BackfillError.invalidDayKey }
+        guard (1...600).contains(minutes) else { throw BackfillError.invalidDuration }
+        let linkedTodo = todoID.flatMap { tid in todos.first { $0.id == tid } }
+        let resolvedProjectID = projectID ?? linkedTodo?.projectID
+        let rawTags = tags ?? linkedTodo?.tags ?? (resolvedProjectID.flatMap { project(for: $0)?.tags } ?? [])
+        let record = FocusRecord(
+            id: id,
+            name: trimmed,
+            startedAt: nil,
+            endedAt: nil,
+            plannedSeconds: nil,
+            completed: completed,
+            segments: [],
+            tags: canonicalizedTags(rawTags),
+            todoID: linkedTodo?.id ?? todoID,
+            projectID: resolvedProjectID,
+            createdAt: now,
+            updatedAt: nil,
+            recordedSeconds: TimeInterval(minutes * 60),
+            source: source,
+            precision: .durationOnly,
+            isEstimated: isEstimated,
+            occurredDayKey: occurredDayKey,
+            timeZoneIdentifier: timeZoneIdentifier
+        )
+        records.insert(record, at: 0)
+        localStateRevision += 1
+        return record
+    }
+
+    @discardableResult
+    mutating func addTimedBackfill(
+        id: UUID = UUID(),
+        name: String,
+        startedAt: Date,
+        endedAt: Date,
+        tags: [String]? = nil,
+        todoID: UUID? = nil,
+        projectID: UUID? = nil,
+        source: FocusRecordSource = .manualLocal,
+        isEstimated: Bool = false,
+        completed: Bool = true,
+        timeZoneIdentifier: String? = nil,
+        at now: Date
+    ) throws -> FocusRecord {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw BackfillError.emptyName }
+        guard endedAt > startedAt else { throw BackfillError.invalidTimeRange }
+        let duration = endedAt.timeIntervalSince(startedAt)
+        guard duration >= 60, duration <= 36_000 else { throw BackfillError.invalidDuration }
+        let linkedTodo = todoID.flatMap { tid in todos.first { $0.id == tid } }
+        let resolvedProjectID = projectID ?? linkedTodo?.projectID
+        let rawTags = tags ?? linkedTodo?.tags ?? (resolvedProjectID.flatMap { project(for: $0)?.tags } ?? [])
+        let record = FocusRecord(
+            id: id,
+            name: trimmed,
+            startedAt: startedAt,
+            endedAt: endedAt,
+            plannedSeconds: nil,
+            completed: completed,
+            segments: [FocusSegment(start: startedAt, end: endedAt)],
+            tags: canonicalizedTags(rawTags),
+            todoID: linkedTodo?.id ?? todoID,
+            projectID: resolvedProjectID,
+            createdAt: now,
+            updatedAt: nil,
+            recordedSeconds: nil,
+            source: source,
+            precision: .timedSegments,
+            isEstimated: isEstimated,
+            occurredDayKey: nil,
+            timeZoneIdentifier: timeZoneIdentifier
+        )
+        records.insert(record, at: 0)
+        localStateRevision += 1
+        return record
+    }
+
+    @discardableResult
+    mutating func addReflection(
+        id: UUID = UUID(),
+        dayKey: String,
+        todoID: UUID? = nil,
+        recordID: UUID? = nil,
+        takeaway: String,
+        blocker: String? = nil,
+        moodTag: String? = nil,
+        shareWithMuse: Bool = false,
+        source: FocusTaskSource = .local,
+        at now: Date
+    ) -> UUID? {
+        guard FocusRecord.parseDayKey(dayKey) != nil else { return nil }
+        let trimmed = takeaway.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let item = FocusReflection(
+            id: id,
+            createdAt: now,
+            updatedAt: now,
+            dayKey: dayKey,
+            todoID: todoID,
+            recordID: recordID,
+            takeaway: trimmed,
+            blocker: blocker,
+            moodTag: moodTag,
+            shareWithMuse: shareWithMuse,
+            source: source
+        )
+        reflections.insert(item, at: 0)
+        localStateRevision += 1
+        return item.id
+    }
+
+    @discardableResult
+    mutating func updateReflection(
+        id: UUID,
+        takeaway: String? = nil,
+        blocker: String? = nil,
+        moodTag: String? = nil,
+        shareWithMuse: Bool? = nil,
+        at now: Date
+    ) -> Bool {
+        guard let idx = reflections.firstIndex(where: { $0.id == id }) else { return false }
+        if let takeaway {
+            let trimmed = takeaway.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return false }
+            reflections[idx].takeaway = trimmed
+        }
+        if let blocker {
+            let trimmed = blocker.trimmingCharacters(in: .whitespacesAndNewlines)
+            reflections[idx].blocker = trimmed.isEmpty ? nil : trimmed
+        }
+        if let moodTag {
+            let trimmed = moodTag.trimmingCharacters(in: .whitespacesAndNewlines)
+            reflections[idx].moodTag = trimmed.isEmpty ? nil : trimmed
+        }
+        if let shareWithMuse {
+            reflections[idx].shareWithMuse = shareWithMuse
+        }
+        reflections[idx].updatedAt = now
+        localStateRevision += 1
+        return true
+    }
+
+    @discardableResult
+    mutating func setReflectionShared(id: UUID, shared: Bool, at now: Date) -> Bool {
+        updateReflection(id: id, shareWithMuse: shared, at: now)
+    }
+
+    @discardableResult
+    mutating func deleteReflection(id: UUID) -> Bool {
+        let prev = reflections.count
+        reflections.removeAll { $0.id == id }
+        guard reflections.count != prev else { return false }
+        localStateRevision += 1
+        return true
+    }
+
+    mutating func pruneExpiredLedgerEntries(at now: Date, retentionSeconds: TimeInterval = 45 * 24 * 3600) {
+        appliedRequestLedger = appliedRequestLedger.filter { _, entry in
+            now.timeIntervalSince(entry.requestCreatedAt) <= retentionSeconds
+        }
     }
 }
 

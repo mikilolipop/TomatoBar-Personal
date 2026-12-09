@@ -23,6 +23,7 @@
 		D13000000000000000000010 /* LaunchContext.swift in Sources */ = {isa = PBXBuildFile; fileRef = D13000000000000000000000 /* LaunchContext.swift */; };
 		D16000000000000000000010 /* TomyPetModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D16000000000000000000000 /* TomyPetModel.swift */; };
 		D16000000000000000000011 /* TomyDesktopPet.swift in Sources */ = {isa = PBXBuildFile; fileRef = D16000000000000000000001 /* TomyDesktopPet.swift */; };
+		D17000000000000000000010 /* BridgeContract.swift in Sources */ = {isa = PBXBuildFile; fileRef = D17000000000000000000000 /* BridgeContract.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -50,6 +51,7 @@
 		D13000000000000000000000 /* LaunchContext.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LaunchContext.swift; sourceTree = "<group>"; };
 		D16000000000000000000000 /* TomyPetModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TomyPetModel.swift; sourceTree = "<group>"; };
 		D16000000000000000000001 /* TomyDesktopPet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TomyDesktopPet.swift; sourceTree = "<group>"; };
+		D17000000000000000000000 /* BridgeContract.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BridgeContract.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -88,6 +90,7 @@
 				8A21B78B27EE31A20009E5DB /* App.swift */,
 				D16000000000000000000000 /* TomyPetModel.swift */,
 				D16000000000000000000001 /* TomyDesktopPet.swift */,
+				D17000000000000000000000 /* BridgeContract.swift */,
 				D13000000000000000000000 /* LaunchContext.swift */,
 				D12000000000000000000002 /* FocusCharts.swift */,
 				D12000000000000000000001 /* MainWindow.swift */,
@@ -226,6 +229,7 @@
 				8A9F700927EE396E0012A1EC /* State.swift in Sources */,
 				D16000000000000000000010 /* TomyPetModel.swift in Sources */,
 				D16000000000000000000011 /* TomyDesktopPet.swift in Sources */,
+				D17000000000000000000010 /* BridgeContract.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

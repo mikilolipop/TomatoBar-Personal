@@ -970,7 +970,11 @@ struct TBPopoverView: View {
                                         .accessibilityLabel("编辑记录：\(record.name)")
                                     }
                                     HStack(spacing: 6) {
-                                        Text(record.startedAt, format: .dateTime.month().day().hour().minute())
+                                        if let start = record.startedAt {
+                                            Text(start, format: .dateTime.month().day().hour().minute())
+                                        } else {
+                                            Text("\(record.occurredDayKey ?? "仅时长") · 仅时长")
+                                        }
                                         if !record.tags.isEmpty {
                                             Text(record.tags.map { "#\($0)" }.joined(separator: " "))
                                                 .foregroundColor(Garden.color(record.category, styles: timer.state.categoryStyles))
@@ -1375,7 +1379,9 @@ struct RecordEditor: View {
     /// Shared with the record-row menu in MainWindowView so deleting from either place
     /// warns identically.
     static func confirmationMessage(for record: FocusRecord) -> String {
-        "「\(record.name)」\n\(record.startedAt.formatted(date: .abbreviated, time: .shortened))"
+        let timeLabel = record.startedAt?.formatted(date: .abbreviated, time: .shortened)
+            ?? (record.occurredDayKey.map { "\($0)（仅时长）" } ?? "仅时长补录")
+        return "「\(record.name)」\n\(timeLabel)"
             + " · 专注 \(focusDuration(record.seconds))\n\n删除后，这段专注时长将从统计中移除。"
     }
 

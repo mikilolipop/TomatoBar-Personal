@@ -16,8 +16,20 @@ enum FocusPeriod: String, CaseIterable, Identifiable {
 
 extension FocusRecord {
     var category: String { tags.first ?? "未分类" }
-    func seconds(in interval: DateInterval) -> TimeInterval {
-        segments.reduce(0) { sum, segment in
+    func seconds(in interval: DateInterval, calendar: Calendar = .current) -> TimeInterval {
+        if precision == .durationOnly {
+            guard let dayKey = resolvedOccurredDayKey(calendar: calendar),
+                  let parsed = Self.parseDayKey(dayKey) else { return 0 }
+            var comps = DateComponents()
+            comps.year = parsed.year
+            comps.month = parsed.month
+            comps.day = parsed.day
+            comps.hour = 12
+            guard let dayNoon = calendar.date(from: comps) else { return 0 }
+            let dayStart = calendar.startOfDay(for: dayNoon)
+            return (interval.start <= dayStart && dayStart < interval.end) ? seconds : 0
+        }
+        return segments.reduce(0) { sum, segment in
             sum + max(0, min(segment.end, interval.end).timeIntervalSince(max(segment.start, interval.start)))
         }
     }
@@ -49,25 +61,25 @@ struct FocusSummary {
         let categoryIdentity = category.map(FocusRecord.tagIdentity)
         self.interval = interval
         self.records = records.filter {
-            $0.seconds(in: interval) > 0
+            $0.seconds(in: interval, calendar: calendar) > 0
             && (categoryIdentity == nil || FocusRecord.tagIdentity($0.category) == categoryIdentity)
-        }.sorted { $0.startedAt < $1.startedAt }
-        categories = Self.totals(records: self.records, interval: interval)
+        }.sorted { $0.sortTimestamp < $1.sortTimestamp }
+        categories = Self.totals(records: self.records, interval: interval, calendar: calendar)
         var days: [FocusDay] = []
         var cursor = interval.start
         while cursor < interval.end {
             let next = calendar.date(byAdding: .day, value: 1, to: cursor)!
             days.append(FocusDay(date: cursor, categories: Self.totals(records: self.records,
-                interval: DateInterval(start: cursor, end: min(next, interval.end)))))
+                interval: DateInterval(start: cursor, end: min(next, interval.end)), calendar: calendar)))
             cursor = next
         }
         self.days = days
     }
 
-    private static func totals(records: [FocusRecord], interval: DateInterval) -> [CategoryTotal] {
+    private static func totals(records: [FocusRecord], interval: DateInterval, calendar: Calendar) -> [CategoryTotal] {
         var values: [String: (name: String, seconds: TimeInterval)] = [:]
         for record in records {
-            let seconds = record.seconds(in: interval)
+            let seconds = record.seconds(in: interval, calendar: calendar)
             guard seconds > 0 else { continue }
             let key = FocusRecord.tagIdentity(record.category)
             let current = values[key] ?? (record.category, 0)

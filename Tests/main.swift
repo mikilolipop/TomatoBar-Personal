@@ -564,6 +564,13 @@ func legacyMatches(_ object: [String: Any]) throws -> Bool {
     right.removeValue(forKey: "currentTodoID")
     right.removeValue(forKey: "draftTags")
     right.removeValue(forKey: "activeTags")
+    right.removeValue(forKey: "schemaVersion")
+    right.removeValue(forKey: "localStateRevision")
+    right.removeValue(forKey: "appliedSnapshotVersions")
+    right.removeValue(forKey: "appliedRequestLedger")
+    right.removeValue(forKey: "reflections")
+    right.removeValue(forKey: "timingMode")
+    right.removeValue(forKey: "reachedTarget")
     return left.isEqual(to: right)
 }
 func bothReject(_ object: [String: Any]) throws -> Bool {
@@ -1654,3 +1661,535 @@ do {
           "AppAppearance.fromRaw falls back safely to .system for nil or unknown strings")
 }
 print("PASS: \(checks) total checks including Phase 0.5C AppAppearance tests")
+
+// MARK: - Phase 4.1 V1.7 Domain, Migration & BridgeContract Tests
+
+do {
+    func jsonData(_ object: [String: Any]) -> Data {
+        try! JSONSerialization.data(withJSONObject: object, options: [])
+    }
+
+    func isoUTC(_ date: Date) -> String {
+        BridgeContract.formatISO8601UTC(date)
+    }
+
+    // 1. Gentle Overtime (REQ-C1 + Decision 1A)
+    var gentle = FocusState()
+    let gt0 = Date(timeIntervalSince1970: 1_900_000_000)
+    gentle.startWork(name: "推导定积分", seconds: 1500, tags: ["数学"], timingMode: .gentle, at: gt0)
+    check(gentle.timingMode == .gentle && !gentle.reachedTarget, "gentle start sets gentle mode for this session")
+    gentle.tick(at: gt0.addingTimeInterval(1500))
+    check(gentle.phase == .work && gentle.reachedTarget && gentle.deadline == nil && gentle.records.isEmpty,
+          "gentle crossing target stays in .work with reachedTarget=true and nil deadline")
+    check(gentle.overtimeSeconds(at: gt0.addingTimeInterval(1800)) == 300, "overtime accumulates after target")
+    gentle.pause(at: gt0.addingTimeInterval(1800)) // 30m focused
+    check(gentle.paused && gentle.reachedTarget && gentle.deadline == nil && gentle.elapsedWorkSeconds(at: gt0.addingTimeInterval(2040)) == 1800,
+          "pause after target freezes elapsed at 1800s and keeps reachedTarget")
+    gentle.resume(at: gt0.addingTimeInterval(2040)) // 4m pause excluded
+    check(!gentle.paused && gentle.deadline == nil && gentle.reachedTarget, "resuming gentle overtime keeps nil deadline")
+    gentle.finishGentleWork(at: gt0.addingTimeInterval(2460)) // +7m => 37m = 2220s total
+    check(gentle.phase == .workFinished && gentle.rounds == 1 && gentle.records.count == 1,
+          "finishGentleWork records 1 completed session and increments rounds")
+    let gRec = gentle.records[0]
+    check(gRec.seconds == 2220 && gRec.plannedSeconds == 1500 && gRec.completed && gRec.source == .liveTimer && gRec.precision == .timedSegments,
+          "gentle overtime excludes 4m pause (2220s actual vs 1500s planned)")
+    gentle.skipRest(at: gt0.addingTimeInterval(2470))
+    gentle.startWork(name: "下一轮默认", seconds: 1500, at: gt0.addingTimeInterval(2480))
+    check(gentle.timingMode == .fixed && !gentle.reachedTarget,
+          "Decision 1A: next startWork resets timingMode back to .fixed by default")
+
+    // stop() in gentle mode: completed=false before target, completed=true after target; recover() in overtime pauses at checkpoint
+    var gStop = FocusState()
+    gStop.startWork(name: "早停测试", seconds: 1500, timingMode: .gentle, at: gt0)
+    gStop.stop(at: gt0.addingTimeInterval(600))
+    check(gStop.records.count == 1 && !gStop.records[0].completed && gStop.records[0].seconds == 600,
+          "gentle stop before target records completed=false")
+    gStop.startWork(name: "超时后停止", seconds: 1500, timingMode: .gentle, at: gt0.addingTimeInterval(3000))
+    gStop.tick(at: gt0.addingTimeInterval(4500))
+    gStop.checkpoint = gt0.addingTimeInterval(4620)
+    var crashedGentle = gStop
+    crashedGentle.recover()
+    check(crashedGentle.paused && crashedGentle.reachedTarget && crashedGentle.elapsedWorkSeconds(at: gt0.addingTimeInterval(9000)) == 1620,
+          "recover() in gentle overtime pauses at checkpoint without counting offline time")
+    gStop.stop(at: gt0.addingTimeInterval(4700))
+    check(gStop.records[0].completed && gStop.records[0].seconds == 1700,
+          "stop() after reachedTarget records completed=true")
+
+    // Fixed default still lands in .workFinished at deadline
+    var fixedCheck = FocusState()
+    fixedCheck.startWork(name: "默认固定", seconds: 600, at: gt0)
+    check(fixedCheck.timingMode == .fixed, "startWork defaults to .fixed")
+    fixedCheck.tick(at: gt0.addingTimeInterval(600))
+    check(fixedCheck.phase == .workFinished && fixedCheck.records.count == 1 && fixedCheck.records[0].seconds == 600,
+          "fixed mode transitions cleanly to .workFinished at deadline")
+
+    // 2. Duration-only & Exact Backfill + Cross-Timezone / Midnight / Edit Separation (REQ-D1 + B3)
+    var shCal = Calendar(identifier: .gregorian)
+    shCal.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+    let dec09Morning = shCal.date(from: DateComponents(year: 2026, month: 12, day: 9, hour: 10, minute: 0))!
+    let dec08Day = shCal.date(from: DateComponents(year: 2026, month: 12, day: 8, hour: 10, minute: 0))!
+
+    var backfill = FocusState()
+    let revBeforeBackfill = backfill.localStateRevision
+    let dOnly = try backfill.addDurationOnlyBackfill(
+        name: "昨晚无钟点补录",
+        occurredDayKey: "2026-12-08",
+        timeZoneIdentifier: "Asia/Shanghai",
+        minutes: 45,
+        tags: ["数学"],
+        source: .manualLocal,
+        at: dec09Morning
+    )
+    check(backfill.localStateRevision > revBeforeBackfill, "backfill bumps localStateRevision")
+    check(dOnly.startedAt == nil && dOnly.endedAt == nil && dOnly.plannedSeconds == nil && dOnly.segments.isEmpty &&
+          dOnly.recordedSeconds == 2700 && dOnly.precision == .durationOnly && dOnly.isEstimated &&
+          dOnly.createdAt == dec09Morning && dOnly.occurredDayKey == "2026-12-08",
+          "durationOnly enforces nil startedAt/endedAt/plannedSeconds, empty segments, independent createdAt")
+
+    // Codable round-trip preserves nil timestamps and durationOnly invariants
+    let dOnlyDecoded = try JSONDecoder().decode(FocusState.self, from: JSONEncoder().encode(backfill))
+    let rtRec = dOnlyDecoded.records[0]
+    check(rtRec.startedAt == nil && rtRec.endedAt == nil && rtRec.plannedSeconds == nil &&
+          rtRec.segments.isEmpty && rtRec.recordedSeconds == 2700 && rtRec.seconds == 2700,
+          "durationOnly round-trips through JSONDecoder without fabricating timestamps")
+
+    // Day/week accounting and timezone switches without double counting
+    check(dOnly.seconds(on: dec08Day, calendar: shCal) == 2700 && dOnly.seconds(on: dec09Morning, calendar: shCal) == 0,
+          "12-08 durationOnly counts on 12-08 only and stays 0 on 12-09")
+    let dec08WeekSummary = FocusSummary(records: backfill.records, period: .week, date: dec08Day, calendar: shCal)
+    check(dec08WeekSummary.seconds == 2700 && dec08WeekSummary.days.filter { $0.seconds > 0 }.count == 1,
+          "weekly summary counts durationOnly once")
+    for tzID in ["UTC", "America/Los_Angeles", "Asia/Tokyo"] {
+        var tzCal = Calendar(identifier: .gregorian)
+        tzCal.timeZone = TimeZone(identifier: tzID)!
+        let tzWeek = FocusSummary(records: backfill.records, period: .week, date: dec08Day, calendar: tzCal)
+        check(tzWeek.seconds == 2700 && tzWeek.days.filter { $0.seconds > 0 }.count == 1,
+              "durationOnly remains pinned to occurredDayKey 2026-12-08 with zero double-counting in \(tzID)")
+    }
+
+    // editRecord updates updatedAt without corrupting createdAt or occurredDayKey
+    let dec09Evening = dec09Morning.addingTimeInterval(3600)
+    try backfill.editRecord(id: dOnly.id, name: "昨晚概率论复盘", tags: ["概率论"], at: dec09Evening)
+    check(backfill.records[0].createdAt == dec09Morning && backfill.records[0].updatedAt == dec09Evening &&
+          backfill.records[0].occurredDayKey == "2026-12-08",
+          "editing record updates updatedAt while keeping createdAt and occurredDayKey intact")
+
+    // Invalid backfill bounds fail cleanly
+    do {
+        _ = try backfill.addDurationOnlyBackfill(name: "坏日期", occurredDayKey: "2026-02-30", timeZoneIdentifier: "Asia/Shanghai", minutes: 20, at: dec09Morning)
+        fatalError("invalid dayKey must throw")
+    } catch BackfillError.invalidDayKey { checks += 1 }
+    do {
+        _ = try backfill.addDurationOnlyBackfill(name: "超长", occurredDayKey: "2026-12-09", timeZoneIdentifier: "Asia/Shanghai", minutes: 601, at: dec09Morning)
+        fatalError("out-of-range duration must throw")
+    } catch BackfillError.invalidDuration { checks += 1 }
+
+    // Exact backfill overlap & midnight split
+    let start11 = shCal.date(from: DateComponents(year: 2026, month: 12, day: 9, hour: 11, minute: 0))!
+    let end1125 = shCal.date(from: DateComponents(year: 2026, month: 12, day: 9, hour: 11, minute: 25))!
+    _ = try backfill.addTimedBackfill(name: "精确段一", startedAt: start11, endedAt: end1125, at: dec09Morning)
+    let start1125 = end1125
+    let end1130 = shCal.date(from: DateComponents(year: 2026, month: 12, day: 9, hour: 11, minute: 30))!
+    let start1124 = shCal.date(from: DateComponents(year: 2026, month: 12, day: 9, hour: 11, minute: 24))!
+    check(backfill.overlappingTimedRecords(start: start1125, end: end1130).isEmpty,
+          "adjacent 11:25-11:30 must not report overlap with 11:00-11:25")
+    let overlaps = backfill.overlappingTimedRecords(start: start1124, end: end1130)
+    check(overlaps.count == 1 && overlaps[0].overlapSeconds == 60,
+          "11:24-11:30 accurately detects 60s overlap with 11:00-11:25")
+    // Cross-midnight timed backfill splits accurately across local day boundary
+    let nightStart = shCal.date(from: DateComponents(year: 2026, month: 12, day: 9, hour: 23, minute: 45))!
+    let nextMorning = shCal.date(from: DateComponents(year: 2026, month: 12, day: 10, hour: 0, minute: 15))!
+    let dec10Day = shCal.date(from: DateComponents(year: 2026, month: 12, day: 10, hour: 9, minute: 0))!
+    let crossRec = try backfill.addTimedBackfill(name: "跨午夜补录", startedAt: nightStart, endedAt: nextMorning, at: nextMorning)
+    check(crossRec.plannedSeconds == nil &&
+          crossRec.seconds(on: dec09Morning, calendar: shCal) == 900 &&
+          crossRec.seconds(on: dec10Day, calendar: shCal) == 900,
+          "timed backfill leaves plannedSeconds nil and splits cross-midnight 15m/15m across days")
+
+    // 3. V1.6 -> V1.7 sessions.pre-v1.7.json BackupGuard (B3)
+    let migDir = FileManager.default.temporaryDirectory.appendingPathComponent("v17-mig-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: migDir, withIntermediateDirectories: true)
+    defer {
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: migDir.path)
+        try? FileManager.default.removeItem(at: migDir)
+    }
+    var v16Obj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(FocusState())) as! [String: Any]
+    v16Obj.removeValue(forKey: "schemaVersion")
+    v16Obj.removeValue(forKey: "localStateRevision")
+    v16Obj.removeValue(forKey: "appliedSnapshotVersions")
+    v16Obj.removeValue(forKey: "appliedRequestLedger")
+    v16Obj.removeValue(forKey: "reflections")
+    v16Obj.removeValue(forKey: "timingMode")
+    v16Obj.removeValue(forKey: "reachedTarget")
+    let v16Bytes = try JSONSerialization.data(withJSONObject: v16Obj)
+    let v16URL = migDir.appendingPathComponent("sessions.json")
+    try v16Bytes.write(to: v16URL)
+    try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: migDir.path)
+    let roV16Store = FocusStore(url: v16URL)
+    let loadedV16 = try roV16Store.load()
+    check(loadedV16.schemaVersion == FocusState.currentSchemaVersion && roV16Store.pendingPreV17Backup,
+          "pre-v1.7 file in read-only directory loads and arms pendingPreV17Backup")
+    var blockedSaveThrew = false
+    do { try roV16Store.save(loadedV16) } catch FocusStoreError.preV17BackupUnavailable { blockedSaveThrew = true }
+    let untouchedV16Bytes = try Data(contentsOf: v16URL)
+    check(blockedSaveThrew && untouchedV16Bytes == v16Bytes,
+          "save refuses to overwrite V1.6 sessions.json until sessions.pre-v1.7.json succeeds")
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: migDir.path)
+    try roV16Store.save(loadedV16)
+    let backupV17Bytes = try Data(contentsOf: roV16Store.preV17BackupURL)
+    let reloadedV17 = try roV16Store.load()
+    check(!roV16Store.pendingPreV17Backup && backupV17Bytes == v16Bytes && reloadedV17.schemaVersion == 2,
+          "once writable, save writes byte-identical sessions.pre-v1.7.json and persists schemaVersion 2")
+
+    // Directory squatting on sessions.pre-v1.7.json refuses overwrite cleanly; modern v2 files never write pre-v1.7 backup
+    let squatDir = FileManager.default.temporaryDirectory.appendingPathComponent("v17-squat-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: squatDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: squatDir) }
+    let squatURL = squatDir.appendingPathComponent("sessions.json")
+    try v16Bytes.write(to: squatURL)
+    let squatStore = FocusStore(url: squatURL)
+    try FileManager.default.createDirectory(at: squatStore.preV17BackupURL, withIntermediateDirectories: true)
+    let loadedSquat = try squatStore.load()
+    var squatThrew = false
+    do { try squatStore.save(loadedSquat) } catch FocusStoreError.preV17BackupUnavailable { squatThrew = true }
+    let untouchedSquatBytes = try Data(contentsOf: squatURL)
+    check(squatThrew && untouchedSquatBytes == v16Bytes,
+          "directory squatting on sessions.pre-v1.7.json refuses overwrite")
+    try FileManager.default.removeItem(at: squatStore.preV17BackupURL)
+    try squatStore.save(loadedSquat)
+    let writtenSquatBackup = try Data(contentsOf: squatStore.preV17BackupURL)
+    check(writtenSquatBackup == v16Bytes,
+          "removing dir obstruction lets pre-v1.7 backup complete")
+
+    let v2OnlyDir = FileManager.default.temporaryDirectory.appendingPathComponent("v17-modern-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: v2OnlyDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: v2OnlyDir) }
+    let v2Store = FocusStore(url: v2OnlyDir.appendingPathComponent("sessions.json"))
+    try v2Store.save(FocusState())
+    _ = try v2Store.load()
+    check(!FileManager.default.fileExists(atPath: v2Store.preV17BackupURL.path) && !v2Store.pendingPreV17Backup,
+          "modern schemaVersion 2 files never create sessions.pre-v1.7.json")
+
+    // 4. Reflections privacy defaults (REQ-E1 + B4)
+    var refState = FocusState()
+    check(refState.addReflection(dayKey: "2026-12-09", takeaway: "   ", at: dec09Morning) == nil,
+          "blank reflection takeaway is rejected")
+    let refID = refState.addReflection(dayKey: "2026-12-09", takeaway: "搞懂了二分查找边界", blocker: "还差递归树", at: dec09Morning)!
+    check(refState.reflections.count == 1 && !refState.reflections[0].shareWithMuse && refState.reflections[0].source == .local,
+          "new reflection defaults to shareWithMuse = false (local-only)")
+    check(refState.setReflectionShared(id: refID, shared: true, at: dec09Evening) &&
+          refState.reflections[0].shareWithMuse && refState.reflections[0].updatedAt == dec09Evening,
+          "explicit opt-in flips shareWithMuse and updates updatedAt")
+
+    // 5. BridgeContract (B1 + B2 + B4 + §6.1 + §7.2)
+    let bridgeNow = dec09Morning
+    let allowedScopes: Set<String> = ["daily_study_plan"]
+
+    // 5a. Forbidden blacklist ops
+    for badOp in BridgeContract.forbiddenOperations {
+        let req = jsonData([
+            "schema_version": 1,
+            "source": "muse",
+            "idempotency_key": "forbid-\(badOp)",
+            "op": badOp,
+            "created_at": isoUTC(bridgeNow)
+        ])
+        if case let .rejected(code, _) = BridgeContract.evaluateIncomingRequest(
+            rawJSONData: req, against: FocusState(), authorizedScopes: allowedScopes, at: bridgeNow
+        ) {
+            check(code == .FORBIDDEN_OPERATION, "forbidden op \(badOp) rejected with FORBIDDEN_OPERATION")
+        } else {
+            fatalError("forbidden op \(badOp) was not rejected")
+        }
+    }
+
+    // 5b. Missing created_at -> INVALID_SCHEMA; >30d or >5m future -> EXPIRED_REQUEST
+    let missingDateReq = jsonData([
+        "schema_version": 1,
+        "source": "muse",
+        "idempotency_key": "no-date-1",
+        "op": "propose_manual_session",
+        "title": "缺日期测试",
+        "occurred_day": "2026-12-09",
+        "time_zone": "Asia/Shanghai",
+        "recorded_minutes": 20,
+        "is_estimated": true
+    ])
+    if case let .rejected(code, _) = BridgeContract.evaluateIncomingRequest(
+        rawJSONData: missingDateReq, against: FocusState(), authorizedScopes: allowedScopes, at: bridgeNow
+    ) {
+        check(code == .INVALID_SCHEMA, "write request missing created_at must be rejected as INVALID_SCHEMA")
+    } else { fatalError("missing created_at must be rejected") }
+
+    let expiredReq = jsonData([
+        "schema_version": 1,
+        "source": "muse",
+        "created_at": isoUTC(bridgeNow.addingTimeInterval(-31 * 24 * 3600)),
+        "idempotency_key": "old-31d",
+        "op": "propose_reflection",
+        "day_key": "2026-12-09",
+        "takeaway": "过期测试"
+    ])
+    if case let .rejected(code, _) = BridgeContract.evaluateIncomingRequest(
+        rawJSONData: expiredReq, against: FocusState(), authorizedScopes: allowedScopes, at: bridgeNow
+    ) {
+        check(code == .EXPIRED_REQUEST, "request older than 30d window rejected as EXPIRED_REQUEST")
+    } else { fatalError("expired request must be rejected") }
+
+    let futureReq = jsonData([
+        "schema_version": 1,
+        "source": "muse",
+        "created_at": isoUTC(bridgeNow.addingTimeInterval(600)),
+        "idempotency_key": "future-10m",
+        "op": "propose_reflection",
+        "day_key": "2026-12-09",
+        "takeaway": "未来时间测试"
+    ])
+    if case let .rejected(code, _) = BridgeContract.evaluateIncomingRequest(
+        rawJSONData: futureReq, against: FocusState(), authorizedScopes: allowedScopes, at: bridgeNow
+    ) {
+        check(code == .EXPIRED_REQUEST, "request >5m in future rejected as EXPIRED_REQUEST")
+    } else { fatalError("future-skew request must be rejected") }
+
+    // 5c. sync_tasks incomplete / empty / unauthorized / applied / crash replay / stale version / local drift
+    var bState = FocusState()
+    let localTodoID = bState.addTodo(title: "本地自建任务（永不导出）", tags: ["个人"], at: bridgeNow)!
+
+    let incompleteReq = jsonData([
+        "schema_version": 1, "source": "muse", "created_at": isoUTC(bridgeNow),
+        "idempotency_key": "inc-1", "op": "sync_tasks", "scope": "daily_study_plan",
+        "snapshot_version": 1, "is_complete_snapshot": false,
+        "tasks": [["external_id": "t1", "title": "高数复习"]]
+    ])
+    if case let .rejected(code, _) = BridgeContract.evaluateIncomingRequest(
+        rawJSONData: incompleteReq, against: bState, authorizedScopes: allowedScopes, at: bridgeNow
+    ) {
+        check(code == .INCOMPLETE_SNAPSHOT, "is_complete_snapshot=false rejected without archiving")
+    } else { fatalError("incomplete snapshot must fail") }
+
+    let emptyTasksReq = jsonData([
+        "schema_version": 1, "source": "muse", "created_at": isoUTC(bridgeNow),
+        "idempotency_key": "empty-1", "op": "sync_tasks", "scope": "daily_study_plan",
+        "snapshot_version": 1, "is_complete_snapshot": true, "tasks": []
+    ])
+    if case let .rejected(code, _) = BridgeContract.evaluateIncomingRequest(
+        rawJSONData: emptyTasksReq, against: bState, authorizedScopes: allowedScopes, at: bridgeNow
+    ) {
+        check(code == .INCOMPLETE_SNAPSHOT, "empty snapshot fails closed as INCOMPLETE_SNAPSHOT")
+    } else { fatalError("empty tasks snapshot must fail") }
+
+    let syncV1Data = jsonData([
+        "schema_version": 1,
+        "source": "muse",
+        "created_at": isoUTC(bridgeNow),
+        "idempotency_key": "sync-v1-key",
+        "op": "sync_tasks",
+        "scope": "daily_study_plan",
+        "snapshot_version": 1,
+        "is_complete_snapshot": true,
+        "tasks": [
+            ["external_id": "ext-math-1", "title": "完成不定积分练习", "tags": ["数学"]],
+            ["external_id": "ext-os-2", "title": "页表实验", "tags": ["OS"]]
+        ]
+    ])
+    guard case let .pendingConfirmation(syncV1Prop) = BridgeContract.evaluateIncomingRequest(
+        rawJSONData: syncV1Data, against: bState, authorizedScopes: allowedScopes, at: bridgeNow
+    ) else { fatalError("valid sync_tasks v1 should produce pendingConfirmation") }
+    check(syncV1Prop.expectedLocalRevision == bState.localStateRevision &&
+          !syncV1Prop.localComputedContentHash.isEmpty &&
+          syncV1Prop.syncDiff?.added.count == 2 &&
+          syncV1Prop.syncDiff?.localUntouchedCount == 1,
+          "sync_tasks v1 proposal binds 6-tuple metadata and leaves local tasks untouched")
+    check(bState.todos.count == 1, "unconfirmed proposal mutates zero todos")
+
+    // Apply sync_tasks v1
+    guard case let .success(syncV1Receipt) = BridgeContract.applyConfirmedProposal(
+        syncV1Prop, to: &bState, at: bridgeNow
+    ) else { fatalError("apply sync_tasks v1 failed") }
+    check(syncV1Receipt.status == "applied" && bState.todos.count == 3 &&
+          bState.appliedSnapshotVersions["muse|daily_study_plan"] == 1 &&
+          bState.appliedRequestLedger["muse|sync-v1-key"]?.localPayloadSHA256 == syncV1Prop.localComputedContentHash &&
+          bState.appliedRequestLedger["muse|sync-v1-key"]?.requestCreatedAt == syncV1Prop.envelope.createdAt,
+          "applied sync_tasks updates snapshot version and stores local SHA256 + requestCreatedAt in ledger")
+
+    // Complete local task and ext-math-1; also start running live timer on ext-os-2 (REQ-B2)
+    bState.toggleTodo(id: localTodoID, at: bridgeNow)
+    let mathTodoID = bState.todos.first { $0.externalID == "ext-math-1" }!.id
+    let osTodoID = bState.todos.first { $0.externalID == "ext-os-2" }!.id
+    bState.toggleTodo(id: mathTodoID, at: bridgeNow)
+    bState.startWork(name: "页表实验", seconds: 1500, todoID: osTodoID, at: bridgeNow)
+
+    // Replay same sync-v1-key (key order shuffled!) -> Step 1 MUST return duplicateIgnored before STALE_SNAPSHOT_VERSION
+    let syncV1Reordered = Data(#"{"tasks":[{"tags":["数学"],"title":"完成不定积分练习","external_id":"ext-math-1"},{"tags":["OS"],"title":"页表实验","external_id":"ext-os-2"}],"is_complete_snapshot":true,"snapshot_version":1,"scope":"daily_study_plan","op":"sync_tasks","idempotency_key":"sync-v1-key","created_at":"\#(isoUTC(bridgeNow))","source":"muse","schema_version":1}"#.utf8)
+    if case let .duplicateIgnored(dupRec) = BridgeContract.evaluateIncomingRequest(
+        rawJSONData: syncV1Reordered, against: bState, authorizedScopes: allowedScopes, at: bridgeNow.addingTimeInterval(60)
+    ) {
+        check(dupRec.status == "duplicate_ignored", "crash-replay with same key and content returns duplicate_ignored prior to stale check")
+    } else { fatalError("replay must return duplicateIgnored") }
+
+    // Different payload under same key -> IDEMPOTENCY_CONFLICT
+    let alteredKeyReq = jsonData([
+        "schema_version": 1, "source": "muse", "created_at": isoUTC(bridgeNow),
+        "idempotency_key": "sync-v1-key", "op": "sync_tasks", "scope": "daily_study_plan",
+        "snapshot_version": 2, "is_complete_snapshot": true,
+        "tasks": [["external_id": "ext-math-1", "title": "篡改版", "tags": ["数学"]]]
+    ])
+    if case let .rejected(code, _) = BridgeContract.evaluateIncomingRequest(
+        rawJSONData: alteredKeyReq, against: bState, authorizedScopes: allowedScopes, at: bridgeNow
+    ) {
+        check(code == .IDEMPOTENCY_CONFLICT, "same key with altered payload raises IDEMPOTENCY_CONFLICT")
+    } else { fatalError("altered payload must raise IDEMPOTENCY_CONFLICT") }
+
+    // New key with old snapshot_version -> STALE_SNAPSHOT_VERSION
+    let staleVerReq = jsonData([
+        "schema_version": 1, "source": "muse", "created_at": isoUTC(bridgeNow),
+        "idempotency_key": "sync-v1-newkey", "op": "sync_tasks", "scope": "daily_study_plan",
+        "snapshot_version": 1, "is_complete_snapshot": true,
+        "tasks": [["external_id": "ext-math-1", "title": "旧版重投"]]
+    ])
+    if case let .rejected(code, _) = BridgeContract.evaluateIncomingRequest(
+        rawJSONData: staleVerReq, against: bState, authorizedScopes: allowedScopes, at: bridgeNow
+    ) {
+        check(code == .STALE_SNAPSHOT_VERSION, "new key with stale snapshot_version rejected")
+    } else { fatalError("stale version must be rejected") }
+
+    // Local-edit drift check (B2 #4): preview v2, edit ext-math-1 locally, then confirm -> PREVIEW_STALE
+    let syncV2Data = jsonData([
+        "schema_version": 1, "source": "muse", "created_at": isoUTC(bridgeNow),
+        "idempotency_key": "sync-v2-key", "op": "sync_tasks", "scope": "daily_study_plan",
+        "snapshot_version": 2, "is_complete_snapshot": true,
+        "tasks": [["external_id": "ext-math-1", "title": "完成不定积分第2版", "tags": ["数学"]]]
+    ])
+    guard case let .pendingConfirmation(syncV2Prop) = BridgeContract.evaluateIncomingRequest(
+        rawJSONData: syncV2Data, against: bState, authorizedScopes: allowedScopes, at: bridgeNow
+    ) else { fatalError("v2 proposal must be created") }
+    bState.renameTodo(id: mathTodoID, title: "用户本地改名后的积分任务")
+    if case let .failure(err) = BridgeContract.applyConfirmedProposal(syncV2Prop, to: &bState, at: bridgeNow) {
+        check(err == .PREVIEW_STALE, "local edit of affected task while preview is open catches drift with PREVIEW_STALE")
+    } else { fatalError("local drift must be caught") }
+
+    // Re-evaluate v2 cleanly, confirm: withdraws ext-os-2 non-destructively (preserving activeTodoID!), preserves math isCompleted & local task!
+    guard case let .pendingConfirmation(syncV2Fresh) = BridgeContract.evaluateIncomingRequest(
+        rawJSONData: syncV2Data, against: bState, authorizedScopes: allowedScopes, at: bridgeNow
+    ), case .success = BridgeContract.applyConfirmedProposal(syncV2Fresh, to: &bState, at: bridgeNow) else {
+        fatalError("fresh v2 confirmation must apply")
+    }
+    let mathAfterV2 = bState.todos.first { $0.id == mathTodoID }!
+    let osAfterV2 = bState.todos.first { $0.id == osTodoID }!
+    check(mathAfterV2.isCompleted && mathAfterV2.completedAt != nil &&
+          osAfterV2.isArchivedBySync && bState.activeTodoID == osTodoID && bState.seriesTodoID == nil &&
+          bState.todos.contains { $0.id == localTodoID },
+          "sync_tasks v2 preserves completed status & local task, archives removed task without breaking running activeTodoID")
+
+    // Complete the live work on osTodoID to verify historical ownership survives archive-by-sync
+    bState.tick(at: bridgeNow.addingTimeInterval(1500))
+    check(bState.records.first?.todoID == osTodoID && bState.records.first?.seconds == 1500,
+          "running session attributes cleanly to archived task")
+
+    // User rejection -> previously_rejected on replay; reflection -> shareWithMuse=false forced
+    let rejBackfillReq = jsonData([
+        "schema_version": 1, "source": "muse", "created_at": isoUTC(bridgeNow),
+        "idempotency_key": "rej-backfill-1", "op": "propose_manual_session",
+        "title": "被用户拒绝的补录", "occurred_day": "2026-12-08",
+        "time_zone": "Asia/Shanghai", "recorded_minutes": 30, "is_estimated": true
+    ])
+    guard case let .pendingConfirmation(rejProp) = BridgeContract.evaluateIncomingRequest(
+        rawJSONData: rejBackfillReq, against: bState, authorizedScopes: allowedScopes, at: bridgeNow
+    ) else { fatalError("reject test proposal failed") }
+    let rejRec = BridgeContract.rejectProposal(rejProp, in: &bState, at: bridgeNow)
+    check(rejRec.status == "rejected_by_user" && bState.records.count == 1, "user rejection records ledger status without adding session")
+    if case let .previouslyRejected(prevRec) = BridgeContract.evaluateIncomingRequest(
+        rawJSONData: rejBackfillReq, against: bState, authorizedScopes: allowedScopes, at: bridgeNow.addingTimeInterval(30)
+    ) {
+        check(prevRec.status == "previously_rejected", "replaying rejected request returns previously_rejected and never re-queues")
+    } else { fatalError("rejected replay must return previouslyRejected") }
+
+    let museRefReq = jsonData([
+        "schema_version": 1, "source": "muse", "created_at": isoUTC(bridgeNow),
+        "idempotency_key": "muse-ref-1", "op": "propose_reflection",
+        "day_key": "2026-12-09", "scope": "daily_study_plan",
+        "todo_external_id": "ext-math-1", "takeaway": "Muse 整理的一句", "mood_tag": "顺畅"
+    ])
+    guard case let .pendingConfirmation(mRefProp) = BridgeContract.evaluateIncomingRequest(
+        rawJSONData: museRefReq, against: bState, authorizedScopes: allowedScopes, at: bridgeNow
+    ), case .success = BridgeContract.applyConfirmedProposal(mRefProp, to: &bState, at: bridgeNow) else {
+        fatalError("muse reflection apply failed")
+    }
+    check(bState.reflections.count == 1 && !bState.reflections[0].shareWithMuse,
+          "confirmed Muse reflection defaults strictly to shareWithMuse=false")
+
+    // Ledger 45d retention pruning retains <=45d (incl. rejected) and prunes >45d
+    let oldEntryTime = bridgeNow.addingTimeInterval(-46 * 24 * 3600)
+    bState.appliedRequestLedger["muse|expired-46d"] = AppliedRequestRecord(
+        localPayloadSHA256: "abc", status: .applied, appliedAt: oldEntryTime, requestCreatedAt: oldEntryTime, targetID: nil
+    )
+    bState.pruneExpiredLedgerEntries(at: bridgeNow)
+    check(bState.appliedRequestLedger["muse|expired-46d"] == nil &&
+          bState.appliedRequestLedger["muse|rej-backfill-1"] != nil,
+          "pruneExpiredLedgerEntries drops >45d entries while keeping <=45d rejected & applied records")
+
+    // 5d. Strict Row-Level & Field-Level Allowlist Export Checks (B4)
+    let summaryDTO = BridgeContract.buildSummaryExport(
+        state: bState, day: dec09Morning, authorizedScopes: allowedScopes, exportedAt: bridgeNow, calendar: shCal
+    )
+    let summaryObj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(summaryDTO)) as! [String: Any]
+    let expectedSummaryKeys: Set<String> = [
+        "schema_version", "exported_at", "freshness_hint", "day_key",
+        "live_seconds", "confirmed_backfill_seconds", "has_estimated_entries",
+        "by_category_seconds", "completed_tasks_count",
+        "authorized_scope_tasks_count", "shared_reflections_count"
+    ]
+    check(Set(summaryObj.keys) == expectedSummaryKeys,
+          "BridgeSummaryExport JSON emits EXACT 11 §5.4 allowlist keys (no authorized_scope / excluded_local_tasks_count)")
+    check(summaryDTO.completed_tasks_count == 1 && summaryDTO.authorized_scope_tasks_count == 2 && summaryDTO.shared_reflections_count == 0,
+          "completed_tasks_count counts ONLY authorized completions (1) and ignores completed local task; shared reflections = 0")
+
+    let tasksDTO = BridgeContract.buildTasksExport(
+        state: bState, authorizedScopes: allowedScopes, exportedAt: bridgeNow, calendar: shCal
+    )
+    let tasksObj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(tasksDTO)) as! [String: Any]
+    let exportedTaskRows = tasksObj["tasks"] as! [[String: Any]]
+    check(exportedTaskRows.count == 2 &&
+          !exportedTaskRows.contains { ($0["title"] as? String) == "本地自建任务（永不导出）" } &&
+          Set(exportedTaskRows[0].keys) == ["id", "external_id", "scope", "title", "tags", "isCompleted", "completedDayKey", "isArchivedBySync"],
+          "tasks.json excludes pure local tasks and emits exact 8 §5.4 keys")
+
+    let sharedRefBefore = BridgeContract.buildSharedReflectionsExport(
+        state: bState, authorizedScopes: allowedScopes, exportedAt: bridgeNow
+    )
+    check(sharedRefBefore.reflections.isEmpty, "reflections_shared.json is empty when shareWithMuse=false")
+    bState.setReflectionShared(id: bState.reflections[0].id, shared: true, at: bridgeNow)
+    let sharedRefAfter = BridgeContract.buildSharedReflectionsExport(
+        state: bState, authorizedScopes: allowedScopes, exportedAt: bridgeNow
+    )
+    let sharedRefObj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(sharedRefAfter)) as! [String: Any]
+    let refRows = sharedRefObj["reflections"] as! [[String: Any]]
+    check(refRows.count == 1 &&
+          Set(refRows[0].keys) == ["id", "day_key", "todo_external_id", "takeaway", "blocker", "mood_tag"],
+          "reflections_shared.json exports shared reflection with exact 6 §5.4 keys")
+
+    let recentDTO = BridgeContract.buildRecentSessionsExport(
+        state: bState, referenceDate: dec09Morning, authorizedScopes: allowedScopes, exportedAt: bridgeNow, calendar: shCal
+    )
+    let recentObj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(recentDTO)) as! [String: Any]
+    let recentRows = recentObj["sessions"] as! [[String: Any]]
+    check(recentRows.count == 1 &&
+          Set(recentRows[0].keys) == ["id", "occurred_day_key", "primary_category", "actual_seconds", "source", "precision", "is_estimated", "todo_external_id"],
+          "recent_sessions.json emits exact 8 §5.4 keys")
+
+    // 5e. Valid FocusStore persistence fixture round-trip (B2 #7)
+    let persistDir = FileManager.default.temporaryDirectory.appendingPathComponent("v17-persist-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: persistDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: persistDir) }
+    let pStore = FocusStore(url: persistDir.appendingPathComponent("sessions.json"))
+    try pStore.save(bState)
+    let reloaded = try pStore.load()
+    check(reloaded.schemaVersion == 2 &&
+          reloaded.localStateRevision == bState.localStateRevision &&
+          reloaded.appliedSnapshotVersions == bState.appliedSnapshotVersions &&
+          reloaded.appliedRequestLedger["muse|sync-v1-key"]?.localPayloadSHA256 == syncV1Prop.localComputedContentHash &&
+          reloaded.appliedRequestLedger["muse|sync-v1-key"]?.requestCreatedAt == syncV1Prop.envelope.createdAt &&
+          reloaded.reflections.count == 1,
+          "FocusStore round-trips schemaVersion, localStateRevision, localPayloadSHA256, requestCreatedAt, and reflections")
+}
+print("PASS: \(checks) total checks including Phase 4.1 V1.7 domain, migration and BridgeContract tests")

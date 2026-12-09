@@ -42,7 +42,7 @@ struct MainWindowView: View {
     private var summary: FocusSummary { history.summary(period: period, date: date) }
     private var filtered: FocusSummary { history.summary(period: period, date: date, category: selectedCategory) }
     private var visibleRecords: [FocusRecord] {
-        let records = historyTab ? history.records.sorted { $0.startedAt > $1.startedAt } : filtered.records
+        let records = historyTab ? history.records.sorted { $0.sortTimestamp > $1.sortTimestamp } : filtered.records
         return records.filter { record in
             (search.isEmpty || record.name.localizedCaseInsensitiveContains(search) || record.tags.contains { $0.localizedCaseInsensitiveContains(search) })
                 && (!historyTab || selectedCategory == nil || record.hasTag(selectedCategory!))
@@ -1050,13 +1050,19 @@ private struct RecordRowView: View {
 
     private var recordTimestamp: some View {
         Group {
-            if historyTab || period != .day {
-                Text(record.startedAt, format: .dateTime.month().day().hour().minute())
+            if let start = record.startedAt, let end = record.endedAt {
+                if historyTab || period != .day {
+                    Text(start, format: .dateTime.month().day().hour().minute())
+                } else {
+                    Text("\(start.formatted(date: .omitted, time: .shortened)) – \(end.formatted(date: .omitted, time: .shortened))")
+                }
             } else {
-                Text("\(record.startedAt.formatted(date: .omitted, time: .shortened)) – \(record.endedAt.formatted(date: .omitted, time: .shortened))")
+                Text("\(record.occurredDayKey ?? "仅时长") · 未指定时段")
             }
         }.font(.system(size: historyTab ? 12 : 11).monospacedDigit()).foregroundColor(Garden.muted)
-            .help("\(record.startedAt.formatted()) — \(record.endedAt.formatted())；暂停不计入专注时长")
+            .help(record.startedAt != nil && record.endedAt != nil
+                  ? "\(record.startedAt!.formatted()) — \(record.endedAt!.formatted())；暂停不计入专注时长"
+                  : "按分钟数补录（无精确起止时段）")
     }
 }
 

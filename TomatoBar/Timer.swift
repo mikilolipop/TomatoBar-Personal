@@ -91,8 +91,15 @@ final class FocusHistory: ObservableObject {
             return (cache.seconds, cache.count)
         }
         let seconds = records.reduce(0) { $0 + $1.seconds(on: day, calendar: calendar) }
+        let targetDayKey = FocusRecord.dayKey(for: day, calendar: calendar)
         let count = records.reduce(0) { total, record in
-            total + ((record.completed && calendar.isDate(record.endedAt, inSameDayAs: day)) ? 1 : 0)
+            let sameDay: Bool
+            if let endedAt = record.endedAt {
+                sameDay = calendar.isDate(endedAt, inSameDayAs: day)
+            } else {
+                sameDay = record.resolvedOccurredDayKey(calendar: calendar) == targetDayKey
+            }
+            return total + ((record.completed && sameDay) ? 1 : 0)
         }
         todayCache = TodayCache(day: day, calendar: calendar, seconds: seconds, count: count)
         todayRecomputeCount += 1

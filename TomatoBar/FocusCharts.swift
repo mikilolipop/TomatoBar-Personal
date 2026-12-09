@@ -396,10 +396,13 @@ struct FocusChart: View {
         }.foregroundColor(Garden.ink)
             .animation(!reduceMotion && animations && activity.visible && !activity.paused ? .easeInOut(duration: 0.25) : nil, value: summary.records.map(\.id))
     }
+    private var dayTimedRecords: [FocusRecord] {
+        summary.records.filter { $0.precision == .timedSegments }
+    }
     private func rows(width: CGFloat) -> [[FocusRecord]] {
         var result: [[FocusRecord]] = [[]]
         var used: CGFloat = 0
-        for record in summary.records {
+        for record in dayTimedRecords {
             let size = tileWidth(record, available: width)
             if used > 0 && used + 8 + size > width { result.append([]); used = 0 }
             result[result.count - 1].append(record)
@@ -415,8 +418,10 @@ struct FocusChart: View {
             let available = max(1, geometry.size.width - 8)
             ScrollView {
                 VStack(alignment: .leading, spacing: 9) {
-                    if summary.records.isEmpty {
-                        Text("还没有足迹。完成一段专注后，它会留在这里。")
+                    if dayTimedRecords.isEmpty {
+                        Text(summary.records.isEmpty
+                             ? "还没有足迹。完成一段专注后，它会留在这里。"
+                             : "当日仅有未指定时段的分钟补录（不绘入小时块）。")
                             .font(.system(size: 13)).foregroundColor(Garden.muted)
                             .frame(maxWidth: .infinity, minHeight: geometry.size.height, alignment: .center)
                     }
