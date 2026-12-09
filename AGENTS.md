@@ -85,6 +85,7 @@ scripts/dev-run.sh  # 一键开发闭环：优雅退出旧实例 → 测试闸�
                     # 「专注记录尚未保存」退出闸门。有未落盘记录时它会中止并保留现场。
                     # 它只从 /tmp 起开发实例，/Applications 正式版不动；SKIP_TESTS=1 跳闸门。
 scripts/test-launch-context.sh # 8 项 AppKit 合成启动事件检查，不访问用户数据
+scripts/test-storage-consistency.sh # 独立子进程竞争/恢复，完全合成记录
 scripts/test-bridge.sh # 先 build.sh，再运行真实 TBTimer 与 UI 编译桥接检查（**以末行 PASS 数为准**）；只使用 QA13 新建临时子目录
 scripts/build.sh    # universal Release（arm64 + x86_64）构建到 /tmp/TomatoBar-personal-build。使用项目自带
                     # Automatic 签名（免费 Personal Team，profile 由 -allowProvisioningUpdates

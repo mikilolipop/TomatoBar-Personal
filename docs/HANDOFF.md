@@ -2,6 +2,11 @@
 
 **易变层** —— 每次会话结束时更新。稳定约定见 [`../AGENTS.md`](../AGENTS.md)，Git 工作流见 [`GIT_WORKFLOW.md`](GIT_WORKFLOW.md)，问题清单见 [`BACKLOG.md`](BACKLOG.md)。
 
+最新交接：2026-12-10，by Dot · **多实例存储阻塞修复（待发布验证）**
+- 以 `fd15b84` 在 `fix/release-storage-consistency` 隔离工作树开发。写入端的快照版本不进入 JSON；锁覆盖版本校验、迁移备份和原子写入，不可删除正在使用的同目录 `sessions.json.lock`。
+- 干净冲突先重读，含未保存修改则先导出单独的 0700 本机恢复目录；无自动合并或无限等待。部署与回滚前先退出所有旧进程。MCP 拒绝的命令不会伪装成执行成功。
+- 原公开版本、正式 App、真实记录和线上插件均不动。开发签名、ad-hoc 验签不代替 Developer ID、正式公证和 Gatekeeper 验收。
+
 最新交接：2026-12-10，by Dot · **审计与本地治理候选（未发布）**
 - 基线 `167e475`，公开 `main` 没有改动。治理候选留在 `fix/governance-20261210`；非发布检查点 `checkpoint/tomatobar-governance-20261210`，不改旧标签或历史。
 - 优先修复未来版本记录保护、存储中重复待办标识、Muse 授权保存事务与柔性计时跨日校时；补充 MCP 门禁、忽略防护、UTF-8 工具说明和官网 Release 版本一致性。
