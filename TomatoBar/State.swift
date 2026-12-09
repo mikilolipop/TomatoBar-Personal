@@ -542,6 +542,7 @@ struct FocusState: Codable {
     /// Tags of the running work, frozen at start and written into its record.
     var activeTags: [String] = []
     private var activeMuseExportExcluded: Bool?
+    private(set) var activeAssistantFocusID: UUID?
     private var activeSessionExcludesMuse: Bool {
         get { activeMuseExportExcluded == true }
         set { activeMuseExportExcluded = newValue ? true : nil }
@@ -571,7 +572,7 @@ struct FocusState: Codable {
              segments, rounds, records, todos, projects, activeTodoID, seriesTodoID, currentTodoID,
              draftTags, activeTags, checkpoint, categoryStyles, restKind,
              schemaVersion, localStateRevision, appliedSnapshotVersions, appliedRequestLedger,
-             reflections, timingMode, reachedTarget
+             reflections, timingMode, reachedTarget, activeAssistantFocusID
         case activeMuseExportExcluded = "activeSessionExcludesMuse"
     }
 
@@ -612,7 +613,8 @@ struct FocusState: Codable {
         activeTags = FocusRecord.normalizedTags(try v.decodeIfPresent([String].self, forKey: .activeTags) ?? [])
         let savedMuseExclusion = try v.decodeIfPresent(Bool.self, forKey: .activeMuseExportExcluded)
         let linkedManualSource = activeTodoID.flatMap { id in todos.first { $0.id == id } }?.source.isManualAssistantOnly
-        activeMuseExportExcluded = savedMuseExclusion == true || linkedManualSource == true ? true : nil
+        activeAssistantFocusID = try v.decodeIfPresent(UUID.self, forKey: .activeAssistantFocusID)
+        activeMuseExportExcluded = savedMuseExclusion == true || linkedManualSource == true || activeAssistantFocusID != nil ? true : nil
         checkpoint = try v.decode(Date.self, forKey: .checkpoint)
         categoryStyles = try v.decodeIfPresent([String: String].self, forKey: .categoryStyles) ?? [:]
         restKind = try v.decodeIfPresent(FocusRestKind.self, forKey: .restKind)
@@ -1047,14 +1049,17 @@ struct FocusState: Codable {
     /// editRecord, so starting with 「学习」 never forks a second 「学习」 category.
     /// `timingMode` defaults to `.fixed` (Decision 1A: gentle is strictly per-session).
     mutating func startWork(name: String, seconds: TimeInterval, todoID: UUID? = nil,
-                            tags: [String]? = nil, timingMode: FocusTimingMode = .fixed, at now: Date) {
+                            tags: [String]? = nil, timingMode: FocusTimingMode = .fixed,
+                            assistantFocusID: UUID? = nil, at now: Date) {
         guard phase == .idle || phase == .restFinished else { return }
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         self.name = trimmedName.isEmpty ? "未命名专注" : trimmedName
         // An explicit task selection wins. Otherwise continuation only follows a still-valid
         // active series or sticky current task when the name is not empty or manually changed.
         let resolvedTodoID: UUID?
-        if let explicitID = todoID {
+        if assistantFocusID != nil {
+            resolvedTodoID = nil
+        } else if let explicitID = todoID {
             resolvedTodoID = validTodo(for: explicitID)?.id
         } else if !trimmedName.isEmpty,
                   let fallback = validTodo(for: phase == .restFinished ? (seriesTodoID ?? currentTodoID) : currentTodoID),
@@ -1071,7 +1076,8 @@ struct FocusState: Codable {
             todoTags = proj.tags
         }
         activeTags = canonicalizedTags(tags ?? todoTags)
-        activeSessionExcludesMuse = todo?.source.isManualAssistantOnly == true
+        activeAssistantFocusID = assistantFocusID
+        activeSessionExcludesMuse = assistantFocusID != nil || todo?.source.isManualAssistantOnly == true
         phase = .work
         self.timingMode = timingMode
         reachedTarget = false
@@ -1082,7 +1088,7 @@ struct FocusState: Codable {
     }
 
     mutating func setActiveTimingMode(_ mode: FocusTimingMode, at now: Date) {
-        guard phase == .work, !reachedTarget else { return }
+        guard phase == .work, !reachedTarget, activeAssistantFocusID == nil else { return }
         timingMode = mode
         if !paused {
             tick(at: now)
@@ -1204,6 +1210,7 @@ struct FocusState: Codable {
         seriesTodoID = nil
         activeTags = []
         activeSessionExcludesMuse = false
+        activeAssistantFocusID = nil
         rounds = 0
     }
 
@@ -1223,6 +1230,7 @@ struct FocusState: Codable {
         seriesTodoID = nil
         activeTags = []
         activeSessionExcludesMuse = false
+        activeAssistantFocusID = nil
         deadline = nil
         segmentStart = nil
         remaining = 0
@@ -1245,7 +1253,7 @@ struct FocusState: Codable {
     private mutating func addRecord(completed: Bool, at now: Date) {
         guard let start = startedAt else { return }
         let projectID = activeTodoID.flatMap { id in todos.first { $0.id == id }?.projectID }
-        records.insert(FocusRecord(id: UUID(), name: name, startedAt: start, endedAt: now,
+        records.insert(FocusRecord(id: activeAssistantFocusID ?? UUID(), name: name, startedAt: start, endedAt: now,
                                    plannedSeconds: planned, completed: completed, segments: segments,
                                    tags: activeTags, todoID: activeTodoID, projectID: projectID,
                                    createdAt: now, source: .liveTimer, precision: .timedSegments,
@@ -1256,6 +1264,7 @@ struct FocusState: Codable {
         activeTodoID = nil
         activeTags = []
         activeSessionExcludesMuse = false
+        activeAssistantFocusID = nil
         localStateRevision += 1
     }
 

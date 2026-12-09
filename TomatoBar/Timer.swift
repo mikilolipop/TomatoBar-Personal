@@ -518,6 +518,47 @@ final class TBTimer: ObservableObject {
                                   todoID: nil, tags: effectiveTags, timingMode: effectiveMode, at: $1) }
         }
     }
+
+    // Atomic save first, so a failed bridge request never leaves a half-started timer.
+    func startAssistantFocus(id: UUID, minutes: Int, label: String) -> ChatGPTFocusOutcome {
+        guard !loadFailed, storageError == nil else { return .storageUnavailable }
+        guard state.phase == .idle, !state.paused else { return .busy }
+        guard (1...120).contains(minutes), ChatGPTFocusWire.clean(label, byteLimit: 240) == label,
+              !state.records.contains(where: { $0.id == id }),
+              !state.reflections.contains(where: { $0.id == id }) else { return .invalid }
+        guard commitAtomicMutation({ state, date in
+            state.startWork(name: label, seconds: Double(minutes * 60), tags: [],
+                            timingMode: .fixed, assistantFocusID: id, at: date)
+        }) == nil else { return .storageUnavailable }
+        gentleTargetBanner = nil
+        syncTicker()
+        updateStatus()
+        return .started
+    }
+
+    func assistantFocusStatus(id: UUID, at date: Date = Date()) -> (ChatGPTFocusOutcome, Int?) {
+        guard !loadFailed, storageError == nil else { return (.storageUnavailable, nil) }
+        if state.phase == .work, state.activeAssistantFocusID == id {
+            return (state.paused ? .paused : .running, Int(ceil(state.timeLeft(at: date))))
+        }
+        guard let record = state.records.first(where: { $0.id == id }) else { return (.outcomeUnavailable, nil) }
+        return (record.completed ? .completed : .endedWithoutCompletion, nil)
+    }
+
+    func recordAssistantProgress(id: UUID, note: String) -> ChatGPTFocusOutcome {
+        guard !loadFailed, storageError == nil else { return .storageUnavailable }
+        guard ChatGPTFocusWire.clean(note, byteLimit: 800) == note else { return .invalid }
+        guard let record = state.records.first(where: { $0.id == id && $0.completed && $0.excludeFromMuseExport }),
+              let finishedAt = record.endedAt else { return .notCompleted }
+        guard !state.reflections.contains(where: { $0.id == id }) else { return .alreadyRecorded }
+        guard commitAtomicMutation({ state, date in
+            guard state.addReflection(id: id, dayKey: FocusRecord.dayKey(for: finishedAt),
+                                      recordID: id, takeaway: note, source: .chatgpt,
+                                      at: date) != nil else { throw RecordEditError.emptyName }
+        }) == nil else { return .storageUnavailable }
+        return .recorded
+    }
+
     func setActiveTimingMode(_ mode: FocusTimingMode) {
         guard storageError == nil, state.phase == .work, !state.reachedTarget else { return }
         change { $0.setActiveTimingMode(mode, at: $1) }

@@ -2,6 +2,7 @@ import Foundation
 import Darwin
 import AppKit
 import Combine
+import CryptoKit
 import SwiftUI
 
 // Compile the real UI/bridge sources, but do not construct TBApp or launch windows.
@@ -2709,4 +2710,148 @@ do {
     }
 
 }
-print("PASS: \(checks) total TBTimer bridge checks including Phase 4.3/4.5 Round 2 closure tests")
+
+// Direct focus control: exercise the authenticated local App entry and the real TBTimer
+// against synthetic stores only. The native clock is never changed for these checks.
+do {
+    let base = Date()
+    let directoryURL = scratch.appendingPathComponent("TomatoBar-ChatGPT-Focus", isDirectory: true)
+    try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: false,
+                                            attributes: [.posixPermissions: 0o700])
+    let focusStore = FocusStore(url: scratch.appendingPathComponent("chatgpt-live/sessions.json"))
+    let localTimer = TBTimer(store: focusStore)
+    localTimer.addTodo("Synthetic current task", tags: ["Private local tag"])
+    let todo = localTimer.state.todos.first!
+    localTimer.selectCurrentTodo(todo.id)
+    let bridge = ChatGPTFocusBridge(timer: localTimer)
+    check(!bridge.enabled && localTimer.state.phase == .idle, "ChatGPT focus starts disabled")
+
+    bridge.activate(directoryURL, at: base, requireSecurityScope: false, schedulePolling: false)
+    guard let folder = ChatGPTFocusDirectory(directoryURL),
+          let pairing = folder.read(ChatGPTFocusWire.pairingFile) else {
+        fatalError("isolated private focus pairing must be available")
+    }
+    let pair = try JSONDecoder().decode(ChatGPTFocusWire.Pairing.self, from: pairing)
+    let key = SymmetricKey(data: pair.key)
+    check(bridge.enabled && pair.key.count == 32, "focus pairing uses a per-lease key")
+
+    func packet(_ id: UUID, _ op: String, minutes: Int? = nil, label: String? = nil,
+                round: UUID? = nil, note: String? = nil, issued: Date = base) throws -> Data {
+        let request = ChatGPTFocusWire.Request(
+            version: ChatGPTFocusWire.version, request_id: id.uuidString.lowercased(),
+            issued_at: ChatGPTFocusWire.epoch(issued), op: op, minutes: minutes, label: label,
+            round_id: round?.uuidString.lowercased(), note: note
+        )
+        return try ChatGPTFocusWire.pack(request, for: .request, key: key)
+    }
+    func deliver(_ id: UUID, _ request: Data, at when: Date = base) throws -> ChatGPTFocusWire.Receipt? {
+        let stem = id.uuidString.lowercased()
+        let receiptName = "receipt-\(stem).json"
+        check(folder.publish(request, as: "request-\(stem).json"), "write synthetic focus request")
+        bridge.poll(at: when)
+        guard let result = folder.read(receiptName) else { return nil }
+        folder.remove(receiptName)
+        guard let body = ChatGPTFocusWire.unpack(result, for: .response, key: key) else {
+            fatalError("focus receipt must authenticate")
+        }
+        return try JSONDecoder().decode(ChatGPTFocusWire.Receipt.self, from: body)
+    }
+
+    let id = UUID()
+    let start = try packet(id, "start_focus", minutes: 1, label: todo.title)
+    let started = try deliver(id, start)
+    let onDisk = try focusStore.load()
+    check(started?.status == .started && started?.remaining_seconds == 60 &&
+          onDisk.phase == .work && onDisk.activeAssistantFocusID == id &&
+          onDisk.activeTodoID == nil && onDisk.currentTodoID == todo.id &&
+          onDisk.planned == 60 && onDisk.activeTags.isEmpty && onDisk.timingMode == .fixed,
+          "started means atomically persisted real timing without attaching or modifying a task")
+
+    let replay = try deliver(id, start)
+    check(replay?.status == .started && localTimer.state.activeAssistantFocusID == id &&
+          localTimer.state.startedAt == onDisk.startedAt,
+          "duplicate delivery returns the same receipt without restarting")
+
+    let second = UUID()
+    let busy = try deliver(second, packet(second, "start_focus", minutes: 1, label: "Second task"))
+    check(busy?.status == .busy && busy?.round_id == nil && busy?.remaining_seconds == nil,
+          "busy current session is preserved and not disclosed in rejection")
+    let query = UUID()
+    let active = try deliver(query, packet(query, "focus_status", round: id))
+    check(active?.status == .running && active?.round_id == id.uuidString.lowercased(),
+          "focus status reads the authorized round")
+
+    let premature = UUID()
+    let refused = try deliver(premature, packet(premature, "record_progress", round: id, note: "Synthetic note"))
+    check(refused?.status == .notCompleted && localTimer.state.reflections.isEmpty,
+          "progress is not recorded before the actual countdown completes")
+
+    localTimer.pause()
+    let pausedID = UUID()
+    let paused = try deliver(pausedID, packet(pausedID, "focus_status", round: id))
+    check(paused?.status == .paused, "status follows the real user-paused timer")
+    localTimer.cancel()
+    let cancelled = UUID()
+    let absent = try deliver(cancelled, packet(cancelled, "focus_status", round: id))
+    check(absent?.status == .outcomeUnavailable && localTimer.state.records.isEmpty &&
+          localTimer.state.todos.first?.isCompleted == false,
+          "cancel leaves no progress or completion to invent")
+
+    let delayed = UUID()
+    let expired = try deliver(delayed, packet(delayed, "start_focus", minutes: 1, label: "Expired",
+                                              issued: base.addingTimeInterval(-20)))
+    check(expired?.status == .expired && localTimer.state.phase == .idle,
+          "stale delivery cannot wake an idle timer")
+    let tooLong = UUID()
+    let invalid = try deliver(tooLong, packet(tooLong, "start_focus", minutes: 121, label: "Too long"))
+    check(invalid?.status == .invalid && localTimer.state.phase == .idle, "focus duration is bounded")
+
+    bridge.poll(at: base.addingTimeInterval(20))
+    let reused = try deliver(id, packet(id, "start_focus", minutes: 1, label: todo.title,
+                                       issued: base.addingTimeInterval(20)), at: base.addingTimeInterval(20))
+    check(reused?.status == .invalid && localTimer.state.phase == .idle,
+          "previous request identifiers cannot start a second round in the same lease")
+
+    let continuing = UUID()
+    let next = try deliver(continuing, packet(continuing, "start_focus", minutes: 1, label: "Continues locally"))
+    check(next?.status == .started, "fresh explicit request starts an idle timer")
+    bridge.disable()
+    check(!bridge.enabled && folder.read(ChatGPTFocusWire.pairingFile) == nil &&
+          localTimer.state.phase == .work && localTimer.state.activeAssistantFocusID == continuing,
+          "revocation removes capability without stopping an existing round")
+    let disabledID = UUID()
+    let disabled = try deliver(disabledID, packet(disabledID, "focus_status", round: continuing))
+    check(disabled == nil, "revoked bridge does not acknowledge old-channel requests")
+    localTimer.cancel()
+}
+
+do {
+    let store = FocusStore(url: scratch.appendingPathComponent("chatgpt-finished/sessions.json"))
+    var seed = FocusState()
+    let focusID = UUID()
+    seed.startWork(name: "Synthetic private focus", seconds: 60, tags: [],
+                   assistantFocusID: focusID, at: now)
+    seed.tick(at: now.addingTimeInterval(60))
+    try store.save(seed)
+    let completed = TBTimer(store: store)
+    check(completed.assistantFocusStatus(id: focusID).0 == .completed &&
+          completed.state.records.first?.seconds == 60 &&
+          completed.state.records.first?.excludeFromMuseExport == true &&
+          completed.state.reflections.isEmpty,
+          "normal Timer state completion saves private countdown, no invented progress")
+    check(completed.recordAssistantProgress(id: focusID, note: "Synthetic stated progress") == .recorded,
+          "a completed round can accept one stated progress note")
+    let disk = try store.load()
+    check(disk.reflections.count == 1 && disk.reflections.first?.source == .chatgpt &&
+          disk.reflections.first?.recordID == focusID && disk.reflections.first?.shareWithMuse == false &&
+          completed.recordAssistantProgress(id: focusID, note: "Another") == .alreadyRecorded,
+          "progress is local, associated with this record and not duplicated")
+    let muse = BridgeContract.buildRecentSessionsExport(state: disk, referenceDate: now,
+        authorizedScopes: ["daily_study_plan"], exportedAt: now)
+    check(muse.sessions.isEmpty, "ChatGPT-started completed countdown is not part of Muse exports")
+    check(completed.deleteRecord(id: focusID) == nil &&
+          completed.assistantFocusStatus(id: focusID).0 == .outcomeUnavailable,
+          "deleted progress history does not become a claim the countdown failed")
+}
+
+print("PASS: \(checks) total TBTimer bridge checks including opt-in ChatGPT focus")

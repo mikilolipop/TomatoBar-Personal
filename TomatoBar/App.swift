@@ -30,6 +30,7 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
     private var statusBarItem: NSStatusItem?
     private var model: TBTimer!
     private(set) var bridgeCoordinator: BridgeCoordinator?
+    private var chatGPTFocusBridge: ChatGPTFocusBridge?
     private let reminder = TBReminder()
     private var launchContext = LaunchContext()
     private(set) var petController: TomyPetController?
@@ -80,6 +81,7 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
         applyAppearanceIfNeeded()
         LaunchAtLogin.migrateIfNeeded()
         model = TBTimer()
+        chatGPTFocusBridge = ChatGPTFocusBridge(timer: model)
         let bridge = BridgeCoordinator(timer: model)
         bridgeCoordinator = bridge
         model.onStateCommitted = { [weak bridge] in
@@ -137,6 +139,7 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
         return .terminateCancel
     }
     func applicationWillTerminate(_ notification: Notification) {
+        chatGPTFocusBridge?.disable()
         petController?.shutdown()
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -162,7 +165,7 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
             window.backgroundColor = Garden.paperNSColor
             window.isReleasedWhenClosed = false
             window.delegate = self
-            let hosting = NSHostingController(rootView: MainWindowView(timer: model, history: model.history, bridge: bridgeCoordinator))
+            let hosting = NSHostingController(rootView: MainWindowView(timer: model, history: model.history, bridge: bridgeCoordinator, chatGPTFocus: chatGPTFocusBridge))
             if #available(macOS 13.0, *) { hosting.sizingOptions = [] }
             window.contentViewController = hosting
             // Assigning contentViewController overwrites contentMinSize with the view

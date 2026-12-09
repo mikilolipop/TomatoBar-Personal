@@ -19,6 +19,7 @@ qa_output/
 sessions.json
 !demo/sessions.json
 sessions.pre-*.json
+TomatoBar-ChatGPT-Focus/
 *.p12
 *.cer
 *.mobileprovision

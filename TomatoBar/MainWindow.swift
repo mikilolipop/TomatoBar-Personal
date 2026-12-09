@@ -10,6 +10,7 @@ struct MainWindowView: View {
     let timer: TBTimer
     @ObservedObject var history: FocusHistory
     var bridge: BridgeCoordinator? = nil
+    var chatGPTFocus: ChatGPTFocusBridge? = nil
     @State private var period = FocusPeriod.day
     @State private var date = Date()
     @State private var selectedCategory: String?
@@ -168,7 +169,7 @@ struct MainWindowView: View {
                         return error
                     }).padding(24).frame(width: 440, height: 430).background(Garden.paper)
             }
-            .sheet(isPresented: $settings) { MainSettings(timer: timer, bridge: bridge) { settings = false } }
+            .sheet(isPresented: $settings) { MainSettings(timer: timer, bridge: bridge, chatGPTFocus: chatGPTFocus) { settings = false } }
             .sheet(isPresented: $expandedTimer) { ExpandedTimer(timer: timer) { expandedTimer = false } }
             .sheet(isPresented: $showingBridgeReview) {
                 if let bridge {
@@ -1634,6 +1635,7 @@ struct ExpandedTimer: View {
 struct MainSettings: View {
     @ObservedObject var timer: TBTimer
     var bridge: BridgeCoordinator? = nil
+    var chatGPTFocus: ChatGPTFocusBridge? = nil
     let close: () -> Void
     @AppStorage("gentleAnimations") private var animations = true
     @AppStorage(AppAppearance.defaultsKey) private var appAppearanceRaw = AppAppearance.system.rawValue
@@ -1717,6 +1719,10 @@ struct MainSettings: View {
                     Toggle("菜单栏显示倒计时", isOn: $timer.showTimerInMenuBar).onChange(of: timer.showTimerInMenuBar) { _ in timer.updateStatus() }
                     LaunchAtLogin.Toggle("登录时启动")
                     KeyboardShortcuts.Recorder("开始 / 暂停 / 继续", name: .startStopTimer)
+                    if let chatGPTFocus {
+                        Divider()
+                        ChatGPTFocusSettings(bridge: chatGPTFocus)
+                    }
                     if let bridge {
                         Divider()
                         BridgeSettingsSection(bridge: bridge, timer: timer)

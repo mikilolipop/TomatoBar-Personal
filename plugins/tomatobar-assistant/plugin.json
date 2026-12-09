@@ -1,16 +1,19 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "tomatobar-assistant",
-  "version": "0.1.0",
-  "description": "Prepare local TomatoBar proposals for manual review. Does not read or modify TomatoBar data.",
+  "version": "0.2.0",
+  "description": "Prepare reviewed proposals and, after explicit local pairing, operate one TomatoBar focus countdown.",
   "license": "MIT",
-  "keywords": ["productivity", "tomatobar"],
+  "keywords": [
+    "productivity",
+    "tomatobar"
+  ],
   "extensions": {
     "com.openai": {
       "interface": {
         "displayName": "TomatoBar Assistant",
-        "shortDescription": "Prepare proposals for manual review in TomatoBar.",
-        "longDescription": "Creates proposal text only. Copy it into TomatoBar and explicitly confirm before any change is made.",
+        "shortDescription": "Prepare proposals or control a paired local focus countdown.",
+        "longDescription": "Proposals still require manual review. On a supported local ChatGPT thread, an explicit TomatoBar pairing allows starting one countdown, reading its status, and recording stated progress. No access to other tasks or history.",
         "category": "Productivity"
       }
     }

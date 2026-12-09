@@ -27,6 +27,7 @@
 		D17000000000000000000011 /* FocusSheets.swift in Sources */ = {isa = PBXBuildFile; fileRef = D17000000000000000000001 /* FocusSheets.swift */; };
 		D17000000000000000000012 /* BridgeCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = D17000000000000000000002 /* BridgeCoordinator.swift */; };
 		D17000000000000000000013 /* BridgeViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = D17000000000000000000003 /* BridgeViews.swift */; };
+		D17000000000000000000014 /* ChatGPTFocusBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = D17000000000000000000004 /* ChatGPTFocusBridge.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -58,6 +59,7 @@
 		D17000000000000000000001 /* FocusSheets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocusSheets.swift; sourceTree = "<group>"; };
 		D17000000000000000000002 /* BridgeCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BridgeCoordinator.swift; sourceTree = "<group>"; };
 		D17000000000000000000003 /* BridgeViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BridgeViews.swift; sourceTree = "<group>"; };
+		D17000000000000000000004 /* ChatGPTFocusBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatGPTFocusBridge.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -100,6 +102,7 @@
 				D17000000000000000000001 /* FocusSheets.swift */,
 				D17000000000000000000002 /* BridgeCoordinator.swift */,
 				D17000000000000000000003 /* BridgeViews.swift */,
+				D17000000000000000000004 /* ChatGPTFocusBridge.swift */,
 				D13000000000000000000000 /* LaunchContext.swift */,
 				D12000000000000000000002 /* FocusCharts.swift */,
 				D12000000000000000000001 /* MainWindow.swift */,
@@ -242,6 +245,7 @@
 				D17000000000000000000011 /* FocusSheets.swift in Sources */,
 				D17000000000000000000012 /* BridgeCoordinator.swift in Sources */,
 				D17000000000000000000013 /* BridgeViews.swift in Sources */,
+				D17000000000000000000014 /* ChatGPTFocusBridge.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

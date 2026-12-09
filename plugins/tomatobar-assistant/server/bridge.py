@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local stdio MCP proposal factory. No file paths, network, or database tools."""
+"""Local stdio MCP proposals and opt-in, narrow ChatGPT focus controls."""
 
 import argparse
 from datetime import date, datetime, timezone
@@ -8,6 +8,10 @@ import re
 import sys
 import uuid
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+# The portable plugin may run directly from a checked-out or read-only package.
+sys.dont_write_bytecode = True
+import focus
 
 
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -53,14 +57,15 @@ TOOLS = {
 }
 
 
-def tool_list():
-    return [{
+def tool_list(provider):
+    proposal_tools = [{
         "name": name, "description": spec["description"],
         "inputSchema": {
             **STRICT_OBJECT, "properties": spec["properties"], "required": spec["required"]
         },
         "annotations": ANNOTATIONS
     } for name, spec in TOOLS.items()]
+    return proposal_tools + (focus.tools() if provider == "chatgpt" else [])
 
 
 def clean_argument(value, schema):
@@ -127,7 +132,7 @@ def tool_error(message):
     return {"content": [{"type": "text", "text": message}], "isError": True}
 
 
-def dispatch(request, provider):
+def dispatch(request, provider, focus_directory=None):
     if not isinstance(request, dict) or request.get("jsonrpc") != "2.0" or not isinstance(request.get("method"), str):
         return error(-32600, "Invalid Request")
     method = request["method"]
@@ -145,24 +150,36 @@ def dispatch(request, provider):
             return error(-32602, "Missing protocolVersion", request_id)
         result = {
             "protocolVersion": offered if offered in VERSIONS else VERSIONS[0],
-            "serverInfo": {"name": "tomatobar-assistant", "version": "0.1.0"},
+            "serverInfo": {"name": "tomatobar-assistant", "version": "0.2.0"},
             "capabilities": {"tools": {}},
-            "instructions": "Return the JSON proposal for review in TomatoBar. Never claim it was applied."
+            "instructions": (
+                "Proposal tools produce JSON only. The opt-in ChatGPT focus tools act on one local countdown. "
+                "Use start only on an explicit request; report success only from a started receipt; "
+                "after an unknown result query its round ID before starting again. "
+                "A completed countdown is not task completion."
+                if provider == "chatgpt" else
+                "Return the JSON proposal for review in TomatoBar. Never claim it was applied."
+            )
         }
     elif method == "ping":
         result = {}
     elif method == "tools/list":
-        result = {"tools": tool_list()}
+        result = {"tools": tool_list(provider)}
     elif method == "tools/call":
         name = params.get("name")
-        if not isinstance(name, str) or name not in TOOLS:
+        if not isinstance(name, str):
             return error(-32602, "Unknown tool", request_id)
         try:
-            envelope = proposal(name, params.get("arguments", {}), provider)
+            if name in TOOLS:
+                payload = proposal(name, params.get("arguments", {}), provider)
+            elif provider == "chatgpt" and name in focus.OPERATIONS:
+                payload = focus.call(name, params.get("arguments", {}), focus_directory)
+            else:
+                return error(-32602, "Unknown tool", request_id)
             # Text output works across all advertised MCP versions.
-            result = {"content": [{"type": "text", "text": json.dumps(envelope, ensure_ascii=False)}]}
+            result = {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}]}
         except (UnicodeError, ValueError, OverflowError):
-            result = tool_error("Invalid proposal arguments. Follow the tool schema and use a valid date and time zone.")
+            result = tool_error("Invalid arguments. Follow the tool schema.")
     else:
         return error(-32601, "Method not found", request_id)
     return {"jsonrpc": "2.0", "id": request_id, "result": result}
@@ -173,10 +190,10 @@ def emit(response):
     sys.stdout.flush()
 
 
-def read_message(line, provider):
+def read_message(line, provider, focus_directory=None):
     try:
         value = json.loads(line.decode("utf-8"), parse_constant=lambda _: None)
-        return dispatch(value, provider)
+        return dispatch(value, provider, focus_directory)
     except (UnicodeError, json.JSONDecodeError, ValueError, RecursionError):
         return error(-32700, "Parse error")
 
@@ -184,7 +201,11 @@ def read_message(line, provider):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--provider", required=True, choices=("chatgpt", "gemini"))
-    provider = parser.parse_args().provider
+    parser.add_argument("--focus-directory", help="Explicit local launch configuration; not a tool argument.")
+    args = parser.parse_args()
+    if args.provider != "chatgpt" and args.focus_directory is not None:
+        parser.error("focus configuration is only available for the ChatGPT provider")
+    provider = args.provider
     stream = sys.stdin.buffer
     while True:
         line = stream.readline(MAX_LINE_BYTES + 1)
@@ -195,7 +216,7 @@ def main():
                 line = stream.readline(MAX_LINE_BYTES + 1)
             emit(error(-32600, "Request too large"))
             continue
-        response = read_message(line, provider)
+        response = read_message(line, provider, args.focus_directory)
         if response is not None:
             try:
                 emit(response)
