@@ -3,9 +3,37 @@ import Foundation
 enum FocusPhase: String, Codable { case idle, work, rest, workFinished, restFinished }
 enum FocusRestKind: String, Codable, Equatable { case short, long }
 enum FocusTimingMode: String, Codable, Equatable, CaseIterable { case fixed, gentle }
-enum FocusRecordSource: String, Codable, Equatable { case liveTimer, manualLocal, museAssistedConfirmed }
+enum FocusRecordSource: String, Codable, Equatable {
+    case liveTimer, manualLocal, museAssistedConfirmed, chatGPTAssistedConfirmed, geminiAssistedConfirmed
+
+    var isManualAssistantOnly: Bool {
+        self == .chatGPTAssistedConfirmed || self == .geminiAssistedConfirmed
+    }
+
+    var backfillLabel: String {
+        switch self {
+        case .liveTimer, .manualLocal: return "补录"
+        case .museAssistedConfirmed: return "Muse补录"
+        case .chatGPTAssistedConfirmed: return "ChatGPT补录"
+        case .geminiAssistedConfirmed: return "Gemini补录"
+        }
+    }
+}
 enum FocusRecordPrecision: String, Codable, Equatable { case timedSegments, durationOnly }
-enum FocusTaskSource: String, Codable, Equatable { case local, muse }
+enum FocusTaskSource: String, Codable, Equatable {
+    case local, muse, chatgpt, gemini
+
+    var isManualAssistantOnly: Bool { self == .chatgpt || self == .gemini }
+
+    var confirmedBackfillSource: FocusRecordSource {
+        switch self {
+        case .local: return .manualLocal
+        case .muse: return .museAssistedConfirmed
+        case .chatgpt: return .chatGPTAssistedConfirmed
+        case .gemini: return .geminiAssistedConfirmed
+        }
+    }
+}
 
 enum AppliedRequestStatus: String, Codable, Equatable {
     case applied
@@ -123,6 +151,10 @@ struct FocusRecord: Codable, Identifiable, Equatable {
     let todoID: UUID?
     /// Optional parent project link. Older records decode with nil.
     let projectID: UUID?
+    /// Sticky so deleting, moving or completing the linked task cannot later
+    /// disclose the original assistant-derived timing/category to Muse.
+    private let museExportExcluded: Bool?
+    var excludeFromMuseExport: Bool { museExportExcluded == true || source.isManualAssistantOnly }
     let source: FocusRecordSource
     let precision: FocusRecordPrecision
     let isEstimated: Bool
@@ -133,7 +165,7 @@ struct FocusRecord: Codable, Identifiable, Equatable {
          completed: Bool, segments: [FocusSegment], tags: [String] = [], todoID: UUID? = nil, projectID: UUID? = nil,
          createdAt: Date? = nil, updatedAt: Date? = nil, recordedSeconds: TimeInterval? = nil,
          source: FocusRecordSource = .liveTimer, precision: FocusRecordPrecision = .timedSegments,
-         isEstimated: Bool = false, occurredDayKey: String? = nil, timeZoneIdentifier: String? = nil) {
+         excludeFromMuseExport: Bool = false, isEstimated: Bool = false, occurredDayKey: String? = nil, timeZoneIdentifier: String? = nil) {
         self.id = id
         self.name = name
         self.createdAt = createdAt
@@ -143,6 +175,7 @@ struct FocusRecord: Codable, Identifiable, Equatable {
         self.todoID = todoID
         self.projectID = projectID
         self.source = source
+        self.museExportExcluded = excludeFromMuseExport ? true : nil
         self.precision = precision
         self.isEstimated = isEstimated
         self.occurredDayKey = occurredDayKey
@@ -167,6 +200,7 @@ struct FocusRecord: Codable, Identifiable, Equatable {
         case id, name, createdAt, updatedAt, startedAt, endedAt, plannedSeconds, recordedSeconds,
              completed, segments, tags, todoID, projectID, source, precision, isEstimated,
              occurredDayKey, timeZoneIdentifier
+        case museExportExcluded = "excludeFromMuseExport"
     }
 
     init(from decoder: Decoder) throws {
@@ -185,6 +219,7 @@ struct FocusRecord: Codable, Identifiable, Equatable {
         todoID = try values.decodeIfPresent(UUID.self, forKey: .todoID)
         projectID = try values.decodeIfPresent(UUID.self, forKey: .projectID)
         source = try values.decodeIfPresent(FocusRecordSource.self, forKey: .source) ?? .liveTimer
+        museExportExcluded = try values.decodeIfPresent(Bool.self, forKey: .museExportExcluded) == true ? true : nil
         precision = try values.decodeIfPresent(FocusRecordPrecision.self, forKey: .precision) ?? .timedSegments
         isEstimated = try values.decodeIfPresent(Bool.self, forKey: .isEstimated) ?? false
         occurredDayKey = try values.decodeIfPresent(String.self, forKey: .occurredDayKey)
@@ -506,6 +541,11 @@ struct FocusState: Codable {
     var draftTags: [String] = []
     /// Tags of the running work, frozen at start and written into its record.
     var activeTags: [String] = []
+    private var activeMuseExportExcluded: Bool?
+    private var activeSessionExcludesMuse: Bool {
+        get { activeMuseExportExcluded == true }
+        set { activeMuseExportExcluded = newValue ? true : nil }
+    }
     var checkpoint = Date.distantPast
     /// Per-category visual overrides, keyed by lowercased category name. Values keep the
     /// original bare-SF-Symbol format and may also carry a colour palette index, so old
@@ -532,6 +572,7 @@ struct FocusState: Codable {
              draftTags, activeTags, checkpoint, categoryStyles, restKind,
              schemaVersion, localStateRevision, appliedSnapshotVersions, appliedRequestLedger,
              reflections, timingMode, reachedTarget
+        case activeMuseExportExcluded = "activeSessionExcludesMuse"
     }
 
     /// Declaring any init suppresses the implicit memberwise one, and every property has
@@ -569,6 +610,9 @@ struct FocusState: Codable {
         currentTodoID = try v.decodeIfPresent(UUID.self, forKey: .currentTodoID)
         draftTags = FocusRecord.normalizedTags(try v.decodeIfPresent([String].self, forKey: .draftTags) ?? [])
         activeTags = FocusRecord.normalizedTags(try v.decodeIfPresent([String].self, forKey: .activeTags) ?? [])
+        let savedMuseExclusion = try v.decodeIfPresent(Bool.self, forKey: .activeMuseExportExcluded)
+        let linkedManualSource = activeTodoID.flatMap { id in todos.first { $0.id == id } }?.source.isManualAssistantOnly
+        activeMuseExportExcluded = savedMuseExclusion == true || linkedManualSource == true ? true : nil
         checkpoint = try v.decode(Date.self, forKey: .checkpoint)
         categoryStyles = try v.decodeIfPresent([String: String].self, forKey: .categoryStyles) ?? [:]
         restKind = try v.decodeIfPresent(FocusRestKind.self, forKey: .restKind)
@@ -1027,6 +1071,7 @@ struct FocusState: Codable {
             todoTags = proj.tags
         }
         activeTags = canonicalizedTags(tags ?? todoTags)
+        activeSessionExcludesMuse = todo?.source.isManualAssistantOnly == true
         phase = .work
         self.timingMode = timingMode
         reachedTarget = false
@@ -1158,6 +1203,7 @@ struct FocusState: Codable {
         activeTodoID = nil
         seriesTodoID = nil
         activeTags = []
+        activeSessionExcludesMuse = false
         rounds = 0
     }
 
@@ -1176,6 +1222,7 @@ struct FocusState: Codable {
         activeTodoID = nil
         seriesTodoID = nil
         activeTags = []
+        activeSessionExcludesMuse = false
         deadline = nil
         segmentStart = nil
         remaining = 0
@@ -1202,11 +1249,13 @@ struct FocusState: Codable {
                                    plannedSeconds: planned, completed: completed, segments: segments,
                                    tags: activeTags, todoID: activeTodoID, projectID: projectID,
                                    createdAt: now, source: .liveTimer, precision: .timedSegments,
+                                   excludeFromMuseExport: activeSessionExcludesMuse,
                                    isEstimated: false, occurredDayKey: nil, timeZoneIdentifier: nil), at: 0)
         startedAt = nil
         segments = []
         activeTodoID = nil
         activeTags = []
+        activeSessionExcludesMuse = false
         localStateRevision += 1
     }
 
@@ -1274,6 +1323,7 @@ struct FocusState: Codable {
             recordedSeconds: TimeInterval(minutes * 60),
             source: source,
             precision: .durationOnly,
+            excludeFromMuseExport: linkedTodo?.source.isManualAssistantOnly == true,
             isEstimated: isEstimated,
             occurredDayKey: occurredDayKey,
             timeZoneIdentifier: timeZoneIdentifier
@@ -1322,6 +1372,7 @@ struct FocusState: Codable {
             recordedSeconds: nil,
             source: source,
             precision: .timedSegments,
+            excludeFromMuseExport: linkedTodo?.source.isManualAssistantOnly == true,
             isEstimated: isEstimated,
             occurredDayKey: nil,
             timeZoneIdentifier: timeZoneIdentifier
@@ -1375,6 +1426,7 @@ struct FocusState: Codable {
         at now: Date
     ) -> Bool {
         guard let idx = reflections.firstIndex(where: { $0.id == id }) else { return false }
+        if shareWithMuse == true && reflections[idx].source.isManualAssistantOnly { return false }
         if let takeaway {
             let trimmed = takeaway.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return false }

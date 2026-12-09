@@ -1046,9 +1046,7 @@ struct TBPopoverView: View {
                                         if record.source == .liveTimer && !record.completed {
                                             Text("提前结束")
                                         } else if record.source != .liveTimer {
-                                            Text(record.source == .museAssistedConfirmed
-                                                 ? (record.isEstimated ? "Muse补录·估计" : "Muse补录")
-                                                 : (record.isEstimated ? "补录·估计" : "补录"))
+                                            Text(record.source.backfillLabel + (record.isEstimated ? "·估计" : ""))
                                         }
                                     }
                                     .font(.system(size: 11))

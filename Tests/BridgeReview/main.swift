@@ -2634,5 +2634,79 @@ do {
         try checkConfirmationBoundary(validAtCommit: true)
     }
 
+
+    // 16. Manual transport is independent of Muse directory and explicit confirmation gates persistence.
+    do {
+        let root = scratch.appendingPathComponent("manual-assistant")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let storeURL = root.appendingPathComponent("sessions.json")
+        let timer = TBTimer(store: FocusStore(url: storeURL))
+        let review = ManualBridgeReview(timer: timer)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func envelope(_ source: String) throws -> String {
+            String(decoding: try jsonBytes([
+                "schema_version": 1, "source": source, "created_at": BridgeContract.formatISO8601UTC(now),
+                "idempotency_key": "sample-manual", "op": "upsert_task", "scope": "daily_study_plan",
+                "external_id": "sample-manual", "title": "Synthetic assistant task"
+            ]), as: UTF8.self)
+        }
+        review.draft = try envelope("chatgpt")
+        review.preview(at: now)
+        guard let first = review.pending else { fatalError("manual transport should stage a preview") }
+        check(timer.state.todos.isEmpty && !FileManager.default.fileExists(atPath: storeURL.path),
+              "manual stage neither modifies business state nor writes disk")
+        review.selectProvider(.gemini)
+        review.confirm(id: first.id, clock: { now })
+        check(timer.state.todos.isEmpty && review.pending == nil && review.draft.isEmpty,
+              "changing the selected provider invalidates the old preview")
+        review.draft = try envelope("gemini")
+        review.preview(at: now)
+        guard let second = review.pending else { fatalError("matching Gemini proposal should stage") }
+        review.draft.append(" ")
+        review.confirm(id: second.id, clock: { now })
+        check(timer.state.todos.isEmpty && review.pending == nil,
+              "editing the draft after preview requires a new confirmation")
+        review.preview(at: now)
+        guard let current = review.pending else { fatalError("fresh preview should stage") }
+        review.confirm(id: current.id, clock: { now })
+        check(timer.state.todos.count == 1 && timer.state.todos.first?.source == .gemini &&
+              FileManager.default.fileExists(atPath: storeURL.path) &&
+              review.receipt?.status == "applied" && review.tasksExport()?.tasks.count == 1,
+              "explicit confirmation commits one row through the normal isolated store")
+        let fields = try JSONSerialization.jsonObject(with: JSONEncoder().encode(review.receipt!)) as! [String: Any]
+        check(fields["target_id"] == nil && fields["local_payload_sha256"] == nil,
+              "manual receipt does not describe internal rows or local fingerprints")
+    }
+
+
+    // 17. A manually addressed provider cannot produce delivery artifacts in the Muse folder.
+    do {
+        let root = scratch.appendingPathComponent("manual-wrong-lane")
+        let sync = root.appendingPathComponent("muse-sync")
+        try FileManager.default.createDirectory(at: sync, withIntermediateDirectories: true)
+        let timer = TBTimer(store: FocusStore(url: root.appendingPathComponent("sessions.json")))
+        let coordinator = BridgeCoordinator(
+            timer: timer, metadataURL: root.appendingPathComponent("bridge-state.json"),
+            testDirectoryOverrideURL: sync
+        )
+        coordinator.configureDirectoryForTesting(sync)
+        coordinator.setBridgeEnabled(true, acknowledgeDisclosure: true)
+        let sampleURL = sync.appendingPathComponent("inbox/wrong-lane.req.json")
+        let sample = try jsonBytes([
+            "schema_version": 1, "source": "chatgpt", "created_at": BridgeContract.formatISO8601UTC(now),
+            "idempotency_key": "sample-foreign-key", "op": "upsert_task", "scope": "daily_study_plan",
+            "external_id": "sample-foreign-task", "title": "Synthetic foreign task"
+        ])
+        try sample.write(to: sampleURL)
+        coordinator.scanInbox(now: now)
+        let original = try Data(contentsOf: sampleURL)
+        let outbox = try FileManager.default.contentsOfDirectory(atPath: sync.appendingPathComponent("outbox").path)
+        let rejected = try FileManager.default.contentsOfDirectory(atPath: sync.appendingPathComponent("rejected").path)
+        check(original == sample && outbox.isEmpty && rejected.isEmpty &&
+              coordinator.pendingProposals.isEmpty && timer.state.appliedRequestLedger.isEmpty &&
+              coordinator.scanError?.contains("其他来源") == true,
+              "wrong-lane proposal creates no Muse receipt, quarantine file, sidecar or ledger entry")
+    }
+
 }
 print("PASS: \(checks) total TBTimer bridge checks including Phase 4.3/4.5 Round 2 closure tests")

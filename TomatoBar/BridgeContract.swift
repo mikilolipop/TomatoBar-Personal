@@ -5,6 +5,7 @@ enum BridgeErrorCode: String, Codable, Equatable, Error {
     case FORBIDDEN_OPERATION
     case UNSUPPORTED_SCHEMA_VERSION
     case INVALID_SCHEMA
+    case SOURCE_MISMATCH
     case EXPIRED_REQUEST
     case IDEMPOTENCY_CONFLICT
     case UNAUTHORIZED_SCOPE
@@ -133,6 +134,64 @@ enum BridgeEvaluationResult: Equatable {
     case rejected(BridgeErrorCode, BridgeReceipt)
 }
 
+/// User-selected attribution for a manually pasted proposal. This is not a
+/// cryptographic assertion that the provider authored those bytes.
+enum ManualBridgeProvider: String, CaseIterable, Identifiable {
+    case chatgpt, gemini
+
+    var id: Self { self }
+    var title: String { self == .chatgpt ? "ChatGPT" : "Gemini" }
+
+    var taskSource: FocusTaskSource { self == .chatgpt ? .chatgpt : .gemini }
+
+    /// The selected channel fixes the attribution; JSON text alone never selects one.
+    static let supportedScopes: Set<String> = ["daily_study_plan"]
+}
+
+enum BridgeInputChannel {
+    case museInbox
+    case manual(ManualBridgeProvider)
+
+    var taskSource: FocusTaskSource {
+        switch self {
+        case .museInbox: return .muse
+        case let .manual(provider): return provider.taskSource
+        }
+    }
+}
+
+struct ManualBridgeTasksExport: Codable, Equatable {
+    let schema_version: Int
+    let source: String
+    let scope: String
+    let tasks: [Task]
+
+    struct Task: Codable, Equatable {
+        let external_id: String
+        let title: String
+        let is_completed: Bool
+        let is_archived: Bool
+    }
+}
+
+struct ManualBridgeReceipt: Codable, Equatable {
+    let schema_version: Int
+    let source: String
+    let request_idempotency_key: String
+    let op: String
+    let status: String
+    let error_code: String?
+
+    init(_ receipt: BridgeReceipt) {
+        schema_version = receipt.schema_version
+        source = receipt.source
+        request_idempotency_key = receipt.request_idempotency_key
+        op = receipt.op
+        status = receipt.status
+        error_code = receipt.error_code
+    }
+}
+
 // MARK: - Strict Field-Allowlist Export DTOs (§5.4 & B4)
 
 struct BridgeSummaryExport: Codable, Equatable {
@@ -256,7 +315,7 @@ enum BridgeContract {
             createdAt.timeIntervalSince(now) <= futureSkewToleranceSeconds
     }
     static let ledgerRetentionSeconds: TimeInterval = 45 * 24 * 3600
-    static let allowedExternalSources: Set<String> = ["muse"]
+    static let maxRequestBytes = 1_048_576
 
     static let forbiddenOperations: Set<String> = [
         "start_timer",
@@ -363,13 +422,6 @@ enum BridgeContract {
         return num.boolValue
     }
 
-    private static func taskSource(for sourceString: String) -> FocusTaskSource {
-        switch sourceString.lowercased() {
-        case "muse": return .muse
-        default: return .muse
-        }
-    }
-
     private static func findTask(
         in state: FocusState,
         taskSource: FocusTaskSource,
@@ -447,9 +499,11 @@ enum BridgeContract {
         against state: FocusState,
         authorizedScopes: Set<String>,
         at now: Date,
-        proposalID: UUID = UUID()
+        proposalID: UUID = UUID(),
+        channel: BridgeInputChannel = .museInbox
     ) -> BridgeEvaluationResult {
-        guard let rawObj = (try? JSONSerialization.jsonObject(with: rawJSONData, options: [])) as? [String: Any] else {
+        guard rawJSONData.count <= maxRequestBytes,
+              let rawObj = (try? JSONSerialization.jsonObject(with: rawJSONData, options: [])) as? [String: Any] else {
             return .rejected(.INVALID_SCHEMA, makeReceipt(
                 idempotencyKey: "", source: "", op: "", status: "rejected",
                 errorCode: .INVALID_SCHEMA, at: now
@@ -457,6 +511,14 @@ enum BridgeContract {
         }
 
         let rawSource = nonEmptyString(rawObj["source"])?.lowercased() ?? ""
+        guard rawSource == channel.taskSource.rawValue else {
+            // Foreign payload metadata must never appear in the Muse folder.
+            let wrongLane = ManualBridgeProvider(rawValue: rawSource) != nil || channel.taskSource.isManualAssistantOnly
+            let code: BridgeErrorCode = wrongLane ? .SOURCE_MISMATCH : .INVALID_SCHEMA
+            return .rejected(code, makeReceipt(
+                idempotencyKey: "", source: "", op: "", status: "rejected", errorCode: code, at: now
+            ))
+        }
         let rawKey = nonEmptyString(rawObj["idempotency_key"]) ?? ""
         let rawOp = nonEmptyString(rawObj["op"]) ?? ""
         let computedSHA = try? canonicalPayloadSHA256(for: rawJSONData)
@@ -483,7 +545,7 @@ enum BridgeContract {
         guard schemaVersion == supportedSchemaVersion else {
             return reject(.UNSUPPORTED_SCHEMA_VERSION)
         }
-        guard allowedExternalSources.contains(rawSource), !rawKey.isEmpty, let op = BridgeOperation(rawValue: rawOp) else {
+        guard !rawKey.isEmpty, let op = BridgeOperation(rawValue: rawOp) else {
             return reject(.INVALID_SCHEMA)
         }
         guard let createdAtRaw = nonEmptyString(rawObj["created_at"]),
@@ -534,7 +596,12 @@ enum BridgeContract {
         }
 
         // Step 2: Operation-specific validation, scope check & snapshot version monotonicity.
-        let resolvedTaskSource = taskSource(for: rawSource)
+        let effectiveScopes: Set<String>
+        switch channel {
+        case .museInbox: effectiveScopes = authorizedScopes
+        case .manual: effectiveScopes = authorizedScopes.intersection(ManualBridgeProvider.supportedScopes)
+        }
+        let resolvedTaskSource = channel.taskSource
         let payload: BridgeRequestPayload
         let proposalScope: String?
         var expectedExternalVersion = 0
@@ -547,7 +614,7 @@ enum BridgeContract {
                   snapshotVersion > 0 else {
                 return reject(.INVALID_SCHEMA)
             }
-            guard authorizedScopes.contains(scope) else {
+            guard effectiveScopes.contains(scope) else {
                 return reject(.UNAUTHORIZED_SCOPE)
             }
             guard let isComplete = boolValueStrict(rawObj["is_complete_snapshot"]),
@@ -629,7 +696,7 @@ enum BridgeContract {
                   let title = nonEmptyString(rawObj["title"]) else {
                 return reject(.INVALID_SCHEMA)
             }
-            guard authorizedScopes.contains(scope) else {
+            guard effectiveScopes.contains(scope) else {
                 return reject(.UNAUTHORIZED_SCOPE)
             }
             let tags = FocusRecord.normalizedTags((rawObj["tags"] as? [String]) ?? [])
@@ -641,7 +708,7 @@ enum BridgeContract {
                   let extID = nonEmptyString(rawObj["external_id"]) else {
                 return reject(.INVALID_SCHEMA)
             }
-            guard authorizedScopes.contains(scope) else {
+            guard effectiveScopes.contains(scope) else {
                 return reject(.UNAUTHORIZED_SCOPE)
             }
             payload = .archiveTask(scope: scope, externalID: extID)
@@ -663,7 +730,7 @@ enum BridgeContract {
             if todoExtID != nil, scope == nil {
                 return reject(.INVALID_SCHEMA)
             }
-            if let scope, !authorizedScopes.contains(scope) {
+            if let scope, !effectiveScopes.contains(scope) {
                 return reject(.UNAUTHORIZED_SCOPE)
             }
             let tags = FocusRecord.normalizedTags((rawObj["tags"] as? [String]) ?? [])
@@ -690,7 +757,7 @@ enum BridgeContract {
             if todoExtID != nil, scope == nil {
                 return reject(.INVALID_SCHEMA)
             }
-            if let scope, !authorizedScopes.contains(scope) {
+            if let scope, !effectiveScopes.contains(scope) {
                 return reject(.UNAUTHORIZED_SCOPE)
             }
             let blocker = nonEmptyString(rawObj["blocker"])
@@ -967,7 +1034,7 @@ enum BridgeContract {
                 minutes: minutes,
                 tags: resolvedTags,
                 todoID: linkedTodoID,
-                source: .museAssistedConfirmed,
+                source: env.taskSource.confirmedBackfillSource,
                 isEstimated: isEstimated,
                 completed: false,
                 at: now
@@ -1062,6 +1129,21 @@ enum BridgeContract {
 
     // MARK: - Row-Level Scope Filter & Field-Level Allowlist Export Builders (§5.4 & B4)
 
+    static func buildManualTasksExport(
+        state: FocusState, provider: ManualBridgeProvider
+    ) -> ManualBridgeTasksExport {
+        let scope = "daily_study_plan"
+        let tasks = state.todos.compactMap { todo -> ManualBridgeTasksExport.Task? in
+            guard todo.source == provider.taskSource, todo.externalScope == scope,
+                  let externalID = todo.externalID else { return nil }
+            return .init(
+                external_id: externalID, title: todo.title,
+                is_completed: todo.isCompleted, is_archived: todo.isArchivedBySync
+            )
+        }
+        return .init(schema_version: supportedSchemaVersion, source: provider.rawValue, scope: scope, tasks: tasks)
+    }
+
     static func isTodoAuthorizedForExport(_ todo: FocusTodo, authorizedScopes: Set<String>) -> Bool {
         guard todo.source == .muse, let scope = todo.externalScope else { return false }
         return authorizedScopes.contains(scope)
@@ -1080,8 +1162,10 @@ enum BridgeContract {
         var confirmedBackfillSeconds = 0
         var hasEstimatedEntries = false
         var categoryBuckets: [String: (display: String, seconds: TimeInterval)] = [:]
+        let otherProviderTaskIDs = Set(state.todos.filter { $0.source.isManualAssistantOnly }.map(\.id))
 
-        for record in state.records {
+        for record in state.records
+        where !record.excludeFromMuseExport && record.todoID.map({ !otherProviderTaskIDs.contains($0) }) != false {
             let secs = record.seconds(on: day, calendar: calendar)
             guard secs > 0 else { continue }
             if record.source == .liveTimer {
@@ -1110,7 +1194,7 @@ enum BridgeContract {
         }.count
 
         let sharedReflectionsCount = state.reflections.filter {
-            $0.shareWithMuse && $0.dayKey == dayKey
+            $0.shareWithMuse && !$0.source.isManualAssistantOnly && $0.dayKey == dayKey
         }.count
 
         return BridgeSummaryExport(
@@ -1172,7 +1256,8 @@ enum BridgeContract {
         let todoByID = Dictionary(uniqueKeysWithValues: state.todos.map { ($0.id, $0) })
         let eligible = state.records
             .compactMap { record -> (sort: Date, item: BridgeRecentSessionExportItem)? in
-                guard record.seconds > 0,
+                guard !record.excludeFromMuseExport, record.seconds > 0,
+                      record.todoID.flatMap({ todoByID[$0] })?.source.isManualAssistantOnly != true,
                       let dayKey = record.resolvedOccurredDayKey(calendar: calendar),
                       dayKey >= startKey, dayKey <= endKey else {
                     return nil
@@ -1215,7 +1300,7 @@ enum BridgeContract {
     ) -> BridgeSharedReflectionsExport {
         let todoByID = Dictionary(uniqueKeysWithValues: state.todos.map { ($0.id, $0) })
         let items = state.reflections
-            .filter(\.shareWithMuse)
+            .filter { $0.shareWithMuse && !$0.source.isManualAssistantOnly }
             .map { reflection in
                 let authorizedExtID: String?
                 if let tid = reflection.todoID,

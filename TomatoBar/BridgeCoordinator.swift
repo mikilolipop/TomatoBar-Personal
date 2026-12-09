@@ -43,6 +43,124 @@ enum BridgeConfirmOutcome: Equatable {
     case missingItem
 }
 
+/// One ephemeral review bound to the explicitly selected source and current draft.
+final class ManualBridgeReview: ObservableObject {
+    let timer: TBTimer
+    @Published private(set) var provider: ManualBridgeProvider = .chatgpt
+    @Published var draft = "" {
+        didSet {
+            if oldValue != draft { clearReview() }
+        }
+    }
+    @Published private(set) var pending: BridgePendingProposal?
+    @Published private(set) var receipt: ManualBridgeReceipt?
+    @Published private(set) var message: String?
+
+    init(timer: TBTimer) {
+        self.timer = timer
+    }
+
+    func selectProvider(_ next: ManualBridgeProvider) {
+        guard next != provider else { return }
+        provider = next
+        draft = ""
+        clearReview()
+    }
+
+    private func clearReview() {
+        pending = nil
+        receipt = nil
+        message = nil
+    }
+
+    func discard() { clearReview() }
+
+    func preview(at now: Date = Date()) {
+        clearReview()
+        guard timer.storageError == nil else {
+            message = "本地存储不可写，未生成预览。"
+            return
+        }
+        guard !draft.isEmpty, draft.utf8.count <= BridgeContract.maxRequestBytes else {
+            message = "请粘贴一条 JSON 提案（不超过 1 MiB）。"
+            return
+        }
+        switch BridgeContract.evaluateIncomingRequest(
+            rawJSONData: Data(draft.utf8), against: timer.state,
+            authorizedScopes: ManualBridgeProvider.supportedScopes, at: now, channel: .manual(provider)
+        ) {
+        case let .pendingConfirmation(proposal):
+            pending = proposal
+        case let .duplicateIgnored(existing), let .previouslyRejected(existing):
+            receipt = ManualBridgeReceipt(existing)
+            message = "这一请求已有处理结果，未重复写入。"
+        case .alreadyQueued:
+            message = "这一请求已在等待，未重复写入。"
+        case let .rejected(code, _):
+            message = "无法生成预览（\(code.rawValue)）。请检查 JSON、有效期及来源是否与上方选择一致。"
+        }
+    }
+
+    func confirm(
+        id: UUID, choices: [String: BridgeConflictChoice] = [:],
+        clock: () -> Date = Date.init
+    ) {
+        guard let proposal = pending, proposal.id == id,
+              proposal.envelope.taskSource == provider.taskSource else { return }
+        // One explicit action consumes this preview, including on failure.
+        pending = nil
+        switch timer.applyConfirmedBridgeProposal(proposal, userChoices: choices, clock: clock) {
+        case let .success(applied):
+            receipt = ManualBridgeReceipt(applied)
+            message = applied.status == "duplicate_ignored"
+                ? "这一请求已有处理结果，未重复写入。"
+                : "已确认并保存。只有你主动复制回执时才会输出。"
+        case .failure(.PREVIEW_STALE):
+            message = "本地内容已变化，未写入。请重新生成预览并确认。"
+        case let .failure(code):
+            message = "未写入（\(code.rawValue)）。请检查后重新生成预览。"
+        }
+    }
+
+    /// Read only the file chosen by the user in the system picker. Always release
+    /// the temporary grant; the draft holds text, not the file or a bookmark.
+    func loadSelectedFile(_ url: URL) {
+        clearReview()
+        draft = ""
+        guard url.isFileURL, url.pathExtension.lowercased() == "json",
+              url.startAccessingSecurityScopedResource() else {
+            message = "无法读取所选的 JSON 文件。"
+            return
+        }
+        defer { url.stopAccessingSecurityScopedResource() }
+
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
+            message = "无法读取所选的普通 JSON 文件。"
+            return
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_size > 0, info.st_size <= Int64(BridgeContract.maxRequestBytes),
+              let bytes = try? handle.read(upToCount: BridgeContract.maxRequestBytes + 1),
+              !bytes.isEmpty, bytes.count <= BridgeContract.maxRequestBytes,
+              let value = String(data: bytes, encoding: .utf8) else {
+            message = "仅接受不超过 1 MiB 的普通 UTF-8 JSON 文件。"
+            return
+        }
+        draft = value
+        message = "已读取所选文件。请生成预览，确认前不会写入。"
+    }
+
+    func tasksExport() -> ManualBridgeTasksExport? {
+        guard timer.storageError == nil else { return nil }
+        return BridgeContract.buildManualTasksExport(state: timer.state, provider: provider)
+    }
+}
+
+
 struct BridgeStopAndClearResult: Equatable {
     let inMemoryStopped: Bool
     let persistedDisabled: Bool
@@ -84,7 +202,7 @@ final class BridgeCoordinator: ObservableObject {
     /// Test-only hook triggered during genuine PREVIEW_STALE refresh before descriptor-pinned re-read.
     var onBeforeStaleRefreshForTesting: (() -> Void)? = nil
 
-    static let maxIncomingRequestBytes = 1_048_576
+    static let maxIncomingRequestBytes = BridgeContract.maxRequestBytes
     static let ownedExportFilenames: [String] = [
         "summary.json",
         "tasks.json",
@@ -1057,6 +1175,13 @@ final class BridgeCoordinator: ObservableObject {
                         continue
 
                     case let .rejected(code, receipt):
+                        if code == .SOURCE_MISMATCH {
+                            // This input is outside Muse's lane. Leave it in place without
+                            // copying payload, filename, key or hash to any delivery output.
+                            let notice = "Muse 收件箱含其他来源的文件。请自行移出，使用「助手提案」导入。"
+                            if !scanErrs.contains(notice) { scanErrs.append(notice) }
+                            continue
+                        }
                         if !receipt.request_idempotency_key.isEmpty {
                             do {
                                 try writeReceipt(receipt, inOutboxFD: outboxFD)
@@ -1562,7 +1687,7 @@ final class BridgeCoordinator: ObservableObject {
             BridgeContract.isTodoAuthorizedForExport($0, authorizedScopes: scopes)
         }.count
         let totalCount = timer.state.todos.count
-        let sharedRefCount = timer.state.reflections.filter(\.shareWithMuse).count
+        let sharedRefCount = timer.state.reflections.filter { $0.shareWithMuse && !$0.source.isManualAssistantOnly }.count
         return (config.authorizedScopes, authorizedCount, max(0, totalCount - authorizedCount), sharedRefCount)
     }
 }

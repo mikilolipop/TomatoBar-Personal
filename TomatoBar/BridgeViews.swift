@@ -1,4 +1,6 @@
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct BridgePendingBanner: View {
     @ObservedObject var bridge: BridgeCoordinator
@@ -94,10 +96,6 @@ struct BridgeProposalReviewSheet: View {
         timer.storageError != nil || !bridge.config.bridgeEnabled || bridge.isMetadataCorrupt
     }
 
-    private func formatTags(_ tags: [String]) -> String {
-        tags.isEmpty ? "无标签" : tags.map { "#\($0)" }.joined(separator: " ")
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
@@ -151,7 +149,7 @@ struct BridgeProposalReviewSheet: View {
         let env = item.proposal.envelope
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text(opTitle(env.op))
+                Text(bridgeOperationTitle(env.op))
                     .font(.system(size: 14, weight: .semibold))
                 Text(item.fileName)
                     .font(.caption2)
@@ -178,7 +176,13 @@ struct BridgeProposalReviewSheet: View {
                     .cornerRadius(4)
             }
 
-            proposalDetails(item)
+            BridgeProposalDetails(
+                proposal: item.proposal,
+                choices: Binding(
+                    get: { perItemChoices[item.id] ?? [:] },
+                    set: { perItemChoices[item.id] = $0 }
+                )
+            )
 
             HStack {
                 Text("sha256: \(String(item.proposal.localComputedContentHash.prefix(12)))… · localRev \(item.proposal.expectedLocalRevision)")
@@ -207,11 +211,20 @@ struct BridgeProposalReviewSheet: View {
         .cornerRadius(Garden.cornerMedium)
     }
 
-    @ViewBuilder
-    private func proposalDetails(_ item: PendingBridgeItem) -> some View {
-        switch item.proposal.envelope.payload {
+}
+
+private struct BridgeProposalDetails: View {
+    let proposal: BridgePendingProposal
+    @Binding var choices: [String: BridgeConflictChoice]
+
+    private func formatTags(_ tags: [String]) -> String {
+        tags.isEmpty ? "无标签" : tags.map { "#\($0)" }.joined(separator: " ")
+    }
+
+    var body: some View {
+        switch proposal.envelope.payload {
         case let .syncTasks(_, version, _, _):
-            if let diff = item.proposal.syncDiff {
+            if let diff = proposal.syncDiff {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("快照版本 v\(version) · 新增 \(diff.added.count) 项 · 变更 \(diff.updated.count) 项 · 非破坏性归档 \(diff.archived.count) 项 · 本机纯本地任务 \(diff.localUntouchedCount) 项原样保留")
                         .font(.caption)
@@ -237,12 +250,8 @@ struct BridgeProposalReviewSheet: View {
                             }
                             Spacer()
                             Picker("", selection: Binding(
-                                get: { perItemChoices[item.id]?[upd.newItem.externalID] ?? .applyIncoming },
-                                set: { choice in
-                                    var map = perItemChoices[item.id] ?? [:]
-                                    map[upd.newItem.externalID] = choice
-                                    perItemChoices[item.id] = map
-                                }
+                                get: { choices[upd.newItem.externalID] ?? .applyIncoming },
+                                set: { choices[upd.newItem.externalID] = $0 }
                             )) {
                                 Text("采用建议").tag(BridgeConflictChoice.applyIncoming)
                                 Text("保留本地").tag(BridgeConflictChoice.keepLocal)
@@ -261,7 +270,7 @@ struct BridgeProposalReviewSheet: View {
             }
 
         case let .upsertTask(_, task):
-            if let existing = item.proposal.affectedFieldSnapshots.first {
+            if let existing = proposal.affectedFieldSnapshots.first {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("↻ 原：\(existing.title) · \(formatTags(existing.tags))")
@@ -277,12 +286,8 @@ struct BridgeProposalReviewSheet: View {
                     }
                     Spacer()
                     Picker("", selection: Binding(
-                        get: { perItemChoices[item.id]?[task.externalID] ?? .applyIncoming },
-                        set: { choice in
-                            var map = perItemChoices[item.id] ?? [:]
-                            map[task.externalID] = choice
-                            perItemChoices[item.id] = map
-                        }
+                        get: { choices[task.externalID] ?? .applyIncoming },
+                        set: { choices[task.externalID] = $0 }
                     )) {
                         Text("采用建议").tag(BridgeConflictChoice.applyIncoming)
                         Text("保留本地").tag(BridgeConflictChoice.keepLocal)
@@ -297,7 +302,7 @@ struct BridgeProposalReviewSheet: View {
             }
 
         case let .archiveTask(_, externalID):
-            if let existing = item.proposal.affectedFieldSnapshots.first {
+            if let existing = proposal.affectedFieldSnapshots.first {
                 Text("非破坏性归档任务「\(existing.title)」(\(externalID))，历史记录保持原样")
                     .font(.caption)
             } else {
@@ -314,7 +319,7 @@ struct BridgeProposalReviewSheet: View {
                         .font(.caption2)
                         .foregroundColor(Garden.muted)
                 }
-                if let linked = item.proposal.affectedFieldSnapshots.first {
+                if let linked = proposal.affectedFieldSnapshots.first {
                     Text("关联任务：\(linked.title)")
                         .font(.caption2)
                         .foregroundColor(Garden.muted)
@@ -332,7 +337,7 @@ struct BridgeProposalReviewSheet: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("笔记「\(takeaway)」(\(dayKey))")
                     .font(.caption.weight(.medium))
-                if let linked = item.proposal.affectedFieldSnapshots.first {
+                if let linked = proposal.affectedFieldSnapshots.first {
                     Text("关联任务：\(linked.title)")
                         .font(.caption2)
                         .foregroundColor(Garden.muted)
@@ -351,21 +356,155 @@ struct BridgeProposalReviewSheet: View {
                         .font(.caption2)
                         .foregroundColor(Garden.muted)
                 }
-                Text("确认后默认存为 🔒 仅本地，不会自动回传给 Muse。")
+                Text("确认后默认存为 🔒 仅本地，不会自动回传给助手。")
                     .font(.caption2)
                     .foregroundColor(Garden.muted)
             }
         }
     }
 
-    private func opTitle(_ op: BridgeOperation) -> String {
-        switch op {
-        case .syncTasks: return "计划任务完整同步"
-        case .upsertTask: return "单条任务更新"
-        case .archiveTask: return "单条任务归档"
-        case .proposeManualSession: return "忘开计时补录提案"
-        case .proposeReflection: return "成果笔记提案"
+}
+
+private func bridgeOperationTitle(_ op: BridgeOperation) -> String {
+    switch op {
+    case .syncTasks: return "计划任务完整同步"
+    case .upsertTask: return "单条任务更新"
+    case .archiveTask: return "单条任务归档"
+    case .proposeManualSession: return "忘开计时补录提案"
+    case .proposeReflection: return "成果笔记提案"
+    }
+}
+
+/// Opt-in manual transport for native chat clients without local MCP support.
+struct ManualAssistantBridgeSheet: View {
+    @StateObject private var review: ManualBridgeReview
+    @State private var showingFilePicker = false
+    @State private var choices: [String: BridgeConflictChoice] = [:]
+    @State private var sharePreview: String?
+    @State private var copiedMessage: String?
+    let onClose: () -> Void
+
+    init(timer: TBTimer, onClose: @escaping () -> Void) {
+        _review = StateObject(wrappedValue: ManualBridgeReview(timer: timer))
+        self.onClose = onClose
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("助手提案 · 手动交接").font(.title2)
+                Spacer()
+                Button("完成", action: onClose).keyboardShortcut(.cancelAction)
+            }
+            Picker("提案来源", selection: Binding(
+                get: { review.provider },
+                set: { next in
+                    review.selectProvider(next)
+                    sharePreview = nil
+                    copiedMessage = nil
+                }
+            )) {
+                ForEach(ManualBridgeProvider.allCases) { provider in
+                    Text(provider.title).tag(provider)
+                }
+            }
+            .pickerStyle(.segmented)
+            Text("从聊天里复制一条 JSON 或选取一个文件，先看预览，再确认。所选来源只是本机归属标签，不证明 JSON 由该服务生成。TomatoBar 不会读取你的聊天或自动发送任何数据。")
+                .font(.caption)
+                .foregroundColor(Garden.muted)
+
+            TextEditor(text: $review.draft)
+                .font(.system(.body, design: .monospaced))
+                .frame(minHeight: 100, maxHeight: 150)
+                .accessibilityLabel("提案 JSON")
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Garden.cardBorder))
+            HStack {
+                Button("复制提案格式") { copy(recipe, message: "已复制格式说明（不含你的数据）。") }
+                Button("选择 JSON 文件…") { showingFilePicker = true }
+                Button("生成预览") { review.preview() }.buttonStyle(.bordered)
+            }
+
+            if let proposal = review.pending {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("\(review.provider.title) · \(bridgeOperationTitle(proposal.envelope.op))")
+                            .font(.headline)
+                        BridgeProposalDetails(proposal: proposal, choices: $choices)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 190)
+                HStack {
+                    Button("放弃预览") { review.discard() }
+                    Spacer()
+                    Button("确认应用") { review.confirm(id: proposal.id, choices: choices) }
+                        .buttonStyle(.borderedProminent)
+                }
+            }
+            if let message = review.message {
+                Text(message).font(.caption).textSelection(.enabled)
+            }
+            if let receipt = review.receipt, let value = encodeJSON(receipt) {
+                Button("复制处理回执") { copy(value, message: "已复制回执（不含本地标识或摘要指纹）。") }
+            }
+
+            Divider()
+            Text("可选分享：只生成此来源的任务标题、外部编号和状态。不包含其他助手、专注记录、标签或笔记。粘贴到聊天会把这些字段发给该服务。")
+                .font(.caption)
+                .foregroundColor(Garden.muted)
+            Button("预览可分享任务") {
+                sharePreview = review.tasksExport().flatMap(encodeJSON)
+                if sharePreview == nil { copiedMessage = "存储不可用，未生成分享预览。" }
+            }
+            if let sharePreview {
+                ScrollView {
+                    Text(sharePreview).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 95)
+                Button("复制这份任务快照") { copy(sharePreview, message: "已复制你预览的这份任务快照。") }
+            }
+            if let copiedMessage { Text(copiedMessage).font(.caption).foregroundColor(Garden.muted) }
         }
+        .padding(22)
+        .frame(width: 590)
+        .background(Garden.paper)
+        .foregroundColor(Garden.ink)
+        .accentColor(Garden.redFill)
+        .fileImporter(isPresented: $showingFilePicker, allowedContentTypes: [.json]) { result in
+            switch result {
+            case let .success(url): review.loadSelectedFile(url)
+            case .failure: copiedMessage = "未能打开所选文件。"
+            }
+        }
+        .onChange(of: review.pending?.id) { _ in
+            choices = [:]
+            sharePreview = nil
+        }
+    }
+
+    private var recipe: String {
+        """
+        请仅输出一个 JSON 对象，不要 Markdown 围栏。使用 schema_version=1、source="\(review.provider.rawValue)"、created_at（当前 UTC ISO 8601，含 Z）、唯一 idempotency_key。任务作用域为 daily_study_plan。
+        - op=upsert_task：scope、external_id、title，可选 tags 字符串数组。
+        - op=archive_task：scope、external_id，仅将本来源任务移出待办。
+        - op=sync_tasks：scope、正整数 snapshot_version、is_complete_snapshot=true、非空 tasks（每项 external_id/title，可选 tags）。只用于你明确要求的完整替换计划。
+        - op=propose_manual_session：title、occurred_day（YYYY-MM-DD）、time_zone（IANA）、recorded_minutes（1 至 600 整数）、is_estimated（布尔）；可选 tags。只有用户给出时长才提议。
+        - op=propose_reflection：day_key（YYYY-MM-DD）、takeaway；可选 blocker、mood_tag。补录/笔记若关联任务，额外提供 scope 和 todo_external_id。
+        只生成提案，不宣称已操作 TomatoBar。不要索要原始记录或私人日志。
+        """
+    }
+
+    private func encodeJSON<T: Encodable>(_ value: T) -> String? {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return (try? encoder.encode(value)).flatMap { String(data: $0, encoding: .utf8) }
+    }
+
+    private func copy(_ value: String, message: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        copiedMessage = pasteboard.setString(value, forType: .string) ? message : "无法写入剪贴板。"
     }
 }
 

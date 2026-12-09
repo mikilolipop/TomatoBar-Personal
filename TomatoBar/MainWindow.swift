@@ -22,6 +22,7 @@ struct MainWindowView: View {
     @State private var settings = false
     @State private var expandedTimer = false
     @State private var showingBridgeReview = false
+    @State private var showingManualAssistantBridge = false
     @State private var showingBackfillSheet = false
     @State private var showingReflectionSheet = false
     @State private var editingReflection: FocusReflection?
@@ -176,6 +177,9 @@ struct MainWindowView: View {
                     }
                 }
             }
+            .sheet(isPresented: $showingManualAssistantBridge) {
+                ManualAssistantBridgeSheet(timer: timer) { showingManualAssistantBridge = false }
+            }
             .sheet(isPresented: $showingBackfillSheet) {
                 ManualBackfillSheet(timer: timer, initialDate: date, initialTodoID: timer.state.currentTodoID) {
                     showingBackfillSheet = false
@@ -328,6 +332,9 @@ struct MainWindowView: View {
                 .foregroundColor(historyTab ? Garden.red : Garden.muted)
             Spacer()
             Text("让专注，慢慢生长").font(.caption).foregroundColor(Garden.muted)
+            Button("助手提案") { showingManualAssistantBridge = true }
+                .font(.caption.weight(.medium))
+                .help("手动导入 ChatGPT 或 Gemini 的提案")
             Button { settings = true } label: { GardenActionIcon(name: "gearshape", pointSize: 18, color: Garden.ink, targetSize: 28) }
                 .padding(.leading, 16).help("设置").accessibilityLabel("设置")
         }.buttonStyle(.plain).padding(.horizontal, 28).frame(height: 58)
@@ -1105,20 +1112,27 @@ struct MainWindowView: View {
                                 .foregroundColor(Garden.muted)
                             }
                             Spacer(minLength: 6)
-                            Button {
-                                _ = timer.setReflectionShared(id: item.id, shared: !item.shareWithMuse)
-                            } label: {
-                                Text(item.shareWithMuse ? "↗ 已共享" : "🔒 仅本地")
-                                    .font(.caption2.weight(.medium))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(item.shareWithMuse ? Garden.red.opacity(0.12) : Garden.chipMutedBackground)
-                                    .foregroundColor(item.shareWithMuse ? Garden.red : Garden.muted)
-                                    .cornerRadius(4)
+                            if item.source.isManualAssistantOnly {
+                                Text("🔒 仅本地")
+                                    .font(.caption2)
+                                    .foregroundColor(Garden.muted)
+                                    .help("手动助手笔记不会进入 Muse 导出")
+                            } else {
+                                Button {
+                                    _ = timer.setReflectionShared(id: item.id, shared: !item.shareWithMuse)
+                                } label: {
+                                    Text(item.shareWithMuse ? "↗ 已共享" : "🔒 仅本地")
+                                        .font(.caption2.weight(.medium))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(item.shareWithMuse ? Garden.red.opacity(0.12) : Garden.chipMutedBackground)
+                                        .foregroundColor(item.shareWithMuse ? Garden.red : Garden.muted)
+                                        .cornerRadius(4)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(history.session.storageError != nil)
+                                .help(item.shareWithMuse ? "当前允许 Muse 读取，点按改回仅本地" : "仅保存在本机，点按允许 Muse 复盘读取")
                             }
-                            .buttonStyle(.plain)
-                            .disabled(history.session.storageError != nil)
-                            .help(item.shareWithMuse ? "当前允许 Muse 读取，点按改回仅本地" : "仅保存在本机，点按允许 Muse 复盘读取")
 
                             Button { editingReflection = item } label: {
                                 GardenActionIcon(name: "pencil", pointSize: 11, color: Garden.muted, targetSize: 20)
@@ -1271,9 +1285,7 @@ private struct RecordRowView: View {
         if record.source == .liveTimer && !record.completed {
             Text("提前结束").font(.caption2).foregroundColor(Garden.muted)
         } else if record.source != .liveTimer {
-            Text(record.source == .museAssistedConfirmed
-                 ? (record.isEstimated ? "Muse补录·估计" : "Muse补录")
-                 : (record.isEstimated ? "补录·估计" : "补录"))
+            Text(record.source.backfillLabel + (record.isEstimated ? "·估计" : ""))
                 .font(.caption2)
                 .foregroundColor(Garden.muted)
         }

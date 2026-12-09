@@ -101,6 +101,7 @@ xattr -dr com.apple.quarantine "/Applications/TomatoBar Personal.app"
 - 领域层（状态机、存储、统计）与 UI 分离，`test.sh` 只编译领域层，秒级完成
 - 默认分支为 **`main`**（个人版主线）；`upstream/main` 保留用于追踪和对比上游基线
 - 提交前 `scripts/test.sh` 必须全绿
+- 开发分支的 ChatGPT/Gemini 接入、数据边界与 MCP 测试见 [助手提案桥接](docs/助手提案桥接.md)。
 - 更多约定见 [`AGENTS.md`](AGENTS.md) 与 [`docs/GIT_WORKFLOW.md`](docs/GIT_WORKFLOW.md)，演进记录见 [`docs/HANDOFF.md`](docs/HANDOFF.md) 与 [`docs/BACKLOG.md`](docs/BACKLOG.md)
 
 ## 与外部工具的集成

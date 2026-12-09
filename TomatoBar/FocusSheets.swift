@@ -395,12 +395,18 @@ struct ReflectionEditorSheet: View {
             }
 
             VStack(alignment: .leading, spacing: 4) {
-                Toggle("允许导出给 Muse 复盘", isOn: $shareWithMuse)
-                    .font(.system(size: 13, weight: .medium))
-                    .disabled(timer.storageError != nil)
-                Text("默认 🔒 仅保存在本机，未勾选时绝不进入 Muse 桥接导出。一旦共享并被读取即进入您的 Meta 云端上下文。")
-                    .font(.caption2)
-                    .foregroundColor(Garden.muted)
+                if existing?.source.isManualAssistantOnly == true {
+                    Text("手动助手提案仅保存在本机，不进入 Muse 导出。")
+                        .font(.caption2)
+                        .foregroundColor(Garden.muted)
+                } else {
+                    Toggle("允许导出给 Muse 复盘", isOn: $shareWithMuse)
+                        .font(.system(size: 13, weight: .medium))
+                        .disabled(timer.storageError != nil)
+                    Text("默认 🔒 仅保存在本机，未勾选时绝不进入 Muse 桥接导出。一旦共享并被读取即进入您的 Meta 云端上下文。")
+                        .font(.caption2)
+                        .foregroundColor(Garden.muted)
+                }
             }
 
             if let errorMessage {
@@ -434,7 +440,7 @@ struct ReflectionEditorSheet: View {
                 takeaway: takeaway,
                 blocker: blocker,
                 moodTag: moodTag,
-                shareWithMuse: shareWithMuse
+                shareWithMuse: existing.source.isManualAssistantOnly ? false : shareWithMuse
             )
         } else {
             error = timer.addReflection(

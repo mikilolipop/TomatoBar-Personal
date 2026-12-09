@@ -2490,4 +2490,119 @@ do {
               "R7 distinct recoverable pre-v1.7 snapshot is preserved untouched and current original is saved under versioned backup name")
     }
 }
+
+// Phase 5: provider-bound manual intake. Existing Muse transport remains its own channel.
+do {
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let scope = "daily_study_plan"
+    var state = FocusState()
+    let when = BridgeContract.formatISO8601UTC(now)
+    func request(_ source: String, _ key: String, _ operation: String, _ fields: [String: Any]) throws -> Data {
+        let header: [String: Any] = [
+            "schema_version": 1, "source": source, "idempotency_key": key,
+            "created_at": when, "op": operation
+        ]
+        return try JSONSerialization.data(withJSONObject: header.merging(fields) { original, _ in original })
+    }
+
+    func stage(_ data: Data, _ channel: BridgeInputChannel) -> BridgeEvaluationResult {
+        BridgeContract.evaluateIncomingRequest(
+            rawJSONData: data, against: state, authorizedScopes: [scope, "unapproved"], at: now, channel: channel
+        )
+    }
+
+    let fields = ["scope": scope, "external_id": "shared-example", "title": "Synthetic task"]
+    let chat = try request("chatgpt", "same-key", "upsert_task", fields)
+    let gem = try request("gemini", "same-key", "upsert_task", fields)
+    let muse = try request("muse", "same-key", "upsert_task", fields)
+    if case .rejected(.SOURCE_MISMATCH, _) = stage(chat, .museInbox),
+       case .rejected(.SOURCE_MISMATCH, _) = stage(muse, .manual(.chatgpt)),
+       case .rejected(.SOURCE_MISMATCH, _) = stage(gem, .manual(.chatgpt)) {
+        check(true, "transport and explicit user selection bind the provider independently of JSON source")
+    } else { fatalError("mismatched source was accepted") }
+    let offScope = try request("gemini", "offscope", "upsert_task", [
+        "scope": "unapproved", "external_id": "other", "title": "Synthetic task"
+    ])
+    if case .rejected(.UNAUTHORIZED_SCOPE, _) = stage(offScope, .manual(.gemini)) {
+        check(true, "manual source cannot use an arbitrary scope even when passed to the evaluator")
+    } else { fatalError("manual request used another scope") }
+    for (data, channel) in [(chat, BridgeInputChannel.manual(.chatgpt)), (gem, .manual(.gemini)), (muse, .museInbox)] {
+        guard case let .pendingConfirmation(pending) = stage(data, channel),
+              case .success = BridgeContract.applyConfirmedProposal(pending, to: &state, at: now) else {
+            fatalError("separate provider tasks should succeed")
+        }
+    }
+    check(state.todos.count == 3 && Set(state.appliedRequestLedger.keys) == ["chatgpt|same-key", "gemini|same-key", "muse|same-key"],
+          "same scope and external ID remain independent in tasks and idempotency by provider")
+    if case let .duplicateIgnored(duplicate) = stage(chat, .manual(.chatgpt)) {
+        check(duplicate.status == "duplicate_ignored", "manual replay of original envelope has no extra mutation")
+    } else { fatalError("manual replay did not deduplicate") }
+
+    let replaceGeminiPlan = try request("gemini", "complete-gemini", "sync_tasks", [
+        "scope": scope, "snapshot_version": 1, "is_complete_snapshot": true,
+        "tasks": [["external_id": "new-example", "title": "Replacement synthetic task"]]
+    ])
+    guard case let .pendingConfirmation(sync) = stage(replaceGeminiPlan, .manual(.gemini)),
+          case .success = BridgeContract.applyConfirmedProposal(sync, to: &state, at: now) else {
+        fatalError("provider-isolated snapshots should succeed")
+    }
+    check(state.todos.first { $0.source == .gemini && $0.externalID == "shared-example" }?.isArchivedBySync == true &&
+          state.todos.filter { $0.source != .gemini }.allSatisfy { !$0.isArchivedBySync },
+          "complete snapshot never archives another provider's rows")
+
+    let day = FocusRecord.dayKey(for: now)
+    let session = try request("chatgpt", "session-key", "propose_manual_session", [
+        "occurred_day": day, "time_zone": TimeZone.current.identifier,
+        "title": "Synthetic session", "recorded_minutes": 10, "is_estimated": false
+    ])
+    let reflection = try request("gemini", "reflection-key", "propose_reflection", [
+        "day_key": day, "takeaway": "Synthetic note"
+    ])
+    for (data, channel) in [(session, BridgeInputChannel.manual(.chatgpt)), (reflection, .manual(.gemini))] {
+        guard case let .pendingConfirmation(pending) = stage(data, channel),
+              case .success = BridgeContract.applyConfirmedProposal(pending, to: &state, at: now) else {
+            fatalError("manual notes and duration-only records should succeed")
+        }
+    }
+    check(state.records.first?.source == .chatGPTAssistedConfirmed &&
+          state.records.first?.startedAt == nil && state.records.first?.seconds == 600,
+          "manual assisted session keeps its origin and uses only explicit duration")
+    check(state.reflections.first?.source == .gemini && state.reflections.first?.shareWithMuse == false,
+          "manual assistant note starts local only")
+    let taskID = state.todos.first { $0.source == .chatgpt }!.id
+    _ = try state.addDurationOnlyBackfill(
+        name: "Synthetic linked backfill", occurredDayKey: day, timeZoneIdentifier: TimeZone.current.identifier,
+        minutes: 6, tags: ["Sample private label"], todoID: taskID, at: now
+    )
+    _ = try state.addTimedBackfill(
+        name: "Synthetic linked timed backfill", startedAt: now.addingTimeInterval(-600), endedAt: now,
+        tags: ["Sample private label"], todoID: taskID, at: now
+    )
+    state.startWork(name: "Synthetic linked live work", seconds: 180, todoID: taskID, at: now)
+    let projectID = state.addProject(name: "Synthetic move target", at: now)!
+    state.relocateTodo(id: taskID, toProject: projectID)
+    state.toggleTodo(id: taskID, at: now)
+    state.toggleTodo(id: taskID, at: now) // Undo completion.
+    state.relocateTodo(id: taskID, toProject: nil)
+    state.deleteTodo(id: taskID) // Even unlinked live work retains its privacy, including after restart.
+    state = try JSONDecoder().decode(FocusState.self, from: JSONEncoder().encode(state))
+    state.stop(at: now.addingTimeInterval(60))
+    check(state.records.count == 4 && state.records.allSatisfy(\.excludeFromMuseExport),
+          "linked backfills and timer work retain export privacy after task move, completion undo, unlink and restart")
+    state.reflections[0].shareWithMuse = true // decoder/old or unusual local edits must still be safe on export.
+    let summary = BridgeContract.buildSummaryExport(state: state, day: now, authorizedScopes: [scope], exportedAt: now)
+    let tasks = BridgeContract.buildTasksExport(state: state, authorizedScopes: [scope], exportedAt: now)
+    let days = BridgeContract.buildRecentSessionsExport(state: state, referenceDate: now, authorizedScopes: [scope], exportedAt: now)
+    let notes = BridgeContract.buildSharedReflectionsExport(state: state, authorizedScopes: [scope], exportedAt: now)
+    check(summary.confirmed_backfill_seconds == 0 && summary.live_seconds == 0 && summary.shared_reflections_count == 0 &&
+          tasks.tasks.count == 1 && days.sessions.isEmpty && notes.reflections.isEmpty,
+          "manual assistant records do not enter legacy Muse exports")
+    let forGemini = BridgeContract.buildManualTasksExport(state: state, provider: .gemini)
+    let dto = try JSONSerialization.jsonObject(with: JSONEncoder().encode(forGemini)) as! [String: Any]
+    let row = (dto["tasks"] as! [[String: Any]]).first!
+    check(forGemini.tasks.count == 2 && Set(dto.keys) == ["schema_version", "source", "scope", "tasks"] &&
+          Set(row.keys) == ["external_id", "title", "is_completed", "is_archived"],
+          "manual task sharing has an explicit provider-scoped field allowlist")
+}
+
 print("PASS: \(checks) total checks including Phase 4.1 V1.7 domain, migration and BridgeContract tests")

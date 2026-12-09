@@ -1,0 +1,18 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "tomatobar-assistant",
+  "version": "0.1.0",
+  "description": "Prepare local TomatoBar proposals for manual review. Does not read or modify TomatoBar data.",
+  "license": "MIT",
+  "keywords": ["productivity", "tomatobar"],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "TomatoBar Assistant",
+        "shortDescription": "Prepare proposals for manual review in TomatoBar.",
+        "longDescription": "Creates proposal text only. Copy it into TomatoBar and explicitly confirm before any change is made.",
+        "category": "Productivity"
+      }
+    }
+  }
+}
