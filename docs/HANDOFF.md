@@ -2,6 +2,11 @@
 
 **易变层** —— 每次会话结束时更新。稳定约定见 [`../AGENTS.md`](../AGENTS.md)，Git 工作流见 [`GIT_WORKFLOW.md`](GIT_WORKFLOW.md)，问题清单见 [`BACKLOG.md`](BACKLOG.md)。
 
+最新交接：2026-12-09，by Dot · **Phase 4 主题分支收口（R1 / R2，仍待独立复审）**
+- R1：收件处置先把对象移入桥接专用暂存目录，再复核身份及类型并处置；中断或不匹配的条目可无覆盖地回到队列，不按原路径删除后来投递的同名文件。真实签名应用、云同步目录边界及 Muse 联动还未验收。
+- R2：确认与拒绝共用有效时间窗；过期预览不会把操作写入业务账本或生成拒绝回执。
+- 本地通过 513 项领域、559 项隔离桥接和 8 项合成启动检查。未动 main、正式应用或真实记录；未发布。R4/R5 的错误提示尾项未纳入本次两项修复。
+
 最后更新：2026-12-07，by Antigravity · **Phase 0.5D V1.6.0（`1.6.0` build `9`）正式发版、官网部署与本机安全安装完成**：
 - **升版与四重门禁（`d1cda64`、`856aff0`）**：将 `TomatoBar.xcodeproj/project.pbxproj` 统一升版为 `1.6.0`（build `9`）；运行全部 4 项验证门禁通过：`sh scripts/test.sh`（`405` PASS）、`sh scripts/build.sh`（universal Release `arm64 + x86_64` clean build + `codesign --verify --deep --strict`）、`TOMATOBAR_BUILD_DIR=/tmp/TomatoBar-personal-build sh scripts/test-bridge.sh`（`482` PASS）、`sh scripts/test-launch-context.sh`（`8` PASS）。
 - **Tag / 远程 CI / GitHub Release（`v1.6.0`）**：推送 `main`（`856aff0`）与带附注标签 `v1.6.0` 后，GitHub Actions CI（run `47741457712`：`v1.6.0` `4m7s` & `main` `2m45s`）全绿通过；制作去除了开发 profile 的 ad-hoc 重签公开包（分别经 unzip 与只读挂载 DMG + 严格验签核验）并发布 [V1.6.0 Release](https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v1.6.0)（latest）：

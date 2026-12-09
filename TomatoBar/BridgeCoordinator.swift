@@ -129,6 +129,7 @@ final class BridgeCoordinator: ObservableObject {
 
     private enum PendingPrecheckOutcome {
         case ok
+        case expired(String)
         case authorizationInvalidated(String)
         case unauthorizedScope(String)
         case fileChanged(String)
@@ -612,25 +613,88 @@ final class BridgeCoordinator: ObservableObject {
         try writeDataAtomicSafely(data, named: fileName, inDirFD: dirFD)
     }
 
+    private func withInboxClaims<T>(
+        in inboxFD: Int32, _ work: (Int32) throws -> T
+    ) throws -> T {
+        // Only TomatoBar disposers use this private directory; the producer writes
+        // to inbox/. Keep the directory locked through staging, checking and disposition.
+        let directory = ".tomatobar-claims"
+        guard mkdirat(inboxFD, directory, 0o700) == 0 || errno == EEXIST else {
+            throw BridgeFileBoundaryError.unsafeDirectoryBoundary(directory)
+        }
+        let fd = openat(inboxFD, directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw BridgeFileBoundaryError.unsafeDirectoryBoundary(directory) }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_uid == geteuid(),
+              (info.st_mode & 0o077) == 0,
+              flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            throw BridgeFileBoundaryError.unsafeDirectoryBoundary(directory)
+        }
+        return try work(fd)
+    }
+
+    private func requeueClaim(_ name: String, from claimsFD: Int32, to inboxFD: Int32, preferred: String) throws {
+        if renameatx_np(claimsFD, name, inboxFD, preferred, UInt32(RENAME_EXCL)) == 0 { return }
+        if errno == EEXIST {
+            let alternative = "recovered-\(UUID().uuidString).req.json"
+            if renameatx_np(claimsFD, name, inboxFD, alternative, UInt32(RENAME_EXCL)) == 0 { return }
+        }
+        // Leave the staged entry intact; the next scan can retry.
+        throw BridgeFileBoundaryError.moveFailed(name)
+    }
+
+    private func withClaimedInboxEntry<T>(
+        named fileName: String,
+        in inboxFD: Int32,
+        _ work: (String, Int32) throws -> T?
+    ) throws -> T? {
+        guard isSafeSingleFileName(fileName), fileName.hasSuffix(".req.json") else {
+            throw BridgeFileBoundaryError.unsafeFileType(fileName)
+        }
+        return try withInboxClaims(in: inboxFD) { claimsFD in
+            let claim = "\(UUID().uuidString).req.json"
+            guard renameatx_np(inboxFD, fileName, claimsFD, claim, UInt32(RENAME_EXCL)) == 0 else {
+                if errno == ENOENT { return nil }
+                throw BridgeFileBoundaryError.moveFailed(fileName)
+            }
+            let result: T?
+            do {
+                result = try work(claim, claimsFD)
+            } catch {
+                let dispositionError = error
+                try requeueClaim(claim, from: claimsFD, to: inboxFD, preferred: fileName)
+                throw dispositionError
+            }
+            if result == nil {
+                try requeueClaim(claim, from: claimsFD, to: inboxFD, preferred: fileName)
+            }
+            return result
+        }
+    }
+
+    private func recoverInboxClaims(in inboxFD: Int32) throws {
+        try withInboxClaims(in: inboxFD) { claimsFD in
+            for claim in try listRequestFilenames(inInboxFD: claimsFD) {
+                guard UUID(uuidString: String(claim.dropLast(".req.json".count))) != nil else { continue }
+                try requeueClaim(claim, from: claimsFD, to: inboxFD, preferred: "recovered-\(claim)")
+            }
+        }
+    }
+
     private func removeVerifiedInboxFile(
         named fileName: String,
         expectedIdentity: BridgeFileIdentity,
         inInboxFD inboxFD: Int32
     ) throws -> Bool {
-        let current = try readValidatedIncomingFile(named: fileName, inInboxFD: inboxFD)
-        guard current.identity == expectedIdentity else {
-            return false
-        }
-        var curStat = stat()
-        guard fstatat(inboxFD, fileName, &curStat, AT_SYMLINK_NOFOLLOW) == 0,
-              curStat.st_dev == expectedIdentity.dev,
-              curStat.st_ino == expectedIdentity.ino else {
-            return false
-        }
-        guard unlinkat(inboxFD, fileName, 0) == 0 else {
-            throw BridgeFileBoundaryError.deleteFailed(fileName)
-        }
-        return true
+        try withClaimedInboxEntry(named: fileName, in: inboxFD) { claim, claimsFD -> Bool? in
+            guard let current = try? readValidatedIncomingFile(named: claim, inInboxFD: claimsFD),
+                  current.identity == expectedIdentity else { return nil }
+            guard unlinkat(claimsFD, claim, 0) == 0 else {
+                throw BridgeFileBoundaryError.deleteFailed(fileName)
+            }
+            return true
+        } ?? false
     }
 
     private func uniqueRejectedName(for fileName: String, inRejectedFD rejectedFD: Int32) -> String {
@@ -653,20 +717,26 @@ final class BridgeCoordinator: ObservableObject {
         named fileName: String,
         errorCode: BridgeErrorCode,
         reason: String,
+        observedEntry: stat?,
         inInboxFD inboxFD: Int32,
         rejectedFD: Int32
     ) throws -> QuarantineMoveResult {
-        guard isSafeSingleFileName(fileName) else {
-            throw BridgeFileBoundaryError.unsafeFileType(fileName)
+        guard let observedEntry else { return .skippedFileChanged }
+        let destination = try withClaimedInboxEntry(named: fileName, in: inboxFD) { claim, claimsFD -> String? in
+            var current = stat()
+            guard fstatat(claimsFD, claim, &current, AT_SYMLINK_NOFOLLOW) == 0,
+                  current.st_dev == observedEntry.st_dev, current.st_ino == observedEntry.st_ino,
+                  (current.st_mode & S_IFMT) != S_IFREG ||
+                    current.st_size < 0 || current.st_size > Int64(Self.maxIncomingRequestBytes) else {
+                return nil
+            }
+            let name = uniqueRejectedName(for: fileName, inRejectedFD: rejectedFD)
+            guard renameatx_np(claimsFD, claim, rejectedFD, name, UInt32(RENAME_EXCL)) == 0 else {
+                throw BridgeFileBoundaryError.moveFailed(fileName)
+            }
+            return name
         }
-        var st = stat()
-        guard fstatat(inboxFD, fileName, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
-            throw BridgeFileBoundaryError.moveFailed(fileName)
-        }
-        let destName = uniqueRejectedName(for: fileName, inRejectedFD: rejectedFD)
-        guard renameat(inboxFD, fileName, rejectedFD, destName) == 0 else {
-            throw BridgeFileBoundaryError.moveFailed(fileName)
-        }
+        guard let destName = destination else { return .skippedFileChanged }
         do {
             let errObj: [String: String] = ["error_code": errorCode.rawValue, "reason": reason]
             let data = try JSONSerialization.data(withJSONObject: errObj, options: [.prettyPrinted, .sortedKeys])
@@ -685,21 +755,16 @@ final class BridgeCoordinator: ObservableObject {
         inInboxFD inboxFD: Int32,
         rejectedFD: Int32
     ) throws -> QuarantineMoveResult {
-        let current = try readValidatedIncomingFile(named: fileName, inInboxFD: inboxFD)
-        guard current.identity == expectedIdentity else {
-            return .skippedFileChanged
+        let destination = try withClaimedInboxEntry(named: fileName, in: inboxFD) { claim, claimsFD -> String? in
+            guard let current = try? readValidatedIncomingFile(named: claim, inInboxFD: claimsFD),
+                  current.identity == expectedIdentity else { return nil }
+            let name = uniqueRejectedName(for: fileName, inRejectedFD: rejectedFD)
+            guard renameatx_np(claimsFD, claim, rejectedFD, name, UInt32(RENAME_EXCL)) == 0 else {
+                throw BridgeFileBoundaryError.moveFailed(fileName)
+            }
+            return name
         }
-        var curStat = stat()
-        guard fstatat(inboxFD, fileName, &curStat, AT_SYMLINK_NOFOLLOW) == 0,
-              curStat.st_dev == expectedIdentity.dev,
-              curStat.st_ino == expectedIdentity.ino else {
-            return .skippedFileChanged
-        }
-
-        let destName = uniqueRejectedName(for: fileName, inRejectedFD: rejectedFD)
-        guard renameat(inboxFD, fileName, rejectedFD, destName) == 0 else {
-            throw BridgeFileBoundaryError.moveFailed(fileName)
-        }
+        guard let destName = destination else { return .skippedFileChanged }
 
         do {
             if let receipt {
@@ -744,13 +809,16 @@ final class BridgeCoordinator: ObservableObject {
 
     // MARK: - Shared Identity & Authorization Precheck (R2)
 
-    private func precheckPendingItem(_ item: PendingBridgeItem) -> PendingPrecheckOutcome {
+    private func precheckPendingItem(_ item: PendingBridgeItem, now: Date) -> PendingPrecheckOutcome {
         guard config.bridgeEnabled, !isMetadataCorrupt else {
             return .authorizationInvalidated("桥接未启用或配置已损坏，待确认提案已作废。")
         }
         let scopes = Set(config.authorizedScopes)
         if let scope = item.proposal.scope, !scopes.contains(scope) {
             return .unauthorizedScope("作用域「\(scope)」已撤销授权，原提案已作废。")
+        }
+        guard BridgeContract.isWithinAcceptanceWindow(createdAt: item.proposal.envelope.createdAt, at: now) else {
+            return .expired("提案已超过有效时间，本次操作未改变记录或发送回执。")
         }
         do {
             return try withAuthorizedDirectory(createSubdirs: false) { handle in
@@ -799,6 +867,8 @@ final class BridgeCoordinator: ObservableObject {
 
                 let inboxURL = URL(fileURLWithPath: handle.canonicalRootPath, isDirectory: true)
                     .appendingPathComponent("inbox", isDirectory: true)
+                // Requeue an interrupted claim before enumerating; never replace a producer's entry.
+                try recoverInboxClaims(in: inboxFD)
                 let entryNames = try listRequestFilenames(inInboxFD: inboxFD)
                 let scopes = Set(config.authorizedScopes)
 
@@ -817,6 +887,9 @@ final class BridgeCoordinator: ObservableObject {
                 var scanErrs: [String] = []
 
                 for fileName in entryNames {
+                    var observedStat = stat()
+                    let observedEntry = fstatat(inboxFD, fileName, &observedStat, AT_SYMLINK_NOFOLLOW) == 0
+                        ? observedStat : nil
                     let validated: ValidatedIncomingFile
                     do {
                         validated = try readValidatedIncomingFile(named: fileName, inInboxFD: inboxFD)
@@ -827,6 +900,7 @@ final class BridgeCoordinator: ObservableObject {
                                 named: fileName,
                                 errorCode: .INVALID_SCHEMA,
                                 reason: "unsafe_non_regular_inbox_entry",
+                                observedEntry: observedEntry,
                                 inInboxFD: inboxFD,
                                 rejectedFD: rejectedFD
                             )
@@ -839,7 +913,7 @@ final class BridgeCoordinator: ObservableObject {
                                 break
                             }
                         } catch {
-                            quarantineErrs.append("无法隔离非普通文件 \(fileName)，文件仍在 inbox/（未读取内容）")
+                            quarantineErrs.append("无法隔离非普通文件 \(fileName)，未读取内容；请重新扫描以恢复待处理文件")
                         }
                         continue
                     } catch BridgeFileBoundaryError.fileTooLarge {
@@ -849,6 +923,7 @@ final class BridgeCoordinator: ObservableObject {
                                 named: fileName,
                                 errorCode: .INVALID_SCHEMA,
                                 reason: "incoming_request_exceeds_1mb_limit",
+                                observedEntry: observedEntry,
                                 inInboxFD: inboxFD,
                                 rejectedFD: rejectedFD
                             )
@@ -861,7 +936,7 @@ final class BridgeCoordinator: ObservableObject {
                                 break
                             }
                         } catch {
-                            quarantineErrs.append("无法隔离超限文件 \(fileName)，文件仍在 inbox/（未读取内容）")
+                            quarantineErrs.append("无法隔离超限文件 \(fileName)，未读取内容；请重新扫描以恢复待处理文件")
                         }
                         continue
                     } catch {
@@ -1029,7 +1104,7 @@ final class BridgeCoordinator: ObservableObject {
             return .missingItem
         }
 
-        switch precheckPendingItem(item) {
+        switch precheckPendingItem(item, now: now) {
         case .ok:
             break
         case let .authorizationInvalidated(msg):
@@ -1040,6 +1115,10 @@ final class BridgeCoordinator: ObservableObject {
             pendingProposals.removeAll { $0.id == id }
             scanError = msg
             return .rejected(.UNAUTHORIZED_SCOPE)
+        case let .expired(msg):
+            pendingProposals.removeAll { $0.id == id }
+            scanError = msg
+            return .rejected(.EXPIRED_REQUEST)
         case let .fileChanged(msg):
             pendingProposals.removeAll { $0.id == id }
             scanError = msg
@@ -1070,7 +1149,7 @@ final class BridgeCoordinator: ObservableObject {
                             fileReplacedNote = "（磁盘已有新版文件，未误删）"
                         }
                     } catch {
-                        quarantineError = "记录已写入且回执已送达 outbox/，但删除 inbox/\(item.fileName) 失败（原文件仍在 inbox/，下次重扫会按幂等跳过）。"
+                        quarantineError = "记录已写入且回执已送达 outbox/，但删除 inbox/\(item.fileName) 失败（下次重扫会恢复未收尾的请求并按幂等处理）。"
                     }
                 }
             } catch {
@@ -1225,14 +1304,14 @@ final class BridgeCoordinator: ObservableObject {
 
         // R2: Reject MUST share the exact same authorization, scope & object-identity precheck as confirm;
         // stale/invalidated previews NEVER mutate appliedRequestLedger or emit outbox receipts.
-        switch precheckPendingItem(item) {
+        switch precheckPendingItem(item, now: now) {
         case .ok:
             break
         case let .authorizationInvalidated(msg):
             pendingProposals = []
             scanError = msg
             return false
-        case let .unauthorizedScope(msg), let .fileChanged(msg):
+        case let .unauthorizedScope(msg), let .expired(msg), let .fileChanged(msg):
             pendingProposals.removeAll { $0.id == id }
             scanError = msg
             return false
@@ -1240,7 +1319,11 @@ final class BridgeCoordinator: ObservableObject {
 
         let res = timer.rejectBridgeProposal(item.proposal)
         guard case let .success(receipt) = res else {
-            scanError = "无法拒绝提案：请求已被终结（已应用或已拒绝）或存储不可用。"
+            if case .failure(.EXPIRED_REQUEST) = res {
+                scanError = "提案已超过有效时间，本次操作未改变记录或发送回执。"
+            } else {
+                scanError = "无法拒绝提案：请求已被终结（已应用或已拒绝）或存储不可用。"
+            }
             pendingProposals.removeAll { $0.id == id }
             return false
         }

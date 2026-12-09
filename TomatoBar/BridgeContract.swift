@@ -250,6 +250,11 @@ enum BridgeContract {
     static let supportedSchemaVersion = 1
     static let acceptanceWindowSeconds: TimeInterval = 30 * 24 * 3600
     static let futureSkewToleranceSeconds: TimeInterval = 5 * 60
+
+    static func isWithinAcceptanceWindow(createdAt: Date, at now: Date) -> Bool {
+        now.timeIntervalSince(createdAt) <= acceptanceWindowSeconds &&
+            createdAt.timeIntervalSince(now) <= futureSkewToleranceSeconds
+    }
     static let ledgerRetentionSeconds: TimeInterval = 45 * 24 * 3600
     static let allowedExternalSources: Set<String> = ["muse"]
 
@@ -487,8 +492,7 @@ enum BridgeContract {
         }
 
         // Acceptance window check (§5.1 / §5.2 Step 1): strictly enforce 30d window and 5m clock skew tolerance.
-        if now.timeIntervalSince(createdAt) > acceptanceWindowSeconds ||
-            createdAt.timeIntervalSince(now) > futureSkewToleranceSeconds {
+        if !isWithinAcceptanceWindow(createdAt: createdAt, at: now) {
             return reject(.EXPIRED_REQUEST)
         }
 
@@ -811,8 +815,7 @@ enum BridgeContract {
         at now: Date
     ) -> Result<BridgeReceipt, BridgeErrorCode> {
         let env = proposal.envelope
-        if now.timeIntervalSince(env.createdAt) > acceptanceWindowSeconds ||
-            env.createdAt.timeIntervalSince(now) > futureSkewToleranceSeconds {
+        if !isWithinAcceptanceWindow(createdAt: env.createdAt, at: now) {
             return .failure(.EXPIRED_REQUEST)
         }
 
@@ -1029,6 +1032,9 @@ enum BridgeContract {
         at now: Date
     ) -> Result<BridgeReceipt, BridgeErrorCode> {
         let env = proposal.envelope
+        guard isWithinAcceptanceWindow(createdAt: env.createdAt, at: now) else {
+            return .failure(.EXPIRED_REQUEST)
+        }
         let ledgerKey = "\(env.source)|\(env.idempotencyKey)"
         if let existing = state.appliedRequestLedger[ledgerKey] {
             if existing.status == .applied || existing.status == .rejectedByUser {

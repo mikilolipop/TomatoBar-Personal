@@ -2386,6 +2386,29 @@ do {
               coord.pendingProposals.isEmpty &&
               r2DiskBytesAfterReject == r2BytesV3,
               "R2 stale reject refuses without writing ledger or outbox receipt and preserves newer v3 file on disk")
+        coord.scanInbox(now: bridgeNow)
+        guard let expiringID = coord.pendingProposals.first?.id else { fatalError("v3 should queue before aging") }
+        let lastValid = bridgeNow.addingTimeInterval(BridgeContract.acceptanceWindowSeconds)
+        let expiredReject = coord.rejectPendingItem(id: expiringID, now: lastValid.addingTimeInterval(1))
+        let diskAfterExpiry = try Data(contentsOf: r2Req)
+        let receiptsAfterExpiry = Set(try FileManager.default.contentsOfDirectory(
+            at: outboxDir, includingPropertiesForKeys: nil).map(\.lastPathComponent))
+        check(!expiredReject &&
+              p43Timer.state.appliedRequestLedger["muse|r2-auth-3"] == nil &&
+              receiptsAfterExpiry == outboxBeforeR2Reject &&
+              diskAfterExpiry == r2BytesV3,
+              "R2 aged preview leaves ledger, receipts and inbox unchanged")
+
+        // Simulate a stopped process with an ordinary request in the private claims directory.
+        // Startup scan should resume it once, then rejection should finish the requeued work.
+        let claimDirectory = r2Req.deletingLastPathComponent().appendingPathComponent(".tomatobar-claims")
+        let interruptedClaim = claimDirectory.appendingPathComponent("\(UUID().uuidString).req.json")
+        try FileManager.default.moveItem(at: r2Req, to: interruptedClaim)
+        coord.scanInbox(now: bridgeNow)
+        check(coord.pendingProposals.count == 1 &&
+              !FileManager.default.fileExists(atPath: interruptedClaim.path),
+              "R1 startup scan requeues an interrupted claim without losing the request")
+
         // Verify genuine unmodified reject on v3 still works
         coord.scanInbox(now: bridgeNow)
         if let v3ID = coord.pendingProposals.first?.id {

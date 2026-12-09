@@ -2096,6 +2096,18 @@ do {
     guard case let .pendingConfirmation(rejProp) = BridgeContract.evaluateIncomingRequest(
         rawJSONData: rejBackfillReq, against: bState, authorizedScopes: allowedScopes, at: bridgeNow
     ) else { fatalError("reject test proposal failed") }
+    let ledgerBeforeExpiredRejection = bState.appliedRequestLedger
+    let revisionBeforeExpiredRejection = bState.localStateRevision
+    for now in [
+        bridgeNow.addingTimeInterval(BridgeContract.acceptanceWindowSeconds + 1),
+        bridgeNow.addingTimeInterval(-BridgeContract.futureSkewToleranceSeconds - 1)
+    ] {
+        if case .failure(.EXPIRED_REQUEST) = BridgeContract.rejectProposal(rejProp, in: &bState, at: now) {
+            check(bState.appliedRequestLedger == ledgerBeforeExpiredRejection &&
+                  bState.localStateRevision == revisionBeforeExpiredRejection,
+                  "a request outside its acceptance window cannot record a rejection")
+        } else { fatalError("rejection must use the same time window as confirmation") }
+    }
     guard case let .success(rejRec) = BridgeContract.rejectProposal(rejProp, in: &bState, at: bridgeNow) else {
         fatalError("user rejection should succeed on non-finalized proposal")
     }
