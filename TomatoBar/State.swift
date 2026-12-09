@@ -413,13 +413,11 @@ struct FocusTodo: Codable, Identifiable, Equatable {
     var externalID: String?
     var isArchivedBySync: Bool
     var archivedBySyncAt: Date?
-    var authorizedForBridgeExport: Bool?
 
     init(id: UUID = UUID(), title: String, isCompleted: Bool = false,
          createdAt: Date, completedAt: Date? = nil, tags: [String] = [], projectID: UUID? = nil,
          source: FocusTaskSource = .local, externalScope: String? = nil, externalID: String? = nil,
-         isArchivedBySync: Bool = false, archivedBySyncAt: Date? = nil,
-         authorizedForBridgeExport: Bool? = nil) {
+         isArchivedBySync: Bool = false, archivedBySyncAt: Date? = nil) {
         self.id = id
         self.title = title.trimmingCharacters(in: .whitespacesAndNewlines)
         self.isCompleted = isCompleted
@@ -432,13 +430,11 @@ struct FocusTodo: Codable, Identifiable, Equatable {
         self.externalID = externalID
         self.isArchivedBySync = isArchivedBySync
         self.archivedBySyncAt = archivedBySyncAt
-        self.authorizedForBridgeExport = authorizedForBridgeExport
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, title, isCompleted, createdAt, completedAt, tags, projectID,
-             source, externalScope, externalID, isArchivedBySync, archivedBySyncAt,
-             authorizedForBridgeExport
+             source, externalScope, externalID, isArchivedBySync, archivedBySyncAt
     }
 
     /// Todos written before tags or projects existed decode with empty list and nil.
@@ -456,7 +452,6 @@ struct FocusTodo: Codable, Identifiable, Equatable {
         externalID = try v.decodeIfPresent(String.self, forKey: .externalID)
         isArchivedBySync = try v.decodeIfPresent(Bool.self, forKey: .isArchivedBySync) ?? false
         archivedBySyncAt = try v.decodeIfPresent(Date.self, forKey: .archivedBySyncAt)
-        authorizedForBridgeExport = try v.decodeIfPresent(Bool.self, forKey: .authorizedForBridgeExport)
     }
 
     /// Parses inline #tag expressions from quick user input (e.g. "阅读章节 #学习").

@@ -38,6 +38,7 @@ struct BridgeTaskUpdateDiff: Equatable {
     let todoID: UUID
     let oldTitle: String
     let oldTags: [String]
+    let wasArchivedBySync: Bool
     let newItem: BridgeSyncTaskItem
 }
 
@@ -56,6 +57,8 @@ struct BridgeSyncDiff: Equatable {
 
 struct AffectedTaskFieldSnapshot: Codable, Equatable {
     let todoID: UUID
+    let source: FocusTaskSource
+    let externalScope: String?
     let externalID: String?
     let title: String
     let tags: [String]
@@ -248,6 +251,7 @@ enum BridgeContract {
     static let acceptanceWindowSeconds: TimeInterval = 30 * 24 * 3600
     static let futureSkewToleranceSeconds: TimeInterval = 5 * 60
     static let ledgerRetentionSeconds: TimeInterval = 45 * 24 * 3600
+    static let allowedExternalSources: Set<String> = ["muse"]
 
     static let forbiddenOperations: Set<String> = [
         "start_timer",
@@ -289,8 +293,11 @@ enum BridgeContract {
 
     static func canonicalPayloadSHA256(for rawJSONData: Data) throws -> String {
         let object = try JSONSerialization.jsonObject(with: rawJSONData, options: [])
-        guard let dict = object as? [String: Any] else {
+        guard var dict = object as? [String: Any] else {
             throw NSError(domain: "BridgeContract", code: 1)
+        }
+        if let src = dict["source"] as? String {
+            dict["source"] = src.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         }
         let canonical = try JSONSerialization.data(
             withJSONObject: dict,
@@ -331,10 +338,19 @@ enum BridgeContract {
 
     private static func intValueNonBool(_ value: Any?) -> Int? {
         guard let num = value as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
-        let dbl = num.doubleValue
-        guard dbl.isFinite, floor(dbl) == dbl,
-              dbl >= Double(Int.min), dbl <= Double(Int.max) else { return nil }
-        return Int(dbl)
+        if CFNumberIsFloatType(num) {
+            let dbl = num.doubleValue
+            // Any float outside IEEE-754 exact integer precision (2^53 - 1) cannot safely preserve exact integers.
+            guard dbl.isFinite, abs(dbl) <= 9_007_199_254_740_991.0 else { return nil }
+            return Int(exactly: dbl)
+        }
+        let minNS = NSNumber(value: Int.min)
+        let maxNS = NSNumber(value: Int.max)
+        guard num.compare(minNS) != .orderedAscending,
+              num.compare(maxNS) != .orderedDescending else {
+            return nil
+        }
+        return num.intValue
     }
 
     private static func boolValueStrict(_ value: Any?) -> Bool? {
@@ -343,7 +359,10 @@ enum BridgeContract {
     }
 
     private static func taskSource(for sourceString: String) -> FocusTaskSource {
-        sourceString.lowercased() == "local" ? .local : .muse
+        switch sourceString.lowercased() {
+        case "muse": return .muse
+        default: return .muse
+        }
     }
 
     private static func findTask(
@@ -355,6 +374,18 @@ enum BridgeContract {
         state.todos.first {
             $0.source == taskSource && $0.externalScope == scope && $0.externalID == externalID
         }
+    }
+
+    private static func findUniqueTask(
+        in state: FocusState,
+        taskSource: FocusTaskSource,
+        scope: String,
+        externalID: String
+    ) -> FocusTodo? {
+        let matches = state.todos.filter {
+            $0.source == taskSource && $0.externalScope == scope && $0.externalID == externalID
+        }
+        return matches.count == 1 ? matches[0] : nil
     }
 
     private static func collectAffectedSnapshots(
@@ -369,6 +400,8 @@ enum BridgeContract {
             guard ids.insert(todo.id).inserted else { return }
             snapshots.append(AffectedTaskFieldSnapshot(
                 todoID: todo.id,
+                source: todo.source,
+                externalScope: todo.externalScope,
                 externalID: todo.externalID,
                 title: todo.title,
                 tags: todo.tags,
@@ -391,17 +424,13 @@ enum BridgeContract {
                 appendSnapshot(existing)
             }
         case let .proposeManualSession(_, _, _, _, _, _, scope, todoExternalID):
-            if let todoExternalID,
-               let todo = state.todos.first(where: {
-                   $0.externalID == todoExternalID && (scope == nil || $0.externalScope == scope)
-               }) {
+            if let scope, let todoExternalID,
+               let todo = findUniqueTask(in: state, taskSource: taskSource, scope: scope, externalID: todoExternalID) {
                 appendSnapshot(todo)
             }
         case let .proposeReflection(_, _, _, _, scope, todoExternalID):
-            if let todoExternalID,
-               let todo = state.todos.first(where: {
-                   $0.externalID == todoExternalID && (scope == nil || $0.externalScope == scope)
-               }) {
+            if let scope, let todoExternalID,
+               let todo = findUniqueTask(in: state, taskSource: taskSource, scope: scope, externalID: todoExternalID) {
                 appendSnapshot(todo)
             }
         }
@@ -422,7 +451,7 @@ enum BridgeContract {
             ))
         }
 
-        let rawSource = nonEmptyString(rawObj["source"]) ?? ""
+        let rawSource = nonEmptyString(rawObj["source"])?.lowercased() ?? ""
         let rawKey = nonEmptyString(rawObj["idempotency_key"]) ?? ""
         let rawOp = nonEmptyString(rawObj["op"]) ?? ""
         let computedSHA = try? canonicalPayloadSHA256(for: rawJSONData)
@@ -443,13 +472,13 @@ enum BridgeContract {
             return reject(.FORBIDDEN_OPERATION)
         }
 
-        guard let schemaVersion = intValueNonBool(rawObj["schema_version"]) else {
+        guard let schemaVersion = intValueNonBool(rawObj["schema_version"]), schemaVersion > 0 else {
             return reject(.INVALID_SCHEMA)
         }
         guard schemaVersion == supportedSchemaVersion else {
             return reject(.UNSUPPORTED_SCHEMA_VERSION)
         }
-        guard !rawSource.isEmpty, !rawKey.isEmpty, let op = BridgeOperation(rawValue: rawOp) else {
+        guard allowedExternalSources.contains(rawSource), !rawKey.isEmpty, let op = BridgeOperation(rawValue: rawOp) else {
             return reject(.INVALID_SCHEMA)
         }
         guard let createdAtRaw = nonEmptyString(rawObj["created_at"]),
@@ -557,6 +586,7 @@ enum BridgeContract {
                             todoID: existing.id,
                             oldTitle: existing.title,
                             oldTags: existing.tags,
+                            wasArchivedBySync: existing.isArchivedBySync,
                             newItem: item
                         ))
                     }
@@ -625,11 +655,14 @@ enum BridgeContract {
                 return reject(.INVALID_SCHEMA)
             }
             let scope = nonEmptyString(rawObj["scope"])
+            let todoExtID = nonEmptyString(rawObj["todo_external_id"])
+            if todoExtID != nil, scope == nil {
+                return reject(.INVALID_SCHEMA)
+            }
             if let scope, !authorizedScopes.contains(scope) {
                 return reject(.UNAUTHORIZED_SCOPE)
             }
             let tags = FocusRecord.normalizedTags((rawObj["tags"] as? [String]) ?? [])
-            let todoExtID = nonEmptyString(rawObj["todo_external_id"])
             payload = .proposeManualSession(
                 title: title,
                 occurredDayKey: occurredDay,
@@ -649,12 +682,15 @@ enum BridgeContract {
                 return reject(.INVALID_SCHEMA)
             }
             let scope = nonEmptyString(rawObj["scope"])
+            let todoExtID = nonEmptyString(rawObj["todo_external_id"])
+            if todoExtID != nil, scope == nil {
+                return reject(.INVALID_SCHEMA)
+            }
             if let scope, !authorizedScopes.contains(scope) {
                 return reject(.UNAUTHORIZED_SCOPE)
             }
             let blocker = nonEmptyString(rawObj["blocker"])
             let moodTag = nonEmptyString(rawObj["mood_tag"])
-            let todoExtID = nonEmptyString(rawObj["todo_external_id"])
             payload = .proposeReflection(
                 dayKey: dayKey,
                 takeaway: takeaway,
@@ -703,7 +739,10 @@ enum BridgeContract {
             guard let current = state.todos.first(where: { $0.id == snap.todoID }) else {
                 return true
             }
-            if current.title != snap.title ||
+            if current.source != snap.source ||
+                current.externalScope != snap.externalScope ||
+                current.externalID != snap.externalID ||
+                current.title != snap.title ||
                 current.tags != snap.tags ||
                 current.isCompleted != snap.isCompleted ||
                 current.isArchivedBySync != snap.isArchivedBySync {
@@ -711,15 +750,13 @@ enum BridgeContract {
             }
         }
 
-        // Also detect if a colliding task with the same (source, scope, externalID) was added meanwhile.
+        // Detect ANY post-preview member added to the affected namespace/target (including non-incoming IDs in syncTasks!).
         let snapshottedIDs = Set(proposal.affectedFieldSnapshots.map(\.todoID))
         switch proposal.envelope.payload {
-        case let .syncTasks(scope, _, _, tasks):
-            let extIDs = Set(tasks.map(\.externalID))
+        case let .syncTasks(scope, _, _, _):
             if state.todos.contains(where: {
                 $0.source == proposal.envelope.taskSource &&
                 $0.externalScope == scope &&
-                ($0.externalID.map(extIDs.contains) == true) &&
                 !snapshottedIDs.contains($0.id)
             }) {
                 return true
@@ -742,8 +779,18 @@ enum BridgeContract {
             }) {
                 return true
             }
-        case .proposeManualSession, .proposeReflection:
-            break
+        case let .proposeManualSession(_, _, _, _, _, _, scope, todoExternalID):
+            if let scope, let todoExternalID,
+               let resolved = findUniqueTask(in: state, taskSource: proposal.envelope.taskSource, scope: scope, externalID: todoExternalID),
+               !snapshottedIDs.contains(resolved.id) {
+                return true
+            }
+        case let .proposeReflection(_, _, _, _, scope, todoExternalID):
+            if let scope, let todoExternalID,
+               let resolved = findUniqueTask(in: state, taskSource: proposal.envelope.taskSource, scope: scope, externalID: todoExternalID),
+               !snapshottedIDs.contains(resolved.id) {
+                return true
+            }
         }
         return false
     }
@@ -795,6 +842,22 @@ enum BridgeContract {
             return .failure(.PREVIEW_STALE)
         }
 
+        if case let .syncTasks(scope, _, _, tasks) = env.payload {
+            let incomingIDs = Set(tasks.map(\.externalID))
+            let previewArchivedIDs = Set((proposal.syncDiff?.archived ?? []).map(\.todoID))
+            let actualToArchiveIDs = Set(state.todos.compactMap { todo -> UUID? in
+                guard todo.source == env.taskSource,
+                      todo.externalScope == scope,
+                      !todo.isArchivedBySync,
+                      let extID = todo.externalID,
+                      !incomingIDs.contains(extID) else { return nil }
+                return todo.id
+            })
+            if actualToArchiveIDs != previewArchivedIDs {
+                return .failure(.PREVIEW_STALE)
+            }
+        }
+
         let resolvedChoices = userChoices ?? proposal.userConflictChoices
         var targetID: UUID? = nil
 
@@ -810,9 +873,9 @@ enum BridgeContract {
                     if choice == .applyIncoming {
                         state.todos[index].title = item.title
                         state.todos[index].tags = state.canonicalizedTags(item.tags)
+                        state.todos[index].isArchivedBySync = false
+                        state.todos[index].archivedBySyncAt = nil
                     }
-                    state.todos[index].isArchivedBySync = false
-                    state.todos[index].archivedBySyncAt = nil
                     if targetID == nil { targetID = state.todos[index].id }
                 } else {
                     let created = FocusTodo(
@@ -851,9 +914,9 @@ enum BridgeContract {
                 if choice == .applyIncoming {
                     state.todos[index].title = item.title
                     state.todos[index].tags = state.canonicalizedTags(item.tags)
+                    state.todos[index].isArchivedBySync = false
+                    state.todos[index].archivedBySyncAt = nil
                 }
-                state.todos[index].isArchivedBySync = false
-                state.todos[index].archivedBySyncAt = nil
                 targetID = state.todos[index].id
             } else {
                 let created = FocusTodo(
@@ -882,10 +945,16 @@ enum BridgeContract {
             }
 
         case let .proposeManualSession(title, occurredDayKey, tzID, minutes, isEstimated, tags, scope, todoExternalID):
-            let linkedTodoID = todoExternalID.flatMap { extID in
-                state.todos.first(where: {
-                    $0.externalID == extID && (scope == nil || $0.externalScope == scope)
-                })?.id
+            let linkedTodoID: UUID?
+            if let scope, let todoExternalID {
+                linkedTodoID = findUniqueTask(
+                    in: state,
+                    taskSource: env.taskSource,
+                    scope: scope,
+                    externalID: todoExternalID
+                )?.id
+            } else {
+                linkedTodoID = nil
             }
             let resolvedTags: [String]? = tags.isEmpty ? nil : tags
             guard let inserted = try? state.addDurationOnlyBackfill(
@@ -905,10 +974,16 @@ enum BridgeContract {
             targetID = inserted.id
 
         case let .proposeReflection(dayKey, takeaway, blocker, moodTag, scope, todoExternalID):
-            let linkedTodoID = todoExternalID.flatMap { extID in
-                state.todos.first(where: {
-                    $0.externalID == extID && (scope == nil || $0.externalScope == scope)
-                })?.id
+            let linkedTodoID: UUID?
+            if let scope, let todoExternalID {
+                linkedTodoID = findUniqueTask(
+                    in: state,
+                    taskSource: env.taskSource,
+                    scope: scope,
+                    externalID: todoExternalID
+                )?.id
+            } else {
+                linkedTodoID = nil
             }
             // Enforce privacy default (B4 / §6.1): proposals ALWAYS land as local-only shareWithMuse = false.
             guard let createdID = state.addReflection(
@@ -977,9 +1052,6 @@ enum BridgeContract {
     // MARK: - Row-Level Scope Filter & Field-Level Allowlist Export Builders (§5.4 & B4)
 
     static func isTodoAuthorizedForExport(_ todo: FocusTodo, authorizedScopes: Set<String>) -> Bool {
-        if let explicit = todo.authorizedForBridgeExport {
-            return explicit
-        }
         guard todo.source == .muse, let scope = todo.externalScope else { return false }
         return authorizedScopes.contains(scope)
     }

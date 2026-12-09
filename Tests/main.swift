@@ -2191,5 +2191,220 @@ do {
           reloaded.appliedRequestLedger["muse|sync-v1-key"]?.requestCreatedAt == syncV1Prop.envelope.createdAt &&
           reloaded.reflections.count == 1,
           "FocusStore round-trips schemaVersion, localStateRevision, localPayloadSHA256, requestCreatedAt, and reflections")
+
+    // 5f. Round 2 Closure Tests: R6 (crash-free int parsing), R3 (post-preview full-scope drift),
+    // R7 (backup provenance/symlink/recoverability), and Inconsistencies 1-3
+
+    // R6: Non-representable JSON numbers in schema_version / snapshot_version / recorded_minutes never trap
+    let extremeNumbers: [String] = ["9223372036854775808", "-9223372036854775809", "1e308", "1.5", "true"]
+    for rawNum in extremeNumbers {
+        let badSchemaData = Data("""
+        {"schema_version":\(rawNum),"source":"muse","created_at":"\(isoUTC(bridgeNow))","idempotency_key":"r6-s-\(rawNum)","op":"propose_reflection","day_key":"2026-12-09","takeaway":"test"}
+        """.utf8)
+        if case let .rejected(code, _) = BridgeContract.evaluateIncomingRequest(
+            rawJSONData: badSchemaData, against: bState, authorizedScopes: allowedScopes, at: bridgeNow
+        ) {
+            check(code == .INVALID_SCHEMA, "R6 schema_version \(rawNum) rejected cleanly without crash")
+        } else { fatalError("R6 schema_version \(rawNum) must reject as INVALID_SCHEMA") }
+
+        let badSnapData = Data("""
+        {"schema_version":1,"source":"muse","created_at":"\(isoUTC(bridgeNow))","idempotency_key":"r6-sv-\(rawNum)","op":"sync_tasks","scope":"daily_study_plan","snapshot_version":\(rawNum),"is_complete_snapshot":true,"tasks":[{"external_id":"x1","title":"X"}]}
+        """.utf8)
+        if case let .rejected(code, _) = BridgeContract.evaluateIncomingRequest(
+            rawJSONData: badSnapData, against: bState, authorizedScopes: allowedScopes, at: bridgeNow
+        ) {
+            check(code == .INVALID_SCHEMA, "R6 snapshot_version \(rawNum) rejected cleanly without crash")
+        } else { fatalError("R6 snapshot_version \(rawNum) must reject as INVALID_SCHEMA") }
+
+        let badMinData = Data("""
+        {"schema_version":1,"source":"muse","created_at":"\(isoUTC(bridgeNow))","idempotency_key":"r6-m-\(rawNum)","op":"propose_manual_session","title":"X","occurred_day":"2026-12-09","time_zone":"Asia/Shanghai","recorded_minutes":\(rawNum),"is_estimated":true}
+        """.utf8)
+        if case let .rejected(code, _) = BridgeContract.evaluateIncomingRequest(
+            rawJSONData: badMinData, against: bState, authorizedScopes: allowedScopes, at: bridgeNow
+        ) {
+            check(code == .INVALID_SCHEMA, "R6 recorded_minutes \(rawNum) rejected cleanly without crash")
+        } else { fatalError("R6 recorded_minutes \(rawNum) must reject as INVALID_SCHEMA") }
+    }
+
+    // Inconsistency #1: Source allowlist/normalization + strict scope binding for todo_external_id
+    for badSource in ["local", "other_ai"] {
+        let badSrcReq = jsonData([
+            "schema_version": 1, "source": badSource, "created_at": isoUTC(bridgeNow),
+            "idempotency_key": "bad-src-\(badSource)", "op": "propose_reflection",
+            "day_key": "2026-12-09", "takeaway": "reject unapproved source"
+        ])
+        if case let .rejected(code, _) = BridgeContract.evaluateIncomingRequest(
+            rawJSONData: badSrcReq, against: bState, authorizedScopes: allowedScopes, at: bridgeNow
+        ) {
+            check(code == .INVALID_SCHEMA, "source '\(badSource)' rejected as INVALID_SCHEMA")
+        } else { fatalError("unapproved source \(badSource) must be rejected") }
+    }
+
+    let upperMuseReplay = jsonData([
+        "schema_version": 1, "source": "Muse", "created_at": isoUTC(bridgeNow),
+        "idempotency_key": "muse-ref-1", "op": "propose_reflection",
+        "day_key": "2026-12-09", "scope": "daily_study_plan",
+        "todo_external_id": "ext-math-1", "takeaway": "Muse 整理的一句", "mood_tag": "顺畅"
+    ])
+    if case let .duplicateIgnored(dupUpper) = BridgeContract.evaluateIncomingRequest(
+        rawJSONData: upperMuseReplay, against: bState, authorizedScopes: allowedScopes, at: bridgeNow.addingTimeInterval(5)
+    ) {
+        check(dupUpper.source == "muse" && dupUpper.status == "duplicate_ignored",
+              "mixed-case 'Muse' normalizes into same 'muse' idempotency ledger")
+    } else { fatalError("normalized Muse replay must return duplicateIgnored") }
+
+    let noScopeSession = jsonData([
+        "schema_version": 1, "source": "muse", "created_at": isoUTC(bridgeNow),
+        "idempotency_key": "noscope-s", "op": "propose_manual_session",
+        "title": "缺 scope", "occurred_day": "2026-12-09", "time_zone": "Asia/Shanghai",
+        "recorded_minutes": 20, "is_estimated": false, "todo_external_id": "ext-math-1"
+    ])
+    if case let .rejected(code, _) = BridgeContract.evaluateIncomingRequest(
+        rawJSONData: noScopeSession, against: bState, authorizedScopes: allowedScopes, at: bridgeNow
+    ) {
+        check(code == .INVALID_SCHEMA, "propose_manual_session with todo_external_id but nil scope rejected")
+    } else { fatalError("nil scope with todo_external_id must reject") }
+
+    let unauthScopeRef = jsonData([
+        "schema_version": 1, "source": "muse", "created_at": isoUTC(bridgeNow),
+        "idempotency_key": "unauth-r", "op": "propose_reflection",
+        "day_key": "2026-12-09", "scope": "secret_scope",
+        "todo_external_id": "ext-math-1", "takeaway": "跨范围尝试"
+    ])
+    if case let .rejected(code, _) = BridgeContract.evaluateIncomingRequest(
+        rawJSONData: unauthScopeRef, against: bState, authorizedScopes: allowedScopes, at: bridgeNow
+    ) {
+        check(code == .UNAUTHORIZED_SCOPE, "propose_reflection with unauthorized scope rejected")
+    } else { fatalError("unauthorized scope must reject") }
+
+    // R3: Post-preview new task in same (source, scope) with non-incoming external_id triggers PREVIEW_STALE (never silently archived)
+    let syncV3Data = jsonData([
+        "schema_version": 1, "source": "muse", "created_at": isoUTC(bridgeNow),
+        "idempotency_key": "sync-v3-r3", "op": "sync_tasks", "scope": "daily_study_plan",
+        "snapshot_version": 3, "is_complete_snapshot": true,
+        "tasks": [["external_id": "ext-math-1", "title": "完成不定积分第2版", "tags": ["数学"]]]
+    ])
+    guard case let .pendingConfirmation(syncV3Prop) = BridgeContract.evaluateIncomingRequest(
+        rawJSONData: syncV3Data, against: bState, authorizedScopes: allowedScopes, at: bridgeNow
+    ) else { fatalError("sync_tasks v3 proposal failed") }
+    bState.todos.append(FocusTodo(
+        title: "预览后同域新增任务",
+        createdAt: bridgeNow,
+        tags: ["数学"],
+        source: .muse,
+        externalScope: "daily_study_plan",
+        externalID: "ext-post-preview"
+    ))
+    bState.localStateRevision += 1
+    if case let .failure(r3Err) = BridgeContract.applyConfirmedProposal(syncV3Prop, to: &bState, at: bridgeNow) {
+        let postPreviewTask = bState.todos.first { $0.externalID == "ext-post-preview" }!
+        check(r3Err == .PREVIEW_STALE && !postPreviewTask.isArchivedBySync,
+              "R3 post-preview task in same scope triggers PREVIEW_STALE instead of silent archiving")
+    } else { fatalError("R3 must fail with PREVIEW_STALE") }
+
+    // Inconsistency #2: Re-appearing archived Muse task sets wasArchivedBySync; keepLocal preserves archive status
+    let unarchiveReq = jsonData([
+        "schema_version": 1, "source": "muse", "created_at": isoUTC(bridgeNow),
+        "idempotency_key": "sync-v4-keep-archived", "op": "sync_tasks", "scope": "daily_study_plan",
+        "snapshot_version": 4, "is_complete_snapshot": true,
+        "tasks": [
+            ["external_id": "ext-math-1", "title": "完成不定积分第2版", "tags": ["数学"]],
+            ["external_id": "ext-os-2", "title": "重提页表实验", "tags": ["OS", "系统"]],
+            ["external_id": "ext-post-preview", "title": "预览后同域新增任务", "tags": ["数学"]]
+        ]
+    ])
+    guard case let .pendingConfirmation(unarchProp) = BridgeContract.evaluateIncomingRequest(
+        rawJSONData: unarchiveReq, against: bState, authorizedScopes: allowedScopes, at: bridgeNow
+    ) else { fatalError("unarchive proposal failed") }
+    let osDiff = unarchProp.syncDiff?.updated.first { $0.newItem.externalID == "ext-os-2" }
+    check(osDiff?.wasArchivedBySync == true && osDiff?.newItem.tags == ["OS", "系统"],
+          "Inconsistency #2 update diff captures wasArchivedBySync and new tags")
+    guard case .success = BridgeContract.applyConfirmedProposal(
+        unarchProp, userChoices: ["ext-os-2": .keepLocal], to: &bState, at: bridgeNow
+    ) else { fatalError("keepLocal apply failed") }
+    let osAfterKeepLocal = bState.todos.first { $0.externalID == "ext-os-2" }!
+    check(osAfterKeepLocal.title == "页表实验" && osAfterKeepLocal.isArchivedBySync,
+          "Inconsistency #2 keepLocal preserves original title, tags, and archived state")
+
+    // Inconsistency #3: Decoded .local FocusTodo cannot bypass export filter even if legacy JSON has authorizedForBridgeExport=true
+    let craftedLocalJSON = Data("""
+    {"id":"\(UUID().uuidString)","title":"伪造导出的本地任务","isCompleted":false,"createdAt":0,"tags":[],"source":"local","externalScope":"daily_study_plan","externalID":"fake-ext","isArchivedBySync":false,"authorizedForBridgeExport":true}
+    """.utf8)
+    let craftedLocalTodo = try JSONDecoder().decode(FocusTodo.self, from: craftedLocalJSON)
+    check(!BridgeContract.isTodoAuthorizedForExport(craftedLocalTodo, authorizedScopes: allowedScopes),
+          "Inconsistency #3 pure .local FocusTodo is hard-excluded even if crafted JSON carries authorizedForBridgeExport=true")
+
+    // R7: Existing corrupt, unrelated, or symlinked backup at pre-v1.7 location is never trusted
+    do {
+        // 1) Corrupt 10-byte pre-v1.7 in read-only dir refuses save and preserves original sessions.json
+        let r7Dir1 = FileManager.default.temporaryDirectory.appendingPathComponent("r7-corrupt-ro-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: r7Dir1, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: r7Dir1.path)
+            try? FileManager.default.removeItem(at: r7Dir1)
+        }
+        let r7Sessions1 = r7Dir1.appendingPathComponent("sessions.json")
+        try v16Bytes.write(to: r7Sessions1)
+        let r7Store1 = FocusStore(url: r7Sessions1)
+        try Data("garbage-10".utf8).write(to: r7Store1.preV17BackupURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: r7Dir1.path)
+        let loadedR7_1 = try r7Store1.load()
+        var r7Threw1 = false
+        do { try r7Store1.save(loadedR7_1) } catch FocusStoreError.preV17BackupUnavailable { r7Threw1 = true }
+        let untouchedR7_1 = try Data(contentsOf: r7Sessions1)
+        check(r7Store1.pendingPreV17Backup && r7Threw1 && untouchedR7_1 == v16Bytes,
+              "R7 corrupt pre-v1.7 backup in read-only dir blocks save and keeps original intact")
+
+        // 2) Valid-JSON-but-unrelated v2 file at pre-v1.7 path is NOT trusted as provenance backup
+        let r7Dir2 = FileManager.default.temporaryDirectory.appendingPathComponent("r7-unrel-ro-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: r7Dir2, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: r7Dir2.path)
+            try? FileManager.default.removeItem(at: r7Dir2)
+        }
+        let r7Sessions2 = r7Dir2.appendingPathComponent("sessions.json")
+        try v16Bytes.write(to: r7Sessions2)
+        let r7Store2 = FocusStore(url: r7Sessions2)
+        try Data("{\"schemaVersion\":2,\"records\":[]}".utf8).write(to: r7Store2.preV17BackupURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: r7Dir2.path)
+        let loadedR7_2 = try r7Store2.load()
+        var r7Threw2 = false
+        do { try r7Store2.save(loadedR7_2) } catch FocusStoreError.preV17BackupUnavailable { r7Threw2 = true }
+        check(r7Store2.pendingPreV17Backup && r7Threw2,
+              "R7 unrelated valid JSON at pre-v1.7 backup path is rejected")
+
+        // 3) Symlink at pre-v1.7 path is rejected without overwriting symlink or target
+        let r7Dir3 = FileManager.default.temporaryDirectory.appendingPathComponent("r7-symlink-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: r7Dir3, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: r7Dir3) }
+        let r7Sessions3 = r7Dir3.appendingPathComponent("sessions.json")
+        try v16Bytes.write(to: r7Sessions3)
+        let decoyTarget = r7Dir3.appendingPathComponent("decoy.json")
+        try v16Bytes.write(to: decoyTarget)
+        let r7Store3 = FocusStore(url: r7Sessions3)
+        try FileManager.default.createSymbolicLink(at: r7Store3.preV17BackupURL, withDestinationURL: decoyTarget)
+        let loadedR7_3 = try r7Store3.load()
+        var r7Threw3 = false
+        do { try r7Store3.save(loadedR7_3) } catch FocusStoreError.preV17BackupUnavailable { r7Threw3 = true }
+        let r7Attrs3 = try FileManager.default.attributesOfItem(atPath: r7Store3.preV17BackupURL.path)
+        let r7SessBytes3 = try Data(contentsOf: r7Sessions3)
+        check(r7Store3.pendingPreV17Backup && r7Threw3 &&
+              (r7Attrs3[.type] as? FileAttributeType) == .typeSymbolicLink &&
+              r7SessBytes3 == v16Bytes,
+              "R7 symlinked pre-v1.7 backup is rejected and symlink/original remain untouched")
+
+        // 4) Corrupt 10-byte regular pre-v1.7 file in writable dir is atomically replaced with true source bytes
+        let r7Dir4 = FileManager.default.temporaryDirectory.appendingPathComponent("r7-writable-replace-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: r7Dir4, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: r7Dir4) }
+        let r7Sessions4 = r7Dir4.appendingPathComponent("sessions.json")
+        try v16Bytes.write(to: r7Sessions4)
+        let r7Store4 = FocusStore(url: r7Sessions4)
+        try Data("garbage-10".utf8).write(to: r7Store4.preV17BackupURL)
+        _ = try r7Store4.load()
+        let r7Replaced4 = try Data(contentsOf: r7Store4.preV17BackupURL)
+        check(!r7Store4.pendingPreV17Backup && r7Replaced4 == v16Bytes,
+              "R7 corrupt pre-v1.7 regular file in writable dir is replaced with verified source bytes")
+    }
 }
 print("PASS: \(checks) total checks including Phase 4.1 V1.7 domain, migration and BridgeContract tests")

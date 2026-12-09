@@ -33,7 +33,7 @@ struct BridgePendingBanner: View {
                 Button("预览并确认", action: onOpenReview)
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                    .disabled(isStorageLocked)
+                    .disabled(isStorageLocked || !bridge.config.bridgeEnabled || bridge.isMetadataCorrupt)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -87,6 +87,14 @@ struct BridgeProposalReviewSheet: View {
 
     @State private var perItemChoices: [UUID: [String: BridgeConflictChoice]] = [:]
 
+    private var actionsDisabled: Bool {
+        timer.storageError != nil || !bridge.config.bridgeEnabled || bridge.isMetadataCorrupt
+    }
+
+    private func formatTags(_ tags: [String]) -> String {
+        tags.isEmpty ? "无标签" : tags.map { "#\($0)" }.joined(separator: " ")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
@@ -95,7 +103,7 @@ struct BridgeProposalReviewSheet: View {
                 Spacer()
                 Button("刷新收件箱") { bridge.scanInbox() }
                     .font(.caption)
-                    .disabled(timer.storageError != nil)
+                    .disabled(actionsDisabled)
                 Button("完成", action: onClose)
                     .keyboardShortcut(.cancelAction)
             }
@@ -129,6 +137,10 @@ struct BridgeProposalReviewSheet: View {
         .background(Garden.paper)
         .foregroundColor(Garden.ink)
         .accentColor(Garden.redFill)
+        .onChange(of: bridge.pendingProposals.map(\.id)) { activeIDs in
+            let valid = Set(activeIDs)
+            perItemChoices = perItemChoices.filter { valid.contains($0.key) }
+        }
     }
 
     @ViewBuilder
@@ -174,13 +186,13 @@ struct BridgeProposalReviewSheet: View {
                     bridge.rejectPendingItem(id: item.id)
                 }
                 .buttonStyle(.bordered)
-                .disabled(timer.storageError != nil)
+                .disabled(actionsDisabled)
 
                 Button("确认应用") {
                     _ = bridge.confirmPendingItem(id: item.id, userChoices: perItemChoices[item.id])
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(timer.storageError != nil)
+                .disabled(actionsDisabled)
             }
         }
         .padding(12)
@@ -208,12 +220,17 @@ struct BridgeProposalReviewSheet: View {
                     }
                     ForEach(diff.updated, id: \.todoID) { upd in
                         HStack {
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text("↻ 原：\(upd.oldTitle)")
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("↻ 原：\(upd.oldTitle) · \(formatTags(upd.oldTags))")
                                     .font(.caption2)
                                     .foregroundColor(Garden.muted)
-                                Text("   新：\(upd.newItem.title)")
+                                Text("   新：\(upd.newItem.title) · \(formatTags(upd.newItem.tags))")
                                     .font(.caption)
+                                if upd.wasArchivedBySync {
+                                    Text("   状态：已从计划归档 → 采用建议将恢复至待办（保留本地则维持已归档）")
+                                        .font(.caption2)
+                                        .foregroundColor(Garden.red)
+                                }
                             }
                             Spacer()
                             Picker("", selection: Binding(
@@ -241,17 +258,64 @@ struct BridgeProposalReviewSheet: View {
             }
 
         case let .upsertTask(_, task):
-            Text("更新/新增任务「\(task.title)」(\(task.externalID))")
-                .font(.caption)
+            if let existing = item.proposal.affectedFieldSnapshots.first {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("↻ 原：\(existing.title) · \(formatTags(existing.tags))")
+                            .font(.caption2)
+                            .foregroundColor(Garden.muted)
+                        Text("   新：\(task.title) · \(formatTags(task.tags)) (\(task.externalID))")
+                            .font(.caption)
+                        if existing.isArchivedBySync {
+                            Text("   状态：已从计划归档 → 采用建议将恢复至待办（保留本地则维持已归档）")
+                                .font(.caption2)
+                                .foregroundColor(Garden.red)
+                        }
+                    }
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { perItemChoices[item.id]?[task.externalID] ?? .applyIncoming },
+                        set: { choice in
+                            var map = perItemChoices[item.id] ?? [:]
+                            map[task.externalID] = choice
+                            perItemChoices[item.id] = map
+                        }
+                    )) {
+                        Text("采用建议").tag(BridgeConflictChoice.applyIncoming)
+                        Text("保留本地").tag(BridgeConflictChoice.keepLocal)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 150)
+                }
+            } else {
+                Text("+ 新增任务「\(task.title)」 \(formatTags(task.tags)) (\(task.externalID))")
+                    .font(.caption)
+            }
 
         case let .archiveTask(_, externalID):
-            Text("非破坏性归档任务 (\(externalID))，历史记录保持原样")
-                .font(.caption)
+            if let existing = item.proposal.affectedFieldSnapshots.first {
+                Text("非破坏性归档任务「\(existing.title)」(\(externalID))，历史记录保持原样")
+                    .font(.caption)
+            } else {
+                Text("非破坏性归档任务 (\(externalID))，历史记录保持原样")
+                    .font(.caption)
+            }
 
-        case let .proposeManualSession(title, dayKey, tz, minutes, isEstimated, _, _, _):
+        case let .proposeManualSession(title, dayKey, tz, minutes, isEstimated, tags, _, _):
             VStack(alignment: .leading, spacing: 2) {
                 Text("补录「\(title)」· \(dayKey) · \(minutes) 分钟\(isEstimated ? "（估计）" : "")")
                     .font(.caption.weight(.medium))
+                if !tags.isEmpty {
+                    Text("标签：\(formatTags(tags))")
+                        .font(.caption2)
+                        .foregroundColor(Garden.muted)
+                }
+                if let linked = item.proposal.affectedFieldSnapshots.first {
+                    Text("关联任务：\(linked.title)")
+                        .font(.caption2)
+                        .foregroundColor(Garden.muted)
+                }
                 Text("仅按分钟数入账（不编造起止钟点，时区 \(tz)）")
                     .font(.caption2)
                     .foregroundColor(Garden.muted)
@@ -261,6 +325,11 @@ struct BridgeProposalReviewSheet: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("笔记「\(takeaway)」(\(dayKey))")
                     .font(.caption.weight(.medium))
+                if let linked = item.proposal.affectedFieldSnapshots.first {
+                    Text("关联任务：\(linked.title)")
+                        .font(.caption2)
+                        .foregroundColor(Garden.muted)
+                }
                 if let blocker {
                     Text("卡点：\(blocker)")
                         .font(.caption2)

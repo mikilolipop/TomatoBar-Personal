@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 enum FocusStoreError: Error {
@@ -38,16 +39,74 @@ struct FocusStore {
     var pendingLegacyBackup: Bool { backupGuard.pendingLegacyBackup }
     var pendingPreV17Backup: Bool { backupGuard.pendingPreV17Backup }
 
-    /// A backup counts only as a non-empty regular file: a missing path, a 0-byte leftover
-    /// or a directory squatting on the name would all leave the original unprotected.
-    private func hasValidBackup(at backupURL: URL) -> Bool {
-        var isDir: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: backupURL.path, isDirectory: &isDir),
-              !isDir.boolValue,
-              let attributes = try? FileManager.default.attributesOfItem(atPath: backupURL.path),
-              let size = attributes[.size] as? NSNumber
-        else { return false }
-        return size.int64Value > 0
+    private enum BackupKind {
+        case preV11
+        case preV17
+    }
+
+    /// A backup counts only as a non-symlink regular file whose bytes match the unmigrated
+    /// source bytes AND decode cleanly with the expected legacy provenance.
+    private func hasValidBackup(
+        at backupURL: URL,
+        kind: BackupKind,
+        matchingSourceBytes sourceBytes: Data
+    ) -> Bool {
+        guard !sourceBytes.isEmpty else { return false }
+        let fd = open(backupURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size > 0,
+              st.st_size == Int64(sourceBytes.count) else {
+            return false
+        }
+
+        var backupData = Data()
+        backupData.reserveCapacity(sourceBytes.count)
+        var buffer = [UInt8](repeating: 0, count: 16_384)
+        while true {
+            let bytesRead = read(fd, &buffer, buffer.count)
+            if bytesRead > 0 {
+                backupData.append(contentsOf: buffer[0..<bytesRead])
+                if backupData.count > sourceBytes.count { return false }
+            } else if bytesRead == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                return false
+            }
+        }
+        guard backupData == sourceBytes else { return false }
+
+        let verifier = JSONDecoder()
+        let tracker = LegacyDecodeTracker()
+        verifier.userInfo[.legacyDecodeTracker] = tracker
+        guard (try? verifier.decode(FocusState.self, from: backupData)) != nil else {
+            return false
+        }
+        switch kind {
+        case .preV11: return tracker.sawUntaggedRecord
+        case .preV17: return tracker.sawPreV17Schema
+        }
+    }
+
+    private func writeVerifiedBackup(
+        _ sourceBytes: Data,
+        to backupURL: URL,
+        kind: BackupKind
+    ) throws {
+        var st = stat()
+        if lstat(backupURL.path, &st) == 0, (st.st_mode & S_IFMT) != S_IFREG {
+            throw NSError(domain: "FocusStore", code: 1)
+        }
+        try sourceBytes.write(to: backupURL, options: .atomic)
+        guard hasValidBackup(at: backupURL, kind: kind, matchingSourceBytes: sourceBytes) else {
+            throw NSError(domain: "FocusStore", code: 2)
+        }
     }
 
     func load() throws -> FocusState {
@@ -57,33 +116,37 @@ struct FocusStore {
             return FocusState()
         }
         let data = try Data(contentsOf: url)
-        let needsLegacyBackupCheck = !hasValidBackup(at: legacyBackupURL)
-        let needsPreV17BackupCheck = !hasValidBackup(at: preV17BackupURL)
         let decoder = JSONDecoder()
         let tracker = LegacyDecodeTracker()
-        if needsLegacyBackupCheck || needsPreV17BackupCheck {
-            decoder.userInfo[.legacyDecodeTracker] = tracker
-        }
+        decoder.userInfo[.legacyDecodeTracker] = tracker
         let state = try decoder.decode(FocusState.self, from: data)
         // Keep an untouched copy before the first tagged-format save. A failed backup must
         // not block reading (the file itself is fine), but it arms save() to retry the
         // backup first and refuse to overwrite the sole original until one exists.
-        if needsLegacyBackupCheck && tracker.sawUntaggedRecord {
-            do {
-                try data.write(to: legacyBackupURL, options: .atomic)
-                backupGuard.pendingLegacyBackup = !hasValidBackup(at: legacyBackupURL)
-            } catch {
-                backupGuard.pendingLegacyBackup = true
+        if tracker.sawUntaggedRecord {
+            if hasValidBackup(at: legacyBackupURL, kind: .preV11, matchingSourceBytes: data) {
+                backupGuard.pendingLegacyBackup = false
+            } else {
+                do {
+                    try writeVerifiedBackup(data, to: legacyBackupURL, kind: .preV11)
+                    backupGuard.pendingLegacyBackup = false
+                } catch {
+                    backupGuard.pendingLegacyBackup = true
+                }
             }
         } else {
             backupGuard.pendingLegacyBackup = false
         }
-        if needsPreV17BackupCheck && tracker.sawPreV17Schema {
-            do {
-                try data.write(to: preV17BackupURL, options: .atomic)
-                backupGuard.pendingPreV17Backup = !hasValidBackup(at: preV17BackupURL)
-            } catch {
-                backupGuard.pendingPreV17Backup = true
+        if tracker.sawPreV17Schema {
+            if hasValidBackup(at: preV17BackupURL, kind: .preV17, matchingSourceBytes: data) {
+                backupGuard.pendingPreV17Backup = false
+            } else {
+                do {
+                    try writeVerifiedBackup(data, to: preV17BackupURL, kind: .preV17)
+                    backupGuard.pendingPreV17Backup = false
+                } catch {
+                    backupGuard.pendingPreV17Backup = true
+                }
             }
         } else {
             backupGuard.pendingPreV17Backup = false
@@ -91,23 +154,29 @@ struct FocusStore {
         return state
     }
 
-    private func ensureBackup(armed: inout Bool, at backupURL: URL, error backupError: FocusStoreError) throws {
+    private func ensureBackup(
+        armed: inout Bool,
+        at backupURL: URL,
+        kind: BackupKind,
+        error backupError: FocusStoreError
+    ) throws {
         guard armed else { return }
-        if !hasValidBackup(at: backupURL) && FileManager.default.fileExists(atPath: url.path) {
+        if FileManager.default.fileExists(atPath: url.path) {
             let originalData = try Data(contentsOf: url)
-            do {
-                try originalData.write(to: backupURL, options: .atomic)
-            } catch {
-                throw backupError
+            if !hasValidBackup(at: backupURL, kind: kind, matchingSourceBytes: originalData) {
+                do {
+                    try writeVerifiedBackup(originalData, to: backupURL, kind: kind)
+                } catch {
+                    throw backupError
+                }
             }
-            guard hasValidBackup(at: backupURL) else { throw backupError }
         }
         armed = false
     }
 
     func save(_ state: FocusState) throws {
-        try ensureBackup(armed: &backupGuard.pendingLegacyBackup, at: legacyBackupURL, error: .legacyBackupUnavailable)
-        try ensureBackup(armed: &backupGuard.pendingPreV17Backup, at: preV17BackupURL, error: .preV17BackupUnavailable)
+        try ensureBackup(armed: &backupGuard.pendingLegacyBackup, at: legacyBackupURL, kind: .preV11, error: .legacyBackupUnavailable)
+        try ensureBackup(armed: &backupGuard.pendingPreV17Backup, at: preV17BackupURL, kind: .preV17, error: .preV17BackupUnavailable)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         var normalized = state
         normalized.schemaVersion = max(state.schemaVersion, FocusState.currentSchemaVersion)

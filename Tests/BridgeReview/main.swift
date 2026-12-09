@@ -2040,12 +2040,14 @@ do {
     ]).write(to: syncV2Req)
     coord.scanInbox(now: bridgeNow)
     check(coord.pendingProposals.count == 1, "v2 queued for preview")
+    let oldV2ProposalID = coord.pendingProposals[0].id
     p43Timer.renameTodo(id: m1ID, title: "用户刚刚手改标题")
-    let staleOutcome = coord.confirmPendingItem(id: coord.pendingProposals[0].id, now: bridgeNow)
+    let staleOutcome = coord.confirmPendingItem(id: oldV2ProposalID, now: bridgeNow)
     check(staleOutcome == .previewStaleRefreshed &&
           coord.pendingProposals.count == 1 &&
+          coord.pendingProposals[0].id != oldV2ProposalID &&
           coord.pendingProposals[0].staleRefreshNotice != nil,
-          "local rename during open preview catches drift and refreshes diff without silent overwrite")
+          "local rename during open preview catches drift, issues fresh UUID, and refreshes diff without silent overwrite")
     let v2Confirm = coord.confirmPendingItem(id: coord.pendingProposals[0].id, now: bridgeNow)
     if case .applied = v2Confirm { checks += 1 } else { fatalError("confirming refreshed v2 proposal failed") }
     let m2AfterV2 = p43Timer.state.todos.first { $0.externalID == "m-2" }!
@@ -2146,28 +2148,47 @@ do {
     coord.setExportRecentSessions(false)
     check(!FileManager.default.fileExists(atPath: recentExportURL.path), "recent_sessions.json deleted when opted back out")
 
-    // 8b. Symlink and >1 MB oversized files in inbox/ are quarantined without leaking or queuing
+    // 8b. R1: Symlink, directory, and >1 MB oversized files in inbox/ are rejected WITHOUT reading or moving, while valid siblings still queue
     let symlinkReqURL = inboxDir.appendingPathComponent("08_symlink.req.json")
     try FileManager.default.createSymbolicLink(at: symlinkReqURL, withDestinationURL: p43Store.url)
+    let dirReqURL = inboxDir.appendingPathComponent("08b_dir.req.json")
+    try FileManager.default.createDirectory(at: dirReqURL, withIntermediateDirectories: true)
     let oversizeReqURL = inboxDir.appendingPathComponent("09_oversize.req.json")
     let oversizeData = Data(repeating: 0x20, count: BridgeCoordinator.maxIncomingRequestBytes + 64)
     try oversizeData.write(to: oversizeReqURL)
+    let validSiblingURL = inboxDir.appendingPathComponent("09b_sibling_valid.req.json")
+    try jsonBytes([
+        "schema_version": 1, "source": "muse", "created_at": bridgeNowUTC,
+        "idempotency_key": "sibling-valid-1", "op": "propose_reflection",
+        "day_key": FocusRecord.dayKey(for: bridgeNow), "takeaway": "同目录合法请求仍可入队"
+    ]).write(to: validSiblingURL)
     coord.scanInbox(now: bridgeNow)
     let rejectedAfterGuard = try FileManager.default.contentsOfDirectory(at: rejectedDir, includingPropertiesForKeys: nil).map(\.lastPathComponent)
-    check(rejectedAfterGuard.contains("08_symlink.req.json") &&
-          rejectedAfterGuard.contains("09_oversize.req.json") &&
-          !FileManager.default.fileExists(atPath: symlinkReqURL.path) &&
-          !FileManager.default.fileExists(atPath: oversizeReqURL.path) &&
-          coord.pendingProposals.isEmpty,
-          "inbox symlink and >1MB oversized requests are quarantined into rejected/ without queuing")
+    check(!rejectedAfterGuard.contains("08_symlink.req.json") &&
+          !rejectedAfterGuard.contains("08b_dir.req.json") &&
+          !rejectedAfterGuard.contains("09_oversize.req.json") &&
+          FileManager.default.fileExists(atPath: symlinkReqURL.path) &&
+          FileManager.default.fileExists(atPath: dirReqURL.path) &&
+          FileManager.default.fileExists(atPath: oversizeReqURL.path) &&
+          coord.bridgeError != nil &&
+          coord.pendingProposals.count == 1 &&
+          coord.pendingProposals[0].fileName == "09b_sibling_valid.req.json",
+          "R1 inbox symlink/directory/>1MB files are skipped without reading or moving while valid sibling queues")
+    if let sibID = coord.pendingProposals.first?.id {
+        _ = coord.rejectPendingItem(id: sibID, now: bridgeNow)
+    }
+    try FileManager.default.removeItem(at: symlinkReqURL)
+    try FileManager.default.removeItem(at: dirReqURL)
+    try FileManager.default.removeItem(at: oversizeReqURL)
 
     // 9. stopAndClearLocalExports disables bridgeEnabled and prevents subsequent refresh recreation
-    coord.stopAndClearLocalExports()
+    let stopCleanResult = coord.stopAndClearLocalExports()
     let exportsAfterClear = try FileManager.default.contentsOfDirectory(at: exportsDir, includingPropertiesForKeys: nil)
     coord.refreshExportsIfEnabled()
     let exportsAfterPostClearRefresh = try FileManager.default.contentsOfDirectory(at: exportsDir, includingPropertiesForKeys: nil)
-    check(!coord.config.bridgeEnabled && exportsAfterClear.isEmpty && exportsAfterPostClearRefresh.isEmpty,
-          "stopAndClearLocalExports deletes all exports and disables bridgeEnabled so later refresh writes zero files")
+    check(stopCleanResult.isFullyClean && !coord.config.bridgeEnabled &&
+          exportsAfterClear.isEmpty && exportsAfterPostClearRefresh.isEmpty,
+          "stopAndClearLocalExports deletes all owned exports cleanly and disables bridgeEnabled")
 
     // 10. loadFailed pauses inbox consumption cleanly without removing files
     let lockedSupport = scratch.appendingPathComponent("phase4-3-locked-support")
@@ -2189,5 +2210,241 @@ do {
           FileManager.default.fileExists(atPath: lockedReqURL.path) &&
           lockedCoord.pendingProposals.isEmpty,
           "storage loadFailed pauses inbox scanning and preserves request file untouched")
+
+    // 11. R1 Role-directory symlink boundary + PREVIEW_STALE refresh symlink/oversize/swap guard
+    do {
+        let outsideTarget = scratch.appendingPathComponent("r1-outside-target")
+        try FileManager.default.createDirectory(at: outsideTarget, withIntermediateDirectories: true)
+        let outsideSentinel = outsideTarget.appendingPathComponent("summary.json")
+        try Data("do-not-delete".utf8).write(to: outsideSentinel)
+
+        let symSyncDir = scratch.appendingPathComponent("r1-symlink-sync")
+        try FileManager.default.createDirectory(at: symSyncDir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: symSyncDir.appendingPathComponent("exports"),
+            withDestinationURL: outsideTarget
+        )
+        let r1Coord = BridgeCoordinator(
+            timer: p43Timer,
+            metadataURL: scratch.appendingPathComponent("r1-bridge-state.json"),
+            testDirectoryOverrideURL: symSyncDir
+        )
+        r1Coord.configureDirectoryForTesting(symSyncDir)
+        r1Coord.setBridgeEnabled(true, acknowledgeDisclosure: true)
+        let outsideSentinelBytes = try Data(contentsOf: outsideSentinel)
+        check(r1Coord.bridgeError != nil && outsideSentinelBytes == Data("do-not-delete".utf8),
+              "R1 symlinked exports/ fails closed without overwriting symlink target")
+        let symStop = r1Coord.stopAndClearLocalExports()
+        check(!symStop.isFullyClean && symStop.directoryError != nil &&
+              FileManager.default.fileExists(atPath: outsideSentinel.path) &&
+              r1Coord.bridgeError != nil,
+              "R1 stopAndClearLocalExports refuses symlinked exports/ and never deletes files in target")
+
+        // PREVIEW_STALE refresh when inbox file was replaced by a symlink or >1MB file
+        coord.setAuthorizedScopes(["daily_study_plan"])
+        coord.setBridgeEnabled(true, acknowledgeDisclosure: true)
+        let r1RefreshReq = inboxDir.appendingPathComponent("11_r1_refresh.req.json")
+        try jsonBytes([
+            "schema_version": 1, "source": "muse", "created_at": bridgeNowUTC,
+            "idempotency_key": "r1-stale-swap-1", "op": "upsert_task",
+            "scope": "daily_study_plan", "external_id": "m-1",
+            "title": "准备刷新预览", "tags": ["数学"]
+        ]).write(to: r1RefreshReq)
+        coord.scanInbox(now: bridgeNow)
+        check(coord.pendingProposals.count == 1, "R1 stale swap proposal queued")
+        let swapItemID = coord.pendingProposals[0].id
+        // Swap file on disk to a symlink BEFORE confirmPendingItem runs
+        try FileManager.default.removeItem(at: r1RefreshReq)
+        try FileManager.default.createSymbolicLink(at: r1RefreshReq, withDestinationURL: p43Store.url)
+        let symConfirmOutcome = coord.confirmPendingItem(id: swapItemID, now: bridgeNow)
+        check(symConfirmOutcome == .fileChanged &&
+              coord.pendingProposals.isEmpty &&
+              coord.bridgeError != nil &&
+              FileManager.default.fileExists(atPath: r1RefreshReq.path),
+              "R1 swapping queued file to symlink aborts confirm as .fileChanged without reading or deleting")
+        try FileManager.default.removeItem(at: r1RefreshReq)
+    }
+
+    // 12. R2 Authorization invalidation + newer file preservation on confirm/reject
+    do {
+        coord.setAuthorizedScopes(["daily_study_plan"])
+        coord.setBridgeEnabled(true, acknowledgeDisclosure: true)
+
+        let r2Req = inboxDir.appendingPathComponent("12_r2_auth.req.json")
+        let r2BytesV1 = try jsonBytes([
+            "schema_version": 1, "source": "muse", "created_at": bridgeNowUTC,
+            "idempotency_key": "r2-auth-1", "op": "propose_manual_session",
+            "title": "权限撤销测试", "occurred_day": FocusRecord.dayKey(for: bridgeNow),
+            "time_zone": TimeZone.current.identifier, "recorded_minutes": 15, "is_estimated": false,
+            "scope": "daily_study_plan"
+        ])
+        try r2BytesV1.write(to: r2Req)
+        coord.scanInbox(now: bridgeNow)
+        check(coord.pendingProposals.count == 1, "R2 proposal queued")
+        let revokedScopeID = coord.pendingProposals[0].id
+        coord.setAuthorizedScopes(["other_scope"])
+        check(coord.pendingProposals.isEmpty &&
+              coord.confirmPendingItem(id: revokedScopeID, now: bridgeNow) == .missingItem,
+              "R2 changing authorizedScopes invalidates pendingProposals")
+
+        coord.setAuthorizedScopes(["daily_study_plan"])
+        coord.scanInbox(now: bridgeNow)
+        check(coord.pendingProposals.count == 1, "R2 proposal re-queued under restored scope")
+        coord.setBridgeEnabled(false)
+        check(coord.pendingProposals.isEmpty, "R2 disabling bridge invalidates pendingProposals")
+
+        coord.setBridgeEnabled(true, acknowledgeDisclosure: true)
+        check(coord.pendingProposals.count == 1, "R2 proposal queued before directory switch")
+        let altSyncDir = scratch.appendingPathComponent("r2-alt-sync")
+        try FileManager.default.createDirectory(at: altSyncDir, withIntermediateDirectories: true)
+        coord.configureDirectoryForTesting(altSyncDir)
+        check(coord.pendingProposals.isEmpty, "R2 switching sync directory invalidates pendingProposals")
+
+        // Restore main sync dir and verify newer file preservation on confirm & reject
+        coord.configureDirectoryForTesting(p43SyncDir)
+        coord.setBridgeEnabled(true, acknowledgeDisclosure: true)
+        coord.scanInbox(now: bridgeNow)
+        check(coord.pendingProposals.count == 1, "R2 confirm file-change proposal queued")
+        let v1ConfirmID = coord.pendingProposals[0].id
+        let r2BytesV2 = try jsonBytes([
+            "schema_version": 1, "source": "muse", "created_at": bridgeNowUTC,
+            "idempotency_key": "r2-auth-2", "op": "propose_manual_session",
+            "title": "磁盘已被写入的新版本", "occurred_day": FocusRecord.dayKey(for: bridgeNow),
+            "time_zone": TimeZone.current.identifier, "recorded_minutes": 25, "is_estimated": false,
+            "scope": "daily_study_plan"
+        ])
+        try r2BytesV2.write(to: r2Req)
+        let recordsBeforeSwapConfirm = p43Timer.state.records.count
+        let changedConfirm = coord.confirmPendingItem(id: v1ConfirmID, now: bridgeNow)
+        let r2DiskBytesAfterConfirm = try Data(contentsOf: r2Req)
+        check(changedConfirm == .fileChanged &&
+              p43Timer.state.records.count == recordsBeforeSwapConfirm &&
+              r2DiskBytesAfterConfirm == r2BytesV2,
+              "R2 confirm detects file changed on disk, refuses old confirm, and preserves newer file")
+
+        // Now scan v2, replace disk file with v3 BEFORE reject -> reject preserves v3 on disk
+        coord.scanInbox(now: bridgeNow)
+        check(coord.pendingProposals.count == 1, "R2 v2 queued before reject swap")
+        let v2RejectID = coord.pendingProposals[0].id
+        let r2BytesV3 = try jsonBytes([
+            "schema_version": 1, "source": "muse", "created_at": bridgeNowUTC,
+            "idempotency_key": "r2-auth-3", "op": "propose_reflection",
+            "day_key": FocusRecord.dayKey(for: bridgeNow), "takeaway": "保留的最新文件"
+        ])
+        try r2BytesV3.write(to: r2Req)
+        let rejectPreservedOK = coord.rejectPendingItem(id: v2RejectID, now: bridgeNow)
+        let r2DiskBytesAfterReject = try Data(contentsOf: r2Req)
+        check(rejectPreservedOK && r2DiskBytesAfterReject == r2BytesV3,
+              "R2 reject records v2 rejection in ledger and preserves newer v3 file on disk")
+        coord.scanInbox(now: bridgeNow)
+        if let v3ID = coord.pendingProposals.first?.id {
+            _ = coord.rejectPendingItem(id: v3ID, now: bridgeNow)
+        }
+    }
+
+    // 13. R4 Exact owned export file cleanup + metadata/exports error surfacing
+    do {
+        coord.setExportRecentSessions(true)
+        let userFile = exportsDir.appendingPathComponent("user_notes.json")
+        try Data("{\"keep\":true}".utf8).write(to: userFile)
+
+        // Read-only exports/ surfaces recent_sessions.json deletion failure and stopAndClearLocalExports failure
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: exportsDir.path)
+        coord.setExportRecentSessions(false)
+        let deleteFailError = coord.bridgeError
+        let partialStop = coord.stopAndClearLocalExports()
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: exportsDir.path)
+        check(deleteFailError != nil &&
+              !partialStop.isFullyClean &&
+              !partialStop.failedFiles.isEmpty &&
+              coord.bridgeError != nil &&
+              coord.statusNotice == nil &&
+              FileManager.default.fileExists(atPath: userFile.path),
+              "R4 unwritable exports/ surfaces deletion errors cleanly and never touches user_notes.json")
+
+        // Writable exports/ with user_notes.json + read-only metadata dir
+        coord.setBridgeEnabled(true, acknowledgeDisclosure: true)
+        let metaParent = metaURL.deletingLastPathComponent()
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: metaParent.path)
+        let metaFailStop = coord.stopAndClearLocalExports()
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: metaParent.path)
+        check(!metaFailStop.persistedDisabled &&
+              !metaFailStop.isFullyClean &&
+              coord.bridgeError != nil &&
+              coord.statusNotice == nil &&
+              FileManager.default.fileExists(atPath: userFile.path) &&
+              !FileManager.default.fileExists(atPath: exportsDir.appendingPathComponent("summary.json").path),
+              "R4 metadata save failure reports persistedDisabled=false cleanly while still deleting ONLY owned exports")
+        try? FileManager.default.removeItem(at: userFile)
+    }
+
+    // 14. R5 Outbox write failure preserves inbox retry clue without repeating mutations
+    do {
+        let r5MetaURL = scratch.appendingPathComponent("r5-bridge-state.json")
+        let r5Coord = BridgeCoordinator(timer: p43Timer, metadataURL: r5MetaURL, testDirectoryOverrideURL: p43SyncDir)
+        r5Coord.configureDirectoryForTesting(p43SyncDir)
+        r5Coord.setBridgeEnabled(true, acknowledgeDisclosure: true)
+
+        // (a) Confirm while outbox/ is read-only -> master commits once, bridgeError preserved after refreshExports, inbox file kept for retry
+        let r5ConfirmReq = inboxDir.appendingPathComponent("14_r5_confirm.req.json")
+        try jsonBytes([
+            "schema_version": 1, "source": "muse", "created_at": bridgeNowUTC,
+            "idempotency_key": "r5-confirm-retry", "op": "propose_manual_session",
+            "title": "回执失败重试测试", "occurred_day": FocusRecord.dayKey(for: bridgeNow),
+            "time_zone": TimeZone.current.identifier, "recorded_minutes": 18, "is_estimated": false
+        ]).write(to: r5ConfirmReq)
+        r5Coord.scanInbox(now: bridgeNow)
+        let confirmID = r5Coord.pendingProposals[0].id
+        let recsBeforeR5 = p43Timer.state.records.count
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: outboxDir.path)
+        let r5Outcome = r5Coord.confirmPendingItem(id: confirmID, now: bridgeNow)
+        let errAfterConfirmFail = r5Coord.bridgeError
+        // Re-scan while still read-only: duplicate_ignored cannot land receipt, still keeps file and surfaces error
+        r5Coord.scanInbox(now: bridgeNow)
+        let errAfterRoRescan = r5Coord.bridgeError
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: outboxDir.path)
+
+        if case .applied = r5Outcome {
+            check(p43Timer.state.records.count == recsBeforeR5 + 1 &&
+                  errAfterConfirmFail != nil &&
+                  errAfterRoRescan != nil &&
+                  FileManager.default.fileExists(atPath: r5ConfirmReq.path),
+                  "R5 outbox write failure preserves bridgeError and keeps inbox file for retryable receipt")
+        } else { fatalError("R5 confirm should commit master store once") }
+
+        r5Coord.scanInbox(now: bridgeNow)
+        let r5Receipts = try FileManager.default.contentsOfDirectory(at: outboxDir, includingPropertiesForKeys: nil)
+            .map(\.lastPathComponent)
+        check(!FileManager.default.fileExists(atPath: r5ConfirmReq.path) &&
+              p43Timer.state.records.count == recsBeforeR5 + 1 &&
+              r5Receipts.contains { $0.contains("r5-confirm-retry") },
+              "R5 restoring outbox/ writable lands duplicate_ignored receipt on retry with zero duplicate records")
+
+        // (b) Reject while outbox/ is read-only -> ledger records rejection, inbox file kept, writable rescan delivers previously_rejected receipt
+        let r5RejectReq = inboxDir.appendingPathComponent("14_r5_reject.req.json")
+        try jsonBytes([
+            "schema_version": 1, "source": "muse", "created_at": bridgeNowUTC,
+            "idempotency_key": "r5-reject-retry", "op": "propose_reflection",
+            "day_key": FocusRecord.dayKey(for: bridgeNow), "takeaway": "拒绝回执重试"
+        ]).write(to: r5RejectReq)
+        r5Coord.scanInbox(now: bridgeNow)
+        let rejectID = r5Coord.pendingProposals[0].id
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: outboxDir.path)
+        let rejectedOK = r5Coord.rejectPendingItem(id: rejectID, now: bridgeNow)
+        let errAfterRejectFail = r5Coord.bridgeError
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: outboxDir.path)
+        check(rejectedOK && errAfterRejectFail != nil &&
+              FileManager.default.fileExists(atPath: r5RejectReq.path) &&
+              r5Coord.pendingProposals.isEmpty,
+              "R5 reject while outbox/ read-only sets bridgeError and retains inbox file")
+
+        r5Coord.scanInbox(now: bridgeNow)
+        let r5ReceiptsAfterReject = try FileManager.default.contentsOfDirectory(at: outboxDir, includingPropertiesForKeys: nil)
+            .map(\.lastPathComponent)
+        check(!FileManager.default.fileExists(atPath: r5RejectReq.path) &&
+              r5ReceiptsAfterReject.contains { $0.contains("r5-reject-retry") },
+              "R5 restoring outbox/ writable delivers previously_rejected receipt and quarantines inbox file")
+    }
 }
-print("PASS: \(checks) actual TBTimer bridge checks including Phase 4.3 Path A file bridge & privacy tests")
+print("PASS: \(checks) total TBTimer bridge checks including Phase 4.3/4.5 Round 2 closure tests")
