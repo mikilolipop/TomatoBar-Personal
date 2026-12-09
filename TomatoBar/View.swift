@@ -87,7 +87,7 @@ struct GardenPrimaryButtonStyle: ButtonStyle {
     }
 }
 
-private struct GardenSecondaryButtonStyle: ButtonStyle {
+struct GardenSecondaryButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
@@ -209,6 +209,7 @@ struct TBPopoverView: View {
     @AppStorage(TomyPetController.sizeKey) private var tomyPetSize = TomyPetSize.medium.rawValue
     @AppStorage(TomyPetController.lockedKey) private var tomyPetLocked = false
     @State private var editingRecord: FocusRecord?
+    @State private var showingBackfillSheet = false
     @State private var selectedTag: String?
     @State private var showCancelConfirm = false
     @State private var isAddingQuickTodo = false
@@ -254,7 +255,7 @@ struct TBPopoverView: View {
 
     private func syncModalState() {
         sizingContext.hasActiveAlert = showCancelConfirm || showingCustomTagAlert || pendingDeleteTodo != nil
-        sizingContext.hasActiveEditor = editingRecord != nil
+        sizingContext.hasActiveEditor = editingRecord != nil || showingBackfillSheet
     }
 
     var body: some View {
@@ -288,12 +289,18 @@ struct TBPopoverView: View {
         .onChange(of: showingCustomTagAlert) { _ in syncModalState() }
         .onChange(of: pendingDeleteTodo != nil) { _ in syncModalState() }
         .onChange(of: editingRecord != nil) { _ in syncModalState() }
+        .onChange(of: showingBackfillSheet) { _ in syncModalState() }
         .onDisappear {
             syncModalState()
-            if editingRecord == nil && !showCancelConfirm && !showingCustomTagAlert && pendingDeleteTodo == nil {
+            if editingRecord == nil && !showingBackfillSheet && !showCancelConfirm && !showingCustomTagAlert && pendingDeleteTodo == nil {
                 route = .focus
                 intervalsReturnRoute = .focus
                 isAddingQuickTodo = false
+            }
+        }
+        .sheet(isPresented: $showingBackfillSheet) {
+            ManualBackfillSheet(timer: timer, initialDate: Date(), initialTodoID: timer.state.currentTodoID) {
+                showingBackfillSheet = false
             }
         }
         .alert("取消这段专注？", isPresented: $showCancelConfirm) {
@@ -380,27 +387,46 @@ struct TBPopoverView: View {
             }
 
             if timer.state.isTiming {
+                if timer.state.phase == .work && timer.state.timingMode == .gentle && timer.state.reachedTarget {
+                    Text("已达目标 · 顺延记录中")
+                        .font(.caption.weight(.medium))
+                        .foregroundColor(Garden.red)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 3)
+                        .background(Garden.red.opacity(0.10))
+                        .cornerRadius(Garden.cornerSmall)
+                        .frame(maxWidth: .infinity)
+                }
                 Text(timer.timeLeft)
                     .font(.system(size: 40, weight: .medium, design: .rounded).monospacedDigit())
                     .foregroundColor(Garden.red)
                     .frame(maxWidth: .infinity)
                 VStack(spacing: 8) {
+                    if timer.state.phase == .work && timer.state.timingMode == .gentle && timer.state.reachedTarget {
+                        Button { timer.finishGentleWork() } label: {
+                            Text("完成专注（顺延结束）").frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(GardenPrimaryButtonStyle())
+                        .disabled(timer.storageError != nil)
+                    }
                     Button { timer.togglePause() } label: {
                         Text(timer.state.paused ? "继续" : "暂停").frame(maxWidth: .infinity)
                     }
                     .buttonStyle(GardenPrimaryButtonStyle())
                     HStack(spacing: 8) {
-                        Button {
-                            if timer.state.phase == .rest {
-                                timer.skipRest()
-                            } else {
-                                timer.stop()
-                            }
-                        } label: {
-                            Text(timer.state.phase == .work ? "结束并记录" : "跳过休息")
-                                .frame(maxWidth: .infinity)
-                        }.buttonStyle(GardenSecondaryButtonStyle())
-                            .disabled(timer.state.phase == .rest && timer.storageError != nil)
+                        if !(timer.state.phase == .work && timer.state.timingMode == .gentle && timer.state.reachedTarget) {
+                            Button {
+                                if timer.state.phase == .rest {
+                                    timer.skipRest()
+                                } else {
+                                    timer.stop()
+                                }
+                            } label: {
+                                Text(timer.state.phase == .work ? "结束并记录" : "跳过休息")
+                                    .frame(maxWidth: .infinity)
+                            }.buttonStyle(GardenSecondaryButtonStyle())
+                                .disabled(timer.state.phase == .rest && timer.storageError != nil)
+                        }
                         if timer.state.phase == .rest {
                             Button { timer.stop() } label: {
                                 Text("结束本组").frame(maxWidth: .infinity)
@@ -421,12 +447,33 @@ struct TBPopoverView: View {
                             .help("丢弃这段专注，不保存为记录")
                         }
                     }
+                    if timer.state.phase == .work && timer.state.timingMode == .fixed && !timer.state.reachedTarget {
+                        Button { timer.setActiveTimingMode(.gentle) } label: {
+                            Text("本段切为柔性顺延（到点不打断）")
+                                .font(.caption)
+                                .foregroundColor(Garden.muted)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(timer.storageError != nil)
+                    }
                 }
             } else if timer.state.needsAttention {
                 Button("查看到时提醒") { timer.onAttention?() }
                     .buttonStyle(GardenPrimaryButtonStyle())
                     .frame(maxWidth: .infinity)
             } else {
+                HStack(spacing: 6) {
+                    Text("本段模式")
+                        .font(.caption)
+                        .foregroundColor(Garden.muted)
+                    Picker("本段模式", selection: $timer.nextSessionTimingMode) {
+                        Text("固定番茄").tag(FocusTimingMode.fixed)
+                        Text("柔性顺延").tag(FocusTimingMode.gentle)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .disabled(timer.storageError != nil)
+                }
                 HStack(spacing: 8) {
                     Button { timer.startWork() } label: {
                         Text("开始专注")
@@ -461,6 +508,13 @@ struct TBPopoverView: View {
                 }
                 .foregroundColor(Garden.muted)
                 Spacer()
+                Button("+ 补录") {
+                    showingBackfillSheet = true
+                }
+                .buttonStyle(.plain)
+                .foregroundColor(Garden.red)
+                .disabled(timer.storageError != nil)
+                .help("补录忘开计时的专注")
                 Button {
                     withAnimation(.easeInOut(duration: 0.16)) { route = .records }
                 } label: {
@@ -981,8 +1035,12 @@ struct TBPopoverView: View {
                                                 .lineLimit(1)
                                         }
                                         Spacer()
-                                        if !record.completed {
+                                        if record.source == .liveTimer && !record.completed {
                                             Text("提前结束")
+                                        } else if record.source != .liveTimer {
+                                            Text(record.source == .museAssistedConfirmed
+                                                 ? (record.isEstimated ? "Muse补录·估计" : "Muse补录")
+                                                 : (record.isEstimated ? "补录·估计" : "补录"))
                                         }
                                     }
                                     .font(.system(size: 11))

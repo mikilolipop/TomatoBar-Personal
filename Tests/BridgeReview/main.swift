@@ -1771,3 +1771,141 @@ do {
     syncPet.shutdown()
 }
 print("PASS: \(checks) actual TBTimer bridge checks including Phase 0.5C dark mode & WCAG AA tests")
+
+// MARK: - Phase 4.2 Path B Local UX & TBTimer Bridge Tests
+
+do {
+    let p42Dir = scratch.appendingPathComponent("phase4-2-pathb")
+    try FileManager.default.createDirectory(at: p42Dir, withIntermediateDirectories: true)
+    let p42Store = FocusStore(url: p42Dir.appendingPathComponent("sessions.json"))
+    let p42Timer = TBTimer(store: p42Store)
+    p42Timer.workIntervalLength = 25
+
+    // 1. TBTimer per-session gentle overtime (Decision 1A)
+    check(p42Timer.nextSessionTimingMode == .fixed, "TBTimer starts with .fixed nextSessionTimingMode")
+    p42Timer.nextSessionTimingMode = .gentle
+    p42Timer.startWork()
+    check(p42Timer.state.timingMode == .gentle && p42Timer.nextSessionTimingMode == .fixed,
+          "startWork consumes .gentle for active session and immediately resets nextSessionTimingMode to .fixed")
+    p42Timer.stop()
+    check(p42Timer.state.phase == .idle && p42Timer.state.timingMode == .fixed && p42Timer.nextSessionTimingMode == .fixed,
+          "stop resets gentle state cleanly")
+    p42Timer.startWork()
+    check(p42Timer.state.timingMode == .fixed, "next startWork defaults strictly back to .fixed")
+    p42Timer.cancel()
+
+    // Simulate active gentle overtime reaching target via state transition & finishGentleWork()
+    var gSeed = FocusState()
+    let gStart = Date().addingTimeInterval(-1900)
+    gSeed.startWork(name: "柔性桥梁测试", seconds: 1500, tags: ["数学"], timingMode: .gentle, at: gStart)
+    gSeed.tick(at: gStart.addingTimeInterval(1500))
+    check(gSeed.reachedTarget && gSeed.phase == .work && gSeed.deadline == nil, "pre-condition: gentle overtime active")
+    try p42Store.save(gSeed)
+    let gTimer = TBTimer(store: p42Store)
+    // Loaded running session recovers to paused at checkpoint while preserving reachedTarget
+    check(gTimer.state.timingMode == .gentle && gTimer.state.reachedTarget && gTimer.state.paused,
+          "TBTimer reload preserves gentle reachedTarget paused cleanly at checkpoint")
+    gTimer.togglePause()
+    var didRaiseAttention = false
+    gTimer.onAttention = { didRaiseAttention = true }
+    gTimer.finishGentleWork()
+    check(didRaiseAttention && gTimer.state.phase == .workFinished && gTimer.state.timingMode == .fixed &&
+          !gTimer.state.reachedTarget && gTimer.state.records.count == 1 && gTimer.state.records[0].completed,
+          "finishGentleWork persists completed record, raises onAttention, and resets timingMode to .fixed")
+    gTimer.skipRest()
+
+    // 2. Manual durationOnly & exact timed backfill + reviewStats + todayCount isolation
+    let cal = Calendar.current
+    let todayDate = gTimer.now
+    let todayKey = FocusRecord.dayKey(for: todayDate, calendar: cal)
+    let yesterdayDate = cal.date(byAdding: .day, value: -1, to: todayDate)!
+    let yesterdayKey = FocusRecord.dayKey(for: yesterdayDate, calendar: cal)
+
+    let countBeforeBackfill = gTimer.todayCount
+    let yErr = gTimer.addDurationOnlyBackfill(
+        name: "昨日补录练习",
+        occurredDayKey: yesterdayKey,
+        minutes: 45,
+        tags: ["物理"],
+        isEstimated: true
+    )
+    check(yErr == nil, "yesterday durationOnly backfill saves cleanly")
+    let yRec = gTimer.state.records[0]
+    check(yRec.startedAt == nil && yRec.endedAt == nil && yRec.plannedSeconds == nil &&
+          yRec.segments.isEmpty && !yRec.completed && yRec.recordedSeconds == 2700 &&
+          gTimer.todayCount == countBeforeBackfill,
+          "backfill sets nil timestamps/plannedSeconds, completed=false, and does not inflate todayCount")
+
+    let todayStats = gTimer.history.reviewStats(period: .day, date: todayDate, calendar: cal)
+    let yesterdayStats = gTimer.history.reviewStats(period: .day, date: yesterdayDate, calendar: cal)
+    check(todayStats.backfillSeconds == 0 && yesterdayStats.backfillSeconds == 2700 && yesterdayStats.hasEstimated,
+          "reviewStats isolates yesterday 45m backfill from today")
+
+    // Exact backfill overlap check through TBTimer
+    let slotBase = cal.startOfDay(for: yesterdayDate).addingTimeInterval(11 * 3600)
+    check(gTimer.addTimedBackfill(
+        name: "精确补录A",
+        startedAt: slotBase,
+        endedAt: slotBase.addingTimeInterval(25 * 60)
+    ) == nil, "exact timed backfill saves cleanly")
+    check(gTimer.overlappingTimedRecords(
+        start: slotBase.addingTimeInterval(25 * 60),
+        end: slotBase.addingTimeInterval(30 * 60)
+    ).isEmpty, "adjacent 11:25-11:30 reports zero overlap")
+    let hits = gTimer.overlappingTimedRecords(
+        start: slotBase.addingTimeInterval(24 * 60),
+        end: slotBase.addingTimeInterval(30 * 60)
+    )
+    check(hits.count == 1 && hits[0].overlapSeconds == 60, "11:24-11:30 detects 60s overlap through TBTimer")
+
+    // editRecord stamps updatedAt without modifying createdAt or occurredDayKey
+    let beforeCreatedAt = yRec.createdAt
+    check(gTimer.editRecord(id: yRec.id, name: "昨日补录修改", tags: ["物理"], expected: yRec) == nil,
+          "editRecord succeeds on durationOnly record")
+    let editedY = gTimer.state.records.first { $0.id == yRec.id }!
+    check(editedY.createdAt == beforeCreatedAt && editedY.updatedAt != nil && editedY.occurredDayKey == yesterdayKey,
+          "editRecord stamps updatedAt while preserving createdAt and occurredDayKey")
+
+    // 3. Reflection CRUD + FocusHistory publishing + archived completed todo count accuracy
+    gTimer.addTodo("待归档已完成任务", tags: ["英语"])
+    let completedTodoID = gTimer.state.todos.last!.id
+    gTimer.toggleTodo(id: completedTodoID)
+    var seededWithArchive = gTimer.state
+    if let idx = seededWithArchive.todos.firstIndex(where: { $0.id == completedTodoID }) {
+        seededWithArchive.todos[idx].isArchivedBySync = true
+        seededWithArchive.todos[idx].archivedBySyncAt = todayDate
+    }
+    try p42Store.save(seededWithArchive)
+    let archTimer = TBTimer(store: p42Store)
+    check(archTimer.history.reviewStats(period: .day, date: todayDate, calendar: cal).completedTodosCount >= 1,
+          "reviewStats keeps archived completed todos in today's completedTodosCount")
+
+    check(archTimer.addReflection(dayKey: todayKey, todoID: completedTodoID, takeaway: "掌握了桥接契约") == nil,
+          "addReflection saves cleanly")
+    let reflID = archTimer.state.reflections[0].id
+    check(archTimer.history.reflections.count == 1 && !archTimer.history.reflections[0].shareWithMuse,
+          "FocusHistory publishes reflections with default shareWithMuse=false")
+    check(archTimer.setReflectionShared(id: reflID, shared: true) == nil &&
+          archTimer.history.reflections[0].shareWithMuse,
+          "setReflectionShared updates and publishes to FocusHistory")
+    check(archTimer.deleteReflection(id: reflID) == nil && archTimer.history.reflections.isEmpty,
+          "deleteReflection removes and publishes cleanly")
+
+    // 4. loadFailed lock-guard blocks all new 4.2 mutations and preserves corrupt disk bytes
+    let corruptDir = scratch.appendingPathComponent("phase4-2-corrupt")
+    try FileManager.default.createDirectory(at: corruptDir, withIntermediateDirectories: true)
+    let corruptURL = corruptDir.appendingPathComponent("sessions.json")
+    let corruptBytes = Data("{not-json".utf8)
+    try corruptBytes.write(to: corruptURL)
+    let lockedTimer = TBTimer(store: FocusStore(url: corruptURL))
+    check(lockedTimer.storageError != nil, "corrupt store locks TBTimer")
+    let lockedDiskBytes = try Data(contentsOf: corruptURL)
+    check(lockedTimer.addDurationOnlyBackfill(name: "锁库", occurredDayKey: todayKey, minutes: 20) != nil &&
+          lockedTimer.addTimedBackfill(name: "锁库2", startedAt: slotBase, endedAt: slotBase.addingTimeInterval(600)) != nil &&
+          lockedTimer.addReflection(dayKey: todayKey, takeaway: "锁库笔记") != nil &&
+          lockedTimer.setReflectionShared(id: UUID(), shared: true) != nil &&
+          lockedTimer.deleteReflection(id: UUID()) != nil &&
+          lockedDiskBytes == corruptBytes,
+          "loadFailed blocks all backfill and reflection writes and preserves corrupt file bytes")
+}
+print("PASS: \(checks) actual TBTimer bridge checks including Phase 4.2 Path B UX tests")

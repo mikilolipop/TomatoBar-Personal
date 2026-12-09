@@ -1,6 +1,14 @@
 import KeyboardShortcuts
 import SwiftUI
 
+struct FocusReviewStats: Equatable {
+    let liveSeconds: TimeInterval
+    let backfillSeconds: TimeInterval
+    let hasEstimated: Bool
+    let completedTodosCount: Int
+    let reflections: [FocusReflection]
+}
+
 final class FocusHistory: ObservableObject {
     @Published var records: [FocusRecord] = [] {
         didSet {
@@ -10,6 +18,7 @@ final class FocusHistory: ObservableObject {
             }
         }
     }
+    @Published private(set) var reflections: [FocusReflection] = []
     /// Coarse session state the main window's row controls gate on. The deadline itself
     /// stays out: a per-second tick must not publish to the statistics parent.
     struct Session: Equatable {
@@ -25,6 +34,7 @@ final class FocusHistory: ObservableObject {
         var currentTodoID: UUID?
         var draftTags: [String] = []
         var styles: [String: String] = [:]
+        var reflections: [FocusReflection] = []
         var session = Session()
     }
     @Published private(set) var session = Session()
@@ -57,6 +67,7 @@ final class FocusHistory: ObservableObject {
 
     func update(from state: FocusState, storageError: String? = nil) {
         if records != state.records { records = state.records }
+        if reflections != state.reflections { reflections = state.reflections }
         // The main window needs task/style changes, but never the ticking deadline. Phase,
         // pause and storage failure do belong here: row controls gate on them, and they
         // change on transitions, not every tick.
@@ -64,7 +75,7 @@ final class FocusHistory: ObservableObject {
         if live != session { session = live }
         let next = Context(todos: state.todos, projects: state.projects,
                            currentTodoID: state.currentTodoID, draftTags: state.draftTags,
-                           styles: state.categoryStyles, session: live)
+                           styles: state.categoryStyles, reflections: state.reflections, session: live)
         if context != next { context = next }
     }
 
@@ -91,19 +102,57 @@ final class FocusHistory: ObservableObject {
             return (cache.seconds, cache.count)
         }
         let seconds = records.reduce(0) { $0 + $1.seconds(on: day, calendar: calendar) }
-        let targetDayKey = FocusRecord.dayKey(for: day, calendar: calendar)
         let count = records.reduce(0) { total, record in
-            let sameDay: Bool
-            if let endedAt = record.endedAt {
-                sameDay = calendar.isDate(endedAt, inSameDayAs: day)
-            } else {
-                sameDay = record.resolvedOccurredDayKey(calendar: calendar) == targetDayKey
-            }
-            return total + ((record.completed && sameDay) ? 1 : 0)
+            let completedLiveToday = record.source == .liveTimer
+                && record.completed
+                && (record.endedAt.map { calendar.isDate($0, inSameDayAs: day) } ?? false)
+            return total + (completedLiveToday ? 1 : 0)
         }
         todayCache = TodayCache(day: day, calendar: calendar, seconds: seconds, count: count)
         todayRecomputeCount += 1
         return (seconds, count)
+    }
+
+    func reviewStats(period: FocusPeriod, date: Date, calendar: Calendar = .current) -> FocusReviewStats {
+        let interval = period.interval(containing: date, calendar: calendar)
+        var liveSeconds: TimeInterval = 0
+        var backfillSeconds: TimeInterval = 0
+        var hasEstimated = false
+        for record in records {
+            let sec = record.seconds(in: interval, calendar: calendar)
+            guard sec > 0 else { continue }
+            if record.source == .liveTimer {
+                liveSeconds += sec
+            } else {
+                backfillSeconds += sec
+            }
+            if record.isEstimated {
+                hasEstimated = true
+            }
+        }
+        // REQ-F1 / B5: count completed todos whose completedAt falls inside period even if archived by sync.
+        let completedTodosCount = context.todos.filter { todo in
+            guard todo.isCompleted, let completedAt = todo.completedAt else { return false }
+            return completedAt >= interval.start && completedAt < interval.end
+        }.count
+
+        let periodReflections: [FocusReflection]
+        if period == .day {
+            let dayKey = FocusRecord.dayKey(for: date, calendar: calendar)
+            periodReflections = reflections.filter { $0.dayKey == dayKey }
+        } else {
+            let startKey = FocusRecord.dayKey(for: interval.start, calendar: calendar)
+            let endInclusiveKey = FocusRecord.dayKey(for: interval.end.addingTimeInterval(-1), calendar: calendar)
+            periodReflections = reflections.filter { $0.dayKey >= startKey && $0.dayKey <= endInclusiveKey }
+        }
+
+        return FocusReviewStats(
+            liveSeconds: liveSeconds,
+            backfillSeconds: backfillSeconds,
+            hasEstimated: hasEstimated,
+            completedTodosCount: completedTodosCount,
+            reflections: periodReflections
+        )
     }
 
     func summary(period: FocusPeriod, date: Date, category: String? = nil,
@@ -143,6 +192,9 @@ final class TBTimer: ObservableObject {
     @Published private(set) var state = FocusState()
     @Published private(set) var now = Date()
     @Published private(set) var storageError: String?
+    /// Decision 1A: gentle overtime is per-session only and never persisted across launches or sessions.
+    @Published var nextSessionTimingMode: FocusTimingMode = .fixed
+    @Published private(set) var gentleTargetBanner: String?
     private let store: FocusStore
     private var ticker: Foundation.Timer?
     private var calendarObservers: [NSObjectProtocol] = []
@@ -211,10 +263,17 @@ final class TBTimer: ObservableObject {
     }
 
     var timeLeft: String {
+        if state.phase == .work && state.timingMode == .gentle && state.reachedTarget {
+            let over = Int(state.overtimeSeconds(at: now))
+            return String(format: "+%02d:%02d", over / 60, over % 60)
+        }
         let seconds = Int(ceil(state.timeLeft(at: now)))
         return String(format: "%02d:%02d", seconds / 60, seconds % 60)
     }
     var phaseLabel: String {
+        if state.phase == .work && state.timingMode == .gentle && state.reachedTarget {
+            return state.paused ? "柔性顺延已暂停" : "已达目标 · 顺延中"
+        }
         switch state.phase {
         case .idle: return "准备开始"
         case .work: return state.paused ? "专注已暂停" : "正在专注"
@@ -430,8 +489,11 @@ final class TBTimer: ObservableObject {
         else if state.needsAttention { onAttention?() }
         else { startWork() }
     }
-    func startWork() {
+    func startWork(timingMode: FocusTimingMode? = nil) {
         guard storageError == nil else { return }
+        let effectiveMode = timingMode ?? nextSessionTimingMode
+        nextSessionTimingMode = .fixed
+        gentleTargetBanner = nil
         let todoID: UUID?
         if let current = state.currentTodo {
             todoID = current.id
@@ -445,13 +507,26 @@ final class TBTimer: ObservableObject {
         let minutes = Self.clamped(workIntervalLength, to: 1...180)
         if let todoID {
             change { $0.startWork(name: eventName, seconds: Double(minutes * 60),
-                                  todoID: todoID, tags: nil, at: $1) }
+                                  todoID: todoID, tags: nil, timingMode: effectiveMode, at: $1) }
         } else {
             let (parsedName, inlineTags) = FocusTodo.parseInput(eventName)
             let effectiveTags = FocusRecord.normalizedTags(state.draftTags + inlineTags)
             change { $0.startWork(name: parsedName, seconds: Double(minutes * 60),
-                                  todoID: nil, tags: effectiveTags, at: $1) }
+                                  todoID: nil, tags: effectiveTags, timingMode: effectiveMode, at: $1) }
         }
+    }
+    func setActiveTimingMode(_ mode: FocusTimingMode) {
+        guard storageError == nil, state.phase == .work, !state.reachedTarget else { return }
+        change { $0.setActiveTimingMode(mode, at: $1) }
+    }
+    func finishGentleWork() {
+        guard storageError == nil else { return }
+        gentleTargetBanner = nil
+        nextSessionTimingMode = .fixed
+        change { $0.finishGentleWork(at: $1) }
+    }
+    func dismissGentleTargetBanner() {
+        gentleTargetBanner = nil
     }
     func startRest() {
         // Same storageError gate as startWork: if the just-completed focus is still only
@@ -461,12 +536,14 @@ final class TBTimer: ObservableObject {
         // completed record — it keeps it in memory and retries the write, and
         // hasUnsavedChanges still guards quitting until the record lands on disk.
         guard storageError == nil else { return }
+        gentleTargetBanner = nil
         let kind: FocusRestKind = isLongRestNext ? .long : .short
         let seconds = Double(max(1, restMinutes) * 60)
         change { $0.startRest(seconds: seconds, kind: kind, at: $1) }
     }
     func skipRest() {
         guard storageError == nil else { return }
+        gentleTargetBanner = nil
         change { $0.skipRest(at: $1) }
     }
     func togglePause() {
@@ -475,11 +552,17 @@ final class TBTimer: ObservableObject {
         }
     }
     func pause() { change { $0.pause(at: $1) } }
-    func stop() { change { $0.stop(at: $1) } }
+    func stop() {
+        gentleTargetBanner = nil
+        nextSessionTimingMode = .fixed
+        change { $0.stop(at: $1) }
+    }
     // Not gated on storageError like startWork: cancelling only leaves the running state,
     // so it must work even when the disk is unwritable (persist() handles the failure).
     func cancel() {
         let wasWork = (state.phase == .work)
+        gentleTargetBanner = nil
+        nextSessionTimingMode = .fixed
         change { $0.cancel(at: $1) }
         if wasWork && state.phase == .idle {
             onWorkCancelled?()
@@ -505,8 +588,9 @@ final class TBTimer: ObservableObject {
         guard !loadFailed else { return "记录未能读取，暂时无法编辑。" }
         var updated = state
         do {
-            try updated.editRecord(id: id, name: name, tags: tags, styleChanges: styleChanges, expected: expected)
-            updated.checkpoint = Date()
+            let editNow = Date()
+            try updated.editRecord(id: id, name: name, tags: tags, styleChanges: styleChanges, expected: expected, at: editNow)
+            updated.checkpoint = editNow
             try store.save(updated)
             state = updated
             storageError = nil
@@ -545,6 +629,155 @@ final class TBTimer: ObservableObject {
             return error.localizedDescription
         } catch {
             return "保存失败，记录尚未删除。请检查磁盘空间后重试。"
+        }
+    }
+
+    private func commitAtomicMutation(
+        lockedMessage: String = "记录未能读取或存储锁定，暂时无法保存。",
+        saveFailMessage: String = "保存失败，修改尚未写入。请检查磁盘空间后重试。",
+        _ mutate: (inout FocusState, Date) throws -> Void
+    ) -> String? {
+        guard !loadFailed, storageError == nil else { return lockedMessage }
+        let freshNow = Date()
+        var updated = state
+        do {
+            try mutate(&updated, freshNow)
+            updated.checkpoint = freshNow
+            try store.save(updated)
+            state = updated
+            storageError = nil
+            now = freshNow
+            history.updateCalendar(at: freshNow)
+            history.update(from: updated, storageError: storageError)
+            lastSave = freshNow
+            lastFailedSave = .distantPast
+            return nil
+        } catch let error as LocalizedError {
+            return error.errorDescription ?? saveFailMessage
+        } catch {
+            return saveFailMessage
+        }
+    }
+
+    func overlappingTimedRecords(start: Date, end: Date) -> [FocusOverlapInfo] {
+        state.overlappingTimedRecords(start: start, end: end)
+    }
+
+    func similarDurationOnlyCandidates(occurredDayKey: String, todoID: UUID?, name: String) -> [FocusRecord] {
+        state.similarDurationOnlyCandidates(occurredDayKey: occurredDayKey, todoID: todoID, name: name)
+    }
+
+    @discardableResult
+    func addDurationOnlyBackfill(
+        name: String,
+        occurredDayKey: String,
+        timeZoneIdentifier: String = TimeZone.current.identifier,
+        minutes: Int,
+        tags: [String]? = nil,
+        todoID: UUID? = nil,
+        isEstimated: Bool = true
+    ) -> String? {
+        commitAtomicMutation { state, freshNow in
+            _ = try state.addDurationOnlyBackfill(
+                name: name,
+                occurredDayKey: occurredDayKey,
+                timeZoneIdentifier: timeZoneIdentifier,
+                minutes: minutes,
+                tags: tags,
+                todoID: todoID,
+                source: .manualLocal,
+                isEstimated: isEstimated,
+                completed: false,
+                at: freshNow
+            )
+        }
+    }
+
+    @discardableResult
+    func addTimedBackfill(
+        name: String,
+        startedAt: Date,
+        endedAt: Date,
+        tags: [String]? = nil,
+        todoID: UUID? = nil,
+        isEstimated: Bool = false
+    ) -> String? {
+        commitAtomicMutation { state, freshNow in
+            _ = try state.addTimedBackfill(
+                name: name,
+                startedAt: startedAt,
+                endedAt: endedAt,
+                tags: tags,
+                todoID: todoID,
+                source: .manualLocal,
+                isEstimated: isEstimated,
+                completed: false,
+                timeZoneIdentifier: TimeZone.current.identifier,
+                at: freshNow
+            )
+        }
+    }
+
+    @discardableResult
+    func addReflection(
+        dayKey: String,
+        todoID: UUID? = nil,
+        recordID: UUID? = nil,
+        takeaway: String,
+        blocker: String? = nil,
+        moodTag: String? = nil,
+        shareWithMuse: Bool = false
+    ) -> String? {
+        commitAtomicMutation { state, freshNow in
+            guard state.addReflection(
+                dayKey: dayKey,
+                todoID: todoID,
+                recordID: recordID,
+                takeaway: takeaway,
+                blocker: blocker,
+                moodTag: moodTag,
+                shareWithMuse: shareWithMuse,
+                source: .local,
+                at: freshNow
+            ) != nil else {
+                throw RecordEditError.emptyName
+            }
+        }
+    }
+
+    @discardableResult
+    func updateReflection(
+        id: UUID,
+        takeaway: String?,
+        blocker: String?,
+        moodTag: String?,
+        shareWithMuse: Bool?
+    ) -> String? {
+        commitAtomicMutation { state, freshNow in
+            guard state.updateReflection(
+                id: id,
+                takeaway: takeaway,
+                blocker: blocker,
+                moodTag: moodTag,
+                shareWithMuse: shareWithMuse,
+                at: freshNow
+            ) else {
+                throw RecordEditError.emptyName
+            }
+        }
+    }
+
+    @discardableResult
+    func setReflectionShared(id: UUID, shared: Bool) -> String? {
+        commitAtomicMutation { state, freshNow in
+            _ = state.setReflectionShared(id: id, shared: shared, at: freshNow)
+        }
+    }
+
+    @discardableResult
+    func deleteReflection(id: UUID) -> String? {
+        commitAtomicMutation { state, _ in
+            _ = state.deleteReflection(id: id)
         }
     }
 
@@ -631,6 +864,15 @@ final class TBTimer: ObservableObject {
     /// countdown do not lag until the next 1Hz wakeup.
     func systemClockDidChange(at freshNow: Date = Date(), calendar: Calendar = .current) {
         refreshCalendarIfNeeded(at: freshNow, calendar: calendar)
+        if state.phase == .work && !state.paused && state.timingMode == .gentle &&
+            abs(freshNow.timeIntervalSince(now)) > 120 {
+            state.recover()
+            now = freshNow
+            persist()
+            syncTicker()
+            updateStatus()
+            return
+        }
         if state.isTiming && !state.paused {
             tick()
         } else if now != freshNow {
@@ -659,9 +901,15 @@ final class TBTimer: ObservableObject {
             return
         }
         let previous = state.phase
+        let wasReached = state.reachedTarget
         now = freshNow
         state.tick(at: now)
-        if previous != state.phase || (now.timeIntervalSince(lastSave) >= 5 && now.timeIntervalSince(lastFailedSave) >= 30) {
+        let reachedNow = !wasReached && state.reachedTarget
+        if reachedNow {
+            gentleTargetBanner = "已达 \(Int(state.planned / 60)) 分钟目标，正在顺延记录中，随时可点击「完成专注」"
+        }
+        if previous != state.phase || reachedNow ||
+            (now.timeIntervalSince(lastSave) >= 5 && now.timeIntervalSince(lastFailedSave) >= 30) {
             persist()
         }
         if previous != state.phase { syncTicker() }

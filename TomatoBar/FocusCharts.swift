@@ -399,6 +399,9 @@ struct FocusChart: View {
     private var dayTimedRecords: [FocusRecord] {
         summary.records.filter { $0.precision == .timedSegments }
     }
+    private var dayDurationOnlyRecords: [FocusRecord] {
+        summary.records.filter { $0.precision == .durationOnly }
+    }
     private func rows(width: CGFloat) -> [[FocusRecord]] {
         var result: [[FocusRecord]] = [[]]
         var used: CGFloat = 0
@@ -470,6 +473,48 @@ struct FocusChart: View {
                                     .accessibilityLabel("编辑专注：\(record.name)")
                             }
                         }
+                    }
+                    if !dayDurationOnlyRecords.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("未指定时段补录（计入总计，不绘入小时块）")
+                                .font(.caption2)
+                                .foregroundColor(Garden.muted)
+                            ForEach(dayDurationOnlyRecords) { record in
+                                Button { onRecord(record) } label: {
+                                    HStack(spacing: 6) {
+                                        Circle()
+                                            .fill(Garden.color(record.category, styles: styles))
+                                            .frame(width: 7, height: 7)
+                                        Text(record.name)
+                                            .font(.caption.weight(.medium))
+                                            .lineLimit(1)
+                                        Text(focusDuration(record.seconds(in: summary.interval)))
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundColor(Garden.muted)
+                                        if record.isEstimated {
+                                            Text("估计")
+                                                .font(.caption2)
+                                                .foregroundColor(Garden.muted)
+                                                .padding(.horizontal, 4)
+                                                .padding(.vertical, 1)
+                                                .background(Garden.chipMutedBackground)
+                                                .cornerRadius(3)
+                                        }
+                                        Spacer()
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                                    .background(Garden.surface)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: Garden.cornerSmall)
+                                            .stroke(Garden.line, lineWidth: 1)
+                                    )
+                                    .cornerRadius(Garden.cornerSmall)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.top, 4)
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(.trailing, 8)
             }

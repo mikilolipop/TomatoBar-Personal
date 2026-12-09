@@ -20,6 +20,12 @@ struct MainWindowView: View {
     @State private var deleteError: String?
     @State private var settings = false
     @State private var expandedTimer = false
+    @State private var showingBackfillSheet = false
+    @State private var showingReflectionSheet = false
+    @State private var editingReflection: FocusReflection?
+    @State private var reflectionSeedTodo: FocusTodo?
+    @State private var justCompletedTodo: FocusTodo?
+    @AppStorage("mainArchivedSyncTodosCollapsed") private var isArchivedSyncTodosCollapsed = true
     @State private var newTodoTitle = ""
     @State private var editingTodoID: UUID?
     @State private var editingTodoTitle = ""
@@ -114,6 +120,22 @@ struct MainWindowView: View {
                 }
                 .padding(.horizontal, 28)
                 .padding(.top, 14)
+                if let completed = justCompletedTodo {
+                    CompletionReflectionToastBar(
+                        todoTitle: completed.title,
+                        isDisabled: history.session.storageError != nil,
+                        onWrite: {
+                            reflectionSeedTodo = completed
+                            justCompletedTodo = nil
+                            showingReflectionSheet = true
+                        },
+                        onSkip: {
+                            justCompletedTodo = nil
+                        }
+                    )
+                    .padding(.horizontal, 28)
+                    .padding(.top, 8)
+                }
                 TimerCard(timer: timer, expanded: $expandedTimer, onOpenSettings: { settings = true })
                     .padding(.horizontal, 28)
                     .padding(.top, 10)
@@ -137,6 +159,34 @@ struct MainWindowView: View {
             }
             .sheet(isPresented: $settings) { MainSettings(timer: timer) { settings = false } }
             .sheet(isPresented: $expandedTimer) { ExpandedTimer(timer: timer) { expandedTimer = false } }
+            .sheet(isPresented: $showingBackfillSheet) {
+                ManualBackfillSheet(timer: timer, initialDate: date, initialTodoID: timer.state.currentTodoID) {
+                    showingBackfillSheet = false
+                }
+            }
+            .sheet(isPresented: $showingReflectionSheet) {
+                ReflectionEditorSheet(
+                    timer: timer,
+                    dayKey: FocusRecord.dayKey(for: justCompletedTodo == nil && reflectionSeedTodo == nil ? date : Date()),
+                    todoID: reflectionSeedTodo?.id,
+                    todoTitle: reflectionSeedTodo?.title
+                ) {
+                    reflectionSeedTodo = nil
+                    showingReflectionSheet = false
+                }
+            }
+            .sheet(item: $editingReflection) { reflection in
+                let linkedTitle = reflection.todoID.flatMap { tid in timer.state.todos.first { $0.id == tid }?.title }
+                ReflectionEditorSheet(
+                    timer: timer,
+                    dayKey: reflection.dayKey,
+                    todoID: reflection.todoID,
+                    todoTitle: linkedTitle,
+                    existing: reflection
+                ) {
+                    editingReflection = nil
+                }
+            }
             .sheet(isPresented: $showingNewProjectSheet) {
                 NewProjectSheet(suggestedTags: timer.state.knownTags.isEmpty ? Garden.suggestedCategories : timer.state.knownTags,
                                 onSave: { name, tags in
@@ -311,7 +361,8 @@ struct MainWindowView: View {
         selectedCategory.map { FocusRecord.sameTag($0, category) } ?? false
     }
     private var summaryPanel: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let stats = history.reviewStats(period: period, date: date)
+        return VStack(alignment: .leading, spacing: 8) {
             Text(period == .day ? (Calendar.current.isDateInToday(date) ? "今日专注" : "当日专注") : period == .week ? "本周专注" : "本月专注")
                 .font(.system(size: 12))
                 .foregroundColor(Garden.muted)
@@ -320,6 +371,21 @@ struct MainWindowView: View {
                 .foregroundColor(Garden.red)
                 .minimumScaleFactor(0.72)
                 .lineLimit(1)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    Text("计时 \(focusDuration(stats.liveSeconds))")
+                    if stats.backfillSeconds > 0 {
+                        Text("补录 \(focusDuration(stats.backfillSeconds))\(stats.hasEstimated ? "≈" : "")")
+                    }
+                }
+                HStack(spacing: 8) {
+                    Text("完成任务 \(stats.completedTodosCount) 项")
+                    Text("·")
+                    Text("成果笔记 \(stats.reflections.count) 条")
+                }
+            }
+            .font(.system(size: 11))
+            .foregroundColor(Garden.muted)
             ScrollView {
                 VStack(spacing: 7) {
                     ForEach(showAllCategories ? summary.categories : Array(summary.categories.prefix(5))) { category in
@@ -365,8 +431,12 @@ struct MainWindowView: View {
                 )
             VStack(alignment: .leading, spacing: 10) {
                 let rows = visibleRecords
+                let periodStats = history.reviewStats(period: period, date: date)
                 recordHeader(count: rows.count)
                 recordList(rows: rows)
+                if !periodStats.reflections.isEmpty {
+                    reflectionsStrip(periodStats.reflections)
+                }
             }
             .padding(14)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -449,8 +519,9 @@ struct MainWindowView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
                         let activeProjects = timer.state.projects.filter { !$0.isCompleted }
-                        let looseTodos = timer.state.todos.filter { $0.projectID == nil }
+                        let looseTodos = timer.state.todos.filter { $0.projectID == nil && !$0.isArchivedBySync }
                         let completedProjects = timer.state.projects.filter { $0.isCompleted }
+                        let archivedSyncTodos = timer.state.todos.filter { $0.isArchivedBySync }
 
                         ForEach(activeProjects) { project in
                             projectCard(project)
@@ -462,6 +533,10 @@ struct MainWindowView: View {
 
                         if !completedProjects.isEmpty {
                             completedProjectsSection(completedProjects: completedProjects)
+                        }
+
+                        if !archivedSyncTodos.isEmpty {
+                            archivedSyncTodosSection(archivedSyncTodos)
                         }
                     }
                     .padding(.trailing, 6)
@@ -511,7 +586,7 @@ struct MainWindowView: View {
     @ViewBuilder
     private func projectCard(_ project: FocusProject) -> some View {
         let isCollapsed = isProjectCollapsed(project.id)
-        let subtasks = timer.state.todos.filter { $0.projectID == project.id }
+        let subtasks = timer.state.todos.filter { $0.projectID == project.id && !$0.isArchivedBySync }
         let completedCount = subtasks.filter(\.isCompleted).count
         let totalCount = subtasks.count
         let projSecs = timer.state.focusSeconds(forProject: project.id)
@@ -922,8 +997,127 @@ struct MainWindowView: View {
                 } else {
                     timer.deleteTodo(id: item.id)
                 }
+            },
+            onToggleTodo: { item in
+                toggleTodoWithPrompt(item)
             }
         )
+    }
+
+    private func toggleTodoWithPrompt(_ todo: FocusTodo) {
+        let wasCompleted = todo.isCompleted
+        timer.toggleTodo(id: todo.id)
+        if history.session.storageError == nil,
+           !wasCompleted,
+           let updated = timer.state.todos.first(where: { $0.id == todo.id }),
+           updated.isCompleted {
+            justCompletedTodo = updated
+        } else if justCompletedTodo?.id == todo.id {
+            justCompletedTodo = nil
+        }
+    }
+
+    @ViewBuilder
+    private func archivedSyncTodosSection(_ archived: [FocusTodo]) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    isArchivedSyncTodosCollapsed.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: isArchivedSyncTodosCollapsed ? "chevron.right" : "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text("已从计划归档 (\(archived.count))")
+                        .font(.caption.weight(.medium))
+                    Spacer()
+                }
+                .foregroundColor(Garden.muted)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+            }
+            .buttonStyle(.plain)
+
+            if !isArchivedSyncTodosCollapsed {
+                ForEach(archived) { todo in
+                    let todoSecs = timer.state.focusSeconds(forTodo: todo.id)
+                    HStack(spacing: 7) {
+                        Image(systemName: todo.isCompleted ? "checkmark.circle.fill" : "archivebox")
+                            .font(.system(size: 12))
+                            .foregroundColor(todo.isCompleted ? Garden.red : Garden.muted)
+                        Text(todo.title)
+                            .font(.caption)
+                            .strikethrough(todo.isCompleted)
+                            .lineLimit(1)
+                        Spacer()
+                        if todoSecs > 0 {
+                            Text(focusDuration(todoSecs))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundColor(Garden.muted)
+                        }
+                    }
+                    .foregroundColor(Garden.muted)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 3)
+                }
+            }
+        }
+        .padding(.top, 2)
+    }
+
+    @ViewBuilder
+    private func reflectionsStrip(_ items: [FocusReflection]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("成果与复盘笔记 (\(items.count))")
+                .font(.caption.weight(.semibold))
+                .foregroundColor(Garden.muted)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(items) { item in
+                        HStack(alignment: .top, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.takeaway)
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .lineLimit(2)
+                                HStack(spacing: 6) {
+                                    Text(item.dayKey)
+                                    if let mood = item.moodTag { Text("· \(mood)") }
+                                    if let blocker = item.blocker { Text("· 卡点：\(blocker)").lineLimit(1) }
+                                }
+                                .font(.caption2)
+                                .foregroundColor(Garden.muted)
+                            }
+                            Spacer(minLength: 6)
+                            Button {
+                                _ = timer.setReflectionShared(id: item.id, shared: !item.shareWithMuse)
+                            } label: {
+                                Text(item.shareWithMuse ? "↗ 已共享" : "🔒 仅本地")
+                                    .font(.caption2.weight(.medium))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(item.shareWithMuse ? Garden.red.opacity(0.12) : Garden.chipMutedBackground)
+                                    .foregroundColor(item.shareWithMuse ? Garden.red : Garden.muted)
+                                    .cornerRadius(4)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(history.session.storageError != nil)
+                            .help(item.shareWithMuse ? "当前允许 Muse 读取，点按改回仅本地" : "仅保存在本机，点按允许 Muse 复盘读取")
+
+                            Button { editingReflection = item } label: {
+                                GardenActionIcon(name: "pencil", pointSize: 11, color: Garden.muted, targetSize: 20)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(history.session.storageError != nil)
+                        }
+                        .padding(7)
+                        .background(Garden.surface)
+                        .cornerRadius(Garden.cornerSmall)
+                    }
+                }
+            }
+            .frame(maxHeight: 110)
+        }
+        .padding(.top, 4)
     }
 
     private func addTodo() {
@@ -934,13 +1128,28 @@ struct MainWindowView: View {
     }
 
     private func recordHeader(count: Int) -> some View {
-        HStack {
+        HStack(spacing: 8) {
             Text(historyTab ? "所有专注记录" : "专注记录").font(.system(size: 17, weight: .semibold))
             if let category = selectedCategory {
                 Button { selectedCategory = nil } label: { Label(category, systemImage: "xmark.circle.fill") }.buttonStyle(.plain).font(.caption).foregroundColor(Garden.red)
             }
             Text("\(count) 段").font(.caption).foregroundColor(Garden.muted)
             Spacer()
+            if !historyTab {
+                Button("+ 补录") {
+                    showingBackfillSheet = true
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(history.session.storageError != nil)
+                Button("记一句") {
+                    reflectionSeedTodo = nil
+                    showingReflectionSheet = true
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(history.session.storageError != nil)
+            }
             if historyTab {
                 Menu(selectedCategory ?? "所有标签") {
                     Button("所有标签") { selectedCategory = nil }
@@ -1024,7 +1233,7 @@ private struct RecordRowView: View {
                 Text(record.name).font(.system(size: 15)).lineLimit(1).help(record.name)
                 Spacer(minLength: 8)
                 recordTags.frame(maxWidth: 140, alignment: .trailing)
-                if !record.completed { Text("提前结束").font(.caption2).foregroundColor(Garden.muted) }
+                recordBadge
             }
         } else {
             // Give the name the full flexible column; metadata no longer competes with
@@ -1034,11 +1243,22 @@ private struct RecordRowView: View {
                 HStack(spacing: 8) {
                     recordTimestamp.fixedSize()
                     recordTags
-                    if !record.completed {
-                        Text("提前结束").font(.caption2).foregroundColor(Garden.muted).fixedSize()
-                    }
+                    recordBadge.fixedSize()
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var recordBadge: some View {
+        if record.source == .liveTimer && !record.completed {
+            Text("提前结束").font(.caption2).foregroundColor(Garden.muted)
+        } else if record.source != .liveTimer {
+            Text(record.source == .museAssistedConfirmed
+                 ? (record.isEstimated ? "Muse补录·估计" : "Muse补录")
+                 : (record.isEstimated ? "补录·估计" : "补录"))
+                .font(.caption2)
+                .foregroundColor(Garden.muted)
         }
     }
 
@@ -1200,13 +1420,29 @@ struct TimerCard: View {
                 }
                 Spacer()
                 if timer.state.isTiming {
-                    Text(timer.timeLeft).font(.system(size: 28, weight: .medium, design: .rounded).monospacedDigit())
-                    if timer.state.phase == .rest {
+                    Text(timer.timeLeft)
+                        .font(.system(size: 28, weight: .medium, design: .rounded).monospacedDigit())
+                        .foregroundColor(timer.state.timingMode == .gentle && timer.state.reachedTarget ? Garden.red : Garden.ink)
+                    if timer.state.phase == .work && timer.state.timingMode == .gentle && timer.state.reachedTarget {
+                        Button("完成专注") { timer.finishGentleWork() }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(timer.storageError != nil)
+                    } else if timer.state.phase == .rest {
                         Button("跳过休息") { timer.skipRest() }
                             .buttonStyle(.bordered)
                             .disabled(timer.storageError != nil)
                     }
                 } else if !timer.state.needsAttention {
+                    Picker("模式", selection: $timer.nextSessionTimingMode) {
+                        Text("固定").tag(FocusTimingMode.fixed)
+                        Text("柔性").tag(FocusTimingMode.gentle)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 94)
+                    .labelsHidden()
+                    .disabled(timer.storageError != nil)
+                    .help("固定：到点弹窗休息；柔性：仅本段到点柔和提示后继续记录")
+
                     WorkDurationPickerPill(
                         selection: timer.workIntervalLength,
                         width: 78,
@@ -1224,6 +1460,17 @@ struct TimerCard: View {
                     .disabled(Self.isPrimaryActionDisabled(phase: timer.state.phase, storageError: timer.storageError))
                 Button { expanded = true } label: { GardenActionIcon(name: "arrow.up.left.and.arrow.down.right") }
                     .buttonStyle(.plain).help("展开倒计时").accessibilityLabel("展开倒计时")
+            }
+            if let banner = timer.gentleTargetBanner, timer.state.phase == .work {
+                HStack(spacing: 8) {
+                    Text(banner).font(.caption).foregroundColor(Garden.red)
+                    Spacer()
+                    Button("完成专注") { timer.finishGentleWork() }
+                        .font(.caption)
+                        .disabled(timer.storageError != nil)
+                    Button("知道了") { timer.dismissGentleTargetBanner() }
+                        .font(.caption)
+                }
             }
             if let error = timer.storageError {
                 HStack(spacing: 10) {
@@ -1276,7 +1523,24 @@ struct ExpandedTimer: View {
             else { Text(timer.state.name).font(.title3).lineLimit(2) }
             Text(timer.state.isTiming ? timer.timeLeft : timer.state.needsAttention ? "完成" : "\(timer.workIntervalLength):00")
                 .font(.system(size: 76, weight: .medium, design: .rounded).monospacedDigit()).foregroundColor(Garden.red)
+            if !timer.state.isTiming && !timer.state.needsAttention {
+                Picker("本段模式", selection: $timer.nextSessionTimingMode) {
+                    Text("固定番茄").tag(FocusTimingMode.fixed)
+                    Text("柔性顺延（仅本段）").tag(FocusTimingMode.gentle)
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 260)
+                .labelsHidden()
+                .disabled(timer.storageError != nil)
+            }
             VStack(spacing: 10) {
+                if timer.state.phase == .work && timer.state.timingMode == .gentle && timer.state.reachedTarget {
+                    Button { timer.finishGentleWork() } label: {
+                        Text("完成专注（顺延结束）").frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(GardenPrimaryButtonStyle())
+                    .disabled(timer.storageError != nil)
+                }
                 Button { timer.primaryAction() } label: {
                     Text(timer.state.isTiming ? (timer.state.paused ? "继续专注" : "暂停") : timer.state.needsAttention ? "查看提醒" : "开始专注")
                         .frame(maxWidth: .infinity)
@@ -1284,16 +1548,18 @@ struct ExpandedTimer: View {
                     .disabled(TimerCard.isPrimaryActionDisabled(phase: timer.state.phase, storageError: timer.storageError))
                 if timer.state.isTiming {
                     HStack(spacing: 10) {
-                        Button {
-                            if timer.state.phase == .rest {
-                                timer.skipRest()
-                            } else {
-                                timer.stop()
-                            }
-                        } label: {
-                            Text(timer.state.phase == .work ? "结束并记录" : "跳过休息").frame(maxWidth: .infinity)
-                        }.buttonStyle(.bordered)
-                            .disabled(timer.state.phase == .rest && timer.storageError != nil)
+                        if !(timer.state.phase == .work && timer.state.timingMode == .gentle && timer.state.reachedTarget) {
+                            Button {
+                                if timer.state.phase == .rest {
+                                    timer.skipRest()
+                                } else {
+                                    timer.stop()
+                                }
+                            } label: {
+                                Text(timer.state.phase == .work ? "结束并记录" : "跳过休息").frame(maxWidth: .infinity)
+                            }.buttonStyle(.bordered)
+                                .disabled(timer.state.phase == .rest && timer.storageError != nil)
+                        }
                         if timer.state.phase == .rest {
                             Button { timer.stop() } label: {
                                 Text("结束本组").frame(maxWidth: .infinity)
@@ -1449,6 +1715,7 @@ struct TodoRowView: View {
     let onStartCustomTag: (UUID) -> Void
     let onNewProject: () -> Void
     let onRequestDelete: (FocusTodo) -> Void
+    let onToggleTodo: (FocusTodo) -> Void
 
     @State private var isHovered = false
 
@@ -1457,7 +1724,7 @@ struct TodoRowView: View {
             if isSubtask {
                 Spacer().frame(width: 14)
             }
-            Button { timer.toggleTodo(id: todo.id) } label: {
+            Button { onToggleTodo(todo) } label: {
                 GardenActionIcon(name: todo.isCompleted ? "checkmark.circle.fill" : "circle", pointSize: 15,
                                  color: todo.isCompleted ? Garden.red : Garden.muted)
             }
@@ -1553,7 +1820,7 @@ struct TodoRowView: View {
                         editingTodoTitle = todo.title
                     }
                     Button(todo.isCompleted ? "标记为未完成" : "标记完成") {
-                        timer.toggleTodo(id: todo.id)
+                        onToggleTodo(todo)
                     }
                     Divider()
                     Button("删除待办", role: .destructive) { onRequestDelete(todo) }

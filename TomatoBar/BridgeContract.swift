@@ -897,7 +897,7 @@ enum BridgeContract {
                 todoID: linkedTodoID,
                 source: .museAssistedConfirmed,
                 isEstimated: isEstimated,
-                completed: true,
+                completed: false,
                 at: now
             ) else {
                 return .failure(.INVALID_SCHEMA)

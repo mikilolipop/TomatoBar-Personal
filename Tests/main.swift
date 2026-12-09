@@ -1742,9 +1742,9 @@ do {
     )
     check(backfill.localStateRevision > revBeforeBackfill, "backfill bumps localStateRevision")
     check(dOnly.startedAt == nil && dOnly.endedAt == nil && dOnly.plannedSeconds == nil && dOnly.segments.isEmpty &&
-          dOnly.recordedSeconds == 2700 && dOnly.precision == .durationOnly && dOnly.isEstimated &&
+          dOnly.recordedSeconds == 2700 && dOnly.precision == .durationOnly && dOnly.isEstimated && !dOnly.completed &&
           dOnly.createdAt == dec09Morning && dOnly.occurredDayKey == "2026-12-08",
-          "durationOnly enforces nil startedAt/endedAt/plannedSeconds, empty segments, independent createdAt")
+          "durationOnly enforces nil startedAt/endedAt/plannedSeconds, empty segments, completed=false, independent createdAt")
 
     // Codable round-trip preserves nil timestamps and durationOnly invariants
     let dOnlyDecoded = try JSONDecoder().decode(FocusState.self, from: JSONEncoder().encode(backfill))

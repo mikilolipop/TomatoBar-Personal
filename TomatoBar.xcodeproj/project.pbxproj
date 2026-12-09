@@ -24,6 +24,7 @@
 		D16000000000000000000010 /* TomyPetModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D16000000000000000000000 /* TomyPetModel.swift */; };
 		D16000000000000000000011 /* TomyDesktopPet.swift in Sources */ = {isa = PBXBuildFile; fileRef = D16000000000000000000001 /* TomyDesktopPet.swift */; };
 		D17000000000000000000010 /* BridgeContract.swift in Sources */ = {isa = PBXBuildFile; fileRef = D17000000000000000000000 /* BridgeContract.swift */; };
+		D17000000000000000000011 /* FocusSheets.swift in Sources */ = {isa = PBXBuildFile; fileRef = D17000000000000000000001 /* FocusSheets.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -52,6 +53,7 @@
 		D16000000000000000000000 /* TomyPetModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TomyPetModel.swift; sourceTree = "<group>"; };
 		D16000000000000000000001 /* TomyDesktopPet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TomyDesktopPet.swift; sourceTree = "<group>"; };
 		D17000000000000000000000 /* BridgeContract.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BridgeContract.swift; sourceTree = "<group>"; };
+		D17000000000000000000001 /* FocusSheets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocusSheets.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -91,6 +93,7 @@
 				D16000000000000000000000 /* TomyPetModel.swift */,
 				D16000000000000000000001 /* TomyDesktopPet.swift */,
 				D17000000000000000000000 /* BridgeContract.swift */,
+				D17000000000000000000001 /* FocusSheets.swift */,
 				D13000000000000000000000 /* LaunchContext.swift */,
 				D12000000000000000000002 /* FocusCharts.swift */,
 				D12000000000000000000001 /* MainWindow.swift */,
@@ -230,6 +233,7 @@
 				D16000000000000000000010 /* TomyPetModel.swift in Sources */,
 				D16000000000000000000011 /* TomyDesktopPet.swift in Sources */,
 				D17000000000000000000010 /* BridgeContract.swift in Sources */,
+				D17000000000000000000011 /* FocusSheets.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

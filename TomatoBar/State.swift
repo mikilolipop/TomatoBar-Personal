@@ -892,10 +892,11 @@ struct FocusState: Codable {
             }
         }
         let canonicalTags = canonicalizedTags(tags)
+        let recordFieldsChanged = (records[index].name != trimmed) || (records[index].tags != canonicalTags)
         records[index].name = trimmed
         records[index].tags = canonicalTags
-        if let updatedAt {
-            // Preserve createdAt & occurredDayKey; only record edit wall time if supplied.
+        if let updatedAt, recordFieldsChanged {
+            // Preserve createdAt & occurredDayKey; only record edit wall time when record fields change.
             records[index].updatedAt = updatedAt
         }
         // Merge only the keys this edit touched, so two editors holding separate drafts
@@ -1252,7 +1253,7 @@ struct FocusState: Codable {
         projectID: UUID? = nil,
         source: FocusRecordSource = .manualLocal,
         isEstimated: Bool = true,
-        completed: Bool = true,
+        completed: Bool = false,
         at now: Date
     ) throws -> FocusRecord {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1298,7 +1299,7 @@ struct FocusState: Codable {
         projectID: UUID? = nil,
         source: FocusRecordSource = .manualLocal,
         isEstimated: Bool = false,
-        completed: Bool = true,
+        completed: Bool = false,
         timeZoneIdentifier: String? = nil,
         at now: Date
     ) throws -> FocusRecord {
