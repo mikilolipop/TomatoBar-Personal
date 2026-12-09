@@ -7,12 +7,15 @@ name: tests
 #
 # `main` is now the personal main branch, so pushes to `main` (and other
 # branches), `v*` tags, and pull requests all run tests/build/codesign checks.
-# This workflow is verification-only and never creates or modifies Releases.
+# This workflow is verification-only: no Releases, Pages deploys, or ref writes.
 on:
   push:
     branches: ['**']
     tags: ['v*']
   pull_request:
+
+permissions:
+  contents: read
 
 # A newer push to the same branch supersedes an in-flight run. macOS minutes
 # count 10x against the private-repo allowance, so do not stack them.
@@ -22,16 +25,33 @@ concurrency:
 
 jobs:
   verify:
-    name: Domain tests + build smoke check
+    name: Domain, MCP and build verification
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-      # Fast, and needs no secrets or signing: scripts/test.sh compiles
-      # State.swift + Log.swift + Analytics.swift + Tests/main.swift with swiftc.
+      # Fast and needs no secrets or signing.
       # Runs first so a logic failure does not burn build minutes.
       - name: Domain tests
         run: sh scripts/test.sh
+
+      - name: MCP adapter checks (offline synthetic fixtures)
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          python3 - <<'PYTEST'
+          import unittest
+
+          suite = unittest.defaultTestLoader.loadTestsFromName("Tests.MCPReview.test_bridge_server")
+          if not suite.countTestCases():
+              raise SystemExit("No MCP adapter tests found")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          if result.testsRun == len(result.skipped):
+              raise SystemExit("No MCP adapter tests executed")
+          raise SystemExit(0 if result.wasSuccessful() else 1)
+          PYTEST
 
       # The project signs Automatically with the user's Personal Team, which the
       # runner has no account for. CI therefore builds unsigned and ad-hoc re-signs the
