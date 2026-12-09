@@ -79,6 +79,7 @@ final class BridgeCoordinator: ObservableObject {
     let timer: TBTimer
     let metadataURL: URL
     private var testDirectoryOverrideURL: URL?
+    private let confirmationClock: () -> Date
 
     /// Test-only hook triggered during genuine PREVIEW_STALE refresh before descriptor-pinned re-read.
     var onBeforeStaleRefreshForTesting: (() -> Void)? = nil
@@ -199,9 +200,11 @@ final class BridgeCoordinator: ObservableObject {
     init(
         timer: TBTimer,
         metadataURL: URL? = nil,
-        testDirectoryOverrideURL: URL? = nil
+        testDirectoryOverrideURL: URL? = nil,
+        confirmationClock: @escaping () -> Date = Date.init
     ) {
         self.timer = timer
+        self.confirmationClock = confirmationClock
         self.testDirectoryOverrideURL = testDirectoryOverrideURL
         self.metadataURL = metadataURL ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("TomatoBarPersonal", isDirectory: true)
@@ -1125,7 +1128,9 @@ final class BridgeCoordinator: ObservableObject {
             return .fileChanged
         }
 
-        let outcome = timer.applyConfirmedBridgeProposal(item.proposal, userChoices: userChoices)
+        let outcome = timer.applyConfirmedBridgeProposal(
+            item.proposal, userChoices: userChoices, clock: confirmationClock
+        )
 
         switch outcome {
         case let .success(receipt):
@@ -1167,6 +1172,13 @@ final class BridgeCoordinator: ObservableObject {
         case let .failure(code):
             if code == .STORAGE_LOCKED {
                 return .storageLocked
+            }
+            if code == .EXPIRED_REQUEST {
+                // The final domain check can outlive the preview's earlier check.
+                // Treat an expired click as a UI result, not a rejected delivery.
+                pendingProposals.removeAll { $0.id == id }
+                scanError = "提案已超过有效时间，本次操作未改变记录或发送回执。"
+                return .rejected(.EXPIRED_REQUEST)
             }
             if code == .PREVIEW_STALE {
                 onBeforeStaleRefreshForTesting?()

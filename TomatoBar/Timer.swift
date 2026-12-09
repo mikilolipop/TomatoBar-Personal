@@ -795,12 +795,13 @@ final class TBTimer: ObservableObject {
 
     func applyConfirmedBridgeProposal(
         _ proposal: BridgePendingProposal,
-        userChoices: [String: BridgeConflictChoice]? = nil
+        userChoices: [String: BridgeConflictChoice]? = nil,
+        clock: () -> Date = Date.init
     ) -> Result<BridgeReceipt, BridgeErrorCode> {
         guard !loadFailed, storageError == nil else {
             return .failure(.STORAGE_LOCKED)
         }
-        let freshNow = Date()
+        let freshNow = clock()
         var updated = state
         let result = BridgeContract.applyConfirmedProposal(
             proposal,

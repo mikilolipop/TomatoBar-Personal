@@ -2567,5 +2567,72 @@ do {
               "R5 quarantine sidecar failure accurately reports file moved to rejected/ instead of falsely claiming it stayed in inbox/")
         try? FileManager.default.removeItem(at: sidecarObstructionDir)
     }
+
+    // 15. The final acceptance check protects the same delivery invariants as the UI precheck.
+    do {
+        func checkConfirmationBoundary(validAtCommit: Bool) throws {
+            let label = validAtCommit ? "valid" : "expired"
+            let root = scratch.appendingPathComponent("confirm-acceptance-\(label)")
+            let sync = root.appendingPathComponent("sync")
+            try FileManager.default.createDirectory(at: sync, withIntermediateDirectories: true)
+            let storeURL = root.appendingPathComponent("sessions.json")
+            let timer = TBTimer(store: FocusStore(url: storeURL))
+            timer.addTodo("Synthetic baseline task", tags: [])
+            let created = Date(timeIntervalSince1970: 1_800_000_000)
+            let edge = created.addingTimeInterval(BridgeContract.acceptanceWindowSeconds)
+            let coordinator = BridgeCoordinator(
+                timer: timer,
+                metadataURL: root.appendingPathComponent("bridge-state.json"),
+                testDirectoryOverrideURL: sync,
+                confirmationClock: { edge.addingTimeInterval(validAtCommit ? 0 : 1) }
+            )
+            coordinator.configureDirectoryForTesting(sync)
+            coordinator.setBridgeEnabled(true, acknowledgeDisclosure: true)
+            let inbox = sync.appendingPathComponent("inbox")
+            let outbox = sync.appendingPathComponent("outbox")
+            let rejected = sync.appendingPathComponent("rejected")
+            let req = inbox.appendingPathComponent("confirmation-boundary.req.json")
+            let key = "confirm-acceptance-\(label)"
+            let bytes = try jsonBytes([
+                "schema_version": 1, "source": "muse",
+                "created_at": BridgeContract.formatISO8601UTC(created),
+                "idempotency_key": key, "op": "upsert_task",
+                "scope": "daily_study_plan", "external_id": key,
+                "title": "Synthetic boundary task"
+            ])
+            try bytes.write(to: req)
+            coordinator.scanInbox(now: edge.addingTimeInterval(-1))
+            guard let proposal = coordinator.pendingProposals.first else {
+                fatalError("boundary fixture must open a valid preview")
+            }
+            let before = try Data(contentsOf: storeURL)
+            let revision = timer.state.localStateRevision
+            let result = coordinator.confirmPendingItem(id: proposal.id, now: edge.addingTimeInterval(-1))
+            let receipts = try FileManager.default.contentsOfDirectory(at: outbox, includingPropertiesForKeys: nil)
+            let rejectedCount = try FileManager.default.contentsOfDirectory(atPath: rejected.path).count
+            if validAtCommit {
+                guard case let .applied(receipt) = result, receipts.count == 1 else {
+                    fatalError("valid confirmation must apply and issue exactly one receipt")
+                }
+                let written = try JSONDecoder().decode(BridgeReceipt.self, from: Data(contentsOf: receipts[0]))
+                check(written.status == "applied" && written.target_id == receipt.target_id &&
+                      written.request_idempotency_key == key &&
+                      timer.state.todos.filter { $0.externalID == key }.count == 1 &&
+                      !FileManager.default.fileExists(atPath: req.path) && rejectedCount == 0,
+                      "valid confirmation adds one task and publishes exactly one success receipt")
+            } else {
+                let after = try Data(contentsOf: storeURL)
+                let retained = try Data(contentsOf: req)
+                check(result == .rejected(.EXPIRED_REQUEST) && coordinator.pendingProposals.isEmpty &&
+                      coordinator.scanError?.contains("有效时间") == true &&
+                      timer.state.localStateRevision == revision && after == before &&
+                      retained == bytes && receipts.isEmpty && rejectedCount == 0,
+                      "expired confirmation only closes the preview, with no business or file side effects")
+            }
+        }
+        try checkConfirmationBoundary(validAtCommit: false)
+        try checkConfirmationBoundary(validAtCommit: true)
+    }
+
 }
 print("PASS: \(checks) total TBTimer bridge checks including Phase 4.3/4.5 Round 2 closure tests")
