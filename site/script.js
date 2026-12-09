@@ -81,18 +81,21 @@
     .then(function (response) { if (!response.ok) throw new Error("Release unavailable"); return response.json(); })
     .then(function (release) {
       if (!Array.isArray(release.assets) || typeof release.tag_name !== "string") return;
+      var tag = /^v?(\d+(?:\.\d+)+(?:-[\w.]+)?)$/.exec(release.tag_name);
+      if (!tag) return;
       var packages = {};
-      release.assets.forEach(function (asset) {
-        var match = /^TomatoBarPersonal-v?[\d.]+(?:-[\w.]+)?\.(dmg|zip)$/.exec(asset.name);
-        if (match && typeof asset.browser_download_url === "string") {
-          var url = new URL(asset.browser_download_url);
-          if (url.origin === "https://github.com" && url.pathname.startsWith("/mikilolipop/TomatoBar-Personal/releases/download/")) {
-            packages[match[1]] = asset;
-          }
-        }
+      // Only a complete, unambiguous pair for this exact tag may replace the static fallback.
+      var base = "https://github.com/mikilolipop/TomatoBar-Personal/releases/download/" + release.tag_name + "/";
+      var consistent = release.assets.every(function (asset) {
+        if (!asset || typeof asset.name !== "string") return false;
+        var match = /^TomatoBarPersonal-v?([\d.]+(?:-[\w.]+)?)\.(dmg|zip)$/.exec(asset.name);
+        if (!match) return true; // Other release attachments, e.g. checksums.
+        var type = match[2];
+        if (match[1] !== tag[1] || asset.browser_download_url !== base + asset.name || packages[type]) return false;
+        packages[type] = asset;
+        return true;
       });
-      // Keep the version and package types consistent.
-      if (packages.dmg && packages.zip) {
+      if (consistent && packages.dmg && packages.zip) {
         ["dmg", "zip"].forEach(function (type) {
           document.querySelectorAll('[data-download="' + type + '"]').forEach(function (link) { link.href = packages[type].browser_download_url; });
           if (Number.isFinite(packages[type].size) && packages[type].size > 0) {
