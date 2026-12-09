@@ -1774,6 +1774,37 @@ do {
 }
 print("PASS: \(checks) actual TBTimer bridge checks including Phase 0.5C dark mode & WCAG AA tests")
 
+// Synthetic clocks; no wall-clock waits, real preference changes or real-user store.
+do {
+    var utc = Calendar(identifier: .gregorian)
+    utc.timeZone = TimeZone(secondsFromGMT: 0)!
+    for seconds: TimeInterval in [172_800, -172_800] {
+        let store = FocusStore(url: scratch.appendingPathComponent("gentle-clock-\(Int(seconds))/sessions.json"))
+        let clockTimer = TBTimer(store: store)
+        clockTimer.startWork(timingMode: .gentle)
+        let checkpoint = clockTimer.state.checkpoint
+        let newWallTime = checkpoint.addingTimeInterval(seconds)
+        let elapsedAtCheckpoint = clockTimer.state.elapsedWorkSeconds(at: checkpoint)
+        clockTimer.systemClockDidChange(at: newWallTime, calendar: utc)
+        check(clockTimer.now == newWallTime && clockTimer.state.phase == .work &&
+              clockTimer.state.paused && !clockTimer.isTickerRunning &&
+              clockTimer.history.calendarDay == utc.startOfDay(for: newWallTime),
+              "large clock jump across a day pauses active gentle work and updates the calendar")
+        let persisted = try store.load()
+        check(persisted.paused && persisted.checkpoint == newWallTime && persisted.records.isEmpty &&
+              persisted.elapsedWorkSeconds(at: newWallTime) == elapsedAtCheckpoint && !persisted.reachedTarget,
+              "forward/backward clock jump never earns focus time or a completed round")
+    }
+    let fixed = TBTimer(store: FocusStore(url: scratch.appendingPathComponent("fixed-clock/sessions.json")))
+    fixed.startWork(timingMode: .fixed)
+    let originalDeadline = fixed.state.deadline!
+    let jumped = originalDeadline.addingTimeInterval(172_800)
+    fixed.systemClockDidChange(at: jumped, calendar: utc)
+    check(fixed.now == jumped && fixed.state.phase == .workFinished &&
+          fixed.state.records.first?.endedAt == originalDeadline,
+          "fixed timer receives the exact injected clock and caps completion at its existing deadline")
+}
+
 // MARK: - Phase 4.2 Path B Local UX & TBTimer Bridge Tests
 
 do {

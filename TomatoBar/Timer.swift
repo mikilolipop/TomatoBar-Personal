@@ -980,9 +980,12 @@ final class TBTimer: ObservableObject {
     /// within the same day; a running session ticks at once so its deadline check and
     /// countdown do not lag until the next 1Hz wakeup.
     func systemClockDidChange(at freshNow: Date = Date(), calendar: Calendar = .current) {
+        // A day rollover publishes freshNow. Compare with the last observed clock
+        // before that publication, or a jump across midnight looks zero seconds long.
+        let previousNow = now
         refreshCalendarIfNeeded(at: freshNow, calendar: calendar)
         if state.phase == .work && !state.paused && state.timingMode == .gentle &&
-            abs(freshNow.timeIntervalSince(now)) > 120 {
+            abs(freshNow.timeIntervalSince(previousNow)) > 120 {
             state.recover()
             now = freshNow
             persist()
@@ -991,7 +994,7 @@ final class TBTimer: ObservableObject {
             return
         }
         if state.isTiming && !state.paused {
-            tick()
+            tick(at: freshNow, calendar: calendar)
         } else if now != freshNow {
             now = freshNow
         }
@@ -1007,11 +1010,10 @@ final class TBTimer: ObservableObject {
         updateStatus()
         if state.needsAttention && previous != state.phase { onAttention?() }
     }
-    private func tick() {
-        let freshNow = Date()
-        let calendarChanged = history.updateCalendar(at: freshNow)
+    private func tick(at freshNow: Date = Date(), calendar: Calendar = .current) {
+        let calendarChanged = history.updateCalendar(at: freshNow, calendar: calendar)
         guard state.isTiming && !state.paused else {
-            if calendarChanged || !Calendar.current.isDate(now, inSameDayAs: freshNow) {
+            if calendarChanged || !calendar.isDate(now, inSameDayAs: freshNow) {
                 now = freshNow
             }
             syncTicker()
