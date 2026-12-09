@@ -29,6 +29,7 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
     private var anchorWindow: NSWindow?
     private var statusBarItem: NSStatusItem?
     private var model: TBTimer!
+    private(set) var bridgeCoordinator: BridgeCoordinator?
     private let reminder = TBReminder()
     private var launchContext = LaunchContext()
     private(set) var petController: TomyPetController?
@@ -79,6 +80,13 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
         applyAppearanceIfNeeded()
         LaunchAtLogin.migrateIfNeeded()
         model = TBTimer()
+        let bridge = BridgeCoordinator(timer: model)
+        bridgeCoordinator = bridge
+        model.onStateCommitted = { [weak bridge] in
+            bridge?.refreshExportsIfEnabled()
+        }
+        bridge.refreshExportsIfEnabled()
+        bridge.scanInboxIfEnabled()
         let pet = TomyPetController(timer: model)
         pet.setup()
         petController = pet
@@ -114,7 +122,10 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
         }
     }
     @objc private func willSleep() { model.pause() }
-    @objc private func didWake() { model?.refreshCalendarIfNeeded() }
+    @objc private func didWake() {
+        model?.refreshCalendarIfNeeded()
+        bridgeCoordinator?.scanInboxIfEnabled()
+    }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         model.pause()
         guard model.hasUnsavedChanges else { return .terminateNow }
@@ -133,6 +144,8 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
         if model.state.needsAttention { reminder.show(timer: model) }
         return true
     }
+    /// §6.2: Retained strictly for human shortcut invocation; excluded from Agent bridge contract
+    /// (hiding this scheme is not OS-level process isolation).
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls where url.scheme?.lowercased() == "tomatobar-personal" {
             if url.host?.lowercased() == "startstop" { model.primaryAction() }
@@ -149,7 +162,7 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
             window.backgroundColor = Garden.paperNSColor
             window.isReleasedWhenClosed = false
             window.delegate = self
-            let hosting = NSHostingController(rootView: MainWindowView(timer: model, history: model.history))
+            let hosting = NSHostingController(rootView: MainWindowView(timer: model, history: model.history, bridge: bridgeCoordinator))
             if #available(macOS 13.0, *) { hosting.sizingOptions = [] }
             window.contentViewController = hosting
             // Assigning contentViewController overwrites contentMinSize with the view
@@ -169,7 +182,10 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
         model.windowActivity.visible = true
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
-    func windowDidBecomeKey(_ notification: Notification) { model.windowActivity.visible = true }
+    func windowDidBecomeKey(_ notification: Notification) {
+        model.windowActivity.visible = true
+        bridgeCoordinator?.scanInboxIfEnabled()
+    }
     func windowDidResignKey(_ notification: Notification) { model.windowActivity.visible = false }
     func windowDidMiniaturize(_ notification: Notification) { model.windowActivity.visible = false }
     func windowDidDeminiaturize(_ notification: Notification) { model.windowActivity.visible = true }
@@ -325,7 +341,7 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
             return existing
         }
         let controller = PopoverHostingController(
-            rootView: TBPopoverView(timer: model, sizingContext: popoverSizingContext)
+            rootView: TBPopoverView(timer: model, sizingContext: popoverSizingContext, bridge: bridgeCoordinator)
         )
         controller.onLayout = { [weak self] in
             self?.schedulePopoverSizeSync()
@@ -348,6 +364,7 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
 
     func showPopover(_ sender: AnyObject?) {
         model?.refreshCalendarIfNeeded()
+        bridgeCoordinator?.scanInboxIfEnabled()
         guard let button = statusBarItem?.button,
               let anchor = syncAnchorWindow(for: button),
               let anchorView = anchor.contentView else { return }

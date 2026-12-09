@@ -9,6 +9,7 @@ struct MainWindowView: View {
     // cannot re-evaluate this whole page.
     let timer: TBTimer
     @ObservedObject var history: FocusHistory
+    var bridge: BridgeCoordinator? = nil
     @State private var period = FocusPeriod.day
     @State private var date = Date()
     @State private var selectedCategory: String?
@@ -20,6 +21,7 @@ struct MainWindowView: View {
     @State private var deleteError: String?
     @State private var settings = false
     @State private var expandedTimer = false
+    @State private var showingBridgeReview = false
     @State private var showingBackfillSheet = false
     @State private var showingReflectionSheet = false
     @State private var editingReflection: FocusReflection?
@@ -98,6 +100,14 @@ struct MainWindowView: View {
                         }.padding(.vertical, 6).padding(.horizontal, 10)
                             .background(Garden.red.opacity(0.08)).cornerRadius(6)
                     }
+                    if let bridge {
+                        BridgePendingBanner(
+                            bridge: bridge,
+                            isStorageLocked: history.session.storageError != nil,
+                            onOpenReview: { showingBridgeReview = true },
+                            onOpenSettings: { settings = true }
+                        )
+                    }
                     if historyTab {
                         let rows = visibleRecords
                         VStack(alignment: .leading, spacing: 10) {
@@ -157,8 +167,15 @@ struct MainWindowView: View {
                         return error
                     }).padding(24).frame(width: 440, height: 430).background(Garden.paper)
             }
-            .sheet(isPresented: $settings) { MainSettings(timer: timer) { settings = false } }
+            .sheet(isPresented: $settings) { MainSettings(timer: timer, bridge: bridge) { settings = false } }
             .sheet(isPresented: $expandedTimer) { ExpandedTimer(timer: timer) { expandedTimer = false } }
+            .sheet(isPresented: $showingBridgeReview) {
+                if let bridge {
+                    BridgeProposalReviewSheet(bridge: bridge, timer: timer) {
+                        showingBridgeReview = false
+                    }
+                }
+            }
             .sheet(isPresented: $showingBackfillSheet) {
                 ManualBackfillSheet(timer: timer, initialDate: date, initialTodoID: timer.state.currentTodoID) {
                     showingBackfillSheet = false
@@ -1604,6 +1621,7 @@ struct ExpandedTimer: View {
 
 struct MainSettings: View {
     @ObservedObject var timer: TBTimer
+    var bridge: BridgeCoordinator? = nil
     let close: () -> Void
     @AppStorage("gentleAnimations") private var animations = true
     @AppStorage(AppAppearance.defaultsKey) private var appAppearanceRaw = AppAppearance.system.rawValue
@@ -1627,76 +1645,85 @@ struct MainSettings: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack { Text("设置").font(.title2); Spacer(); Button("完成", action: close).keyboardShortcut(.cancelAction) }
-            GardenNumberInputRow(title: "专注", value: $timer.workIntervalLength, range: 1...180, unit: "分钟")
-            GardenNumberInputRow(title: "短休息", value: $timer.shortRestIntervalLength, range: 1...60, unit: "分钟")
-            GardenNumberInputRow(title: "长休息", value: $timer.longRestIntervalLength, range: 1...60, unit: "分钟")
-            GardenNumberInputRow(title: "每组", value: $timer.workIntervalsInSet, range: 1...10, unit: "个番茄")
-            Divider()
-            HStack(spacing: 10) {
-                Text("外观").font(.system(size: 13))
-                Spacer()
-                Picker("", selection: Binding(
-                    get: { AppAppearance.fromRaw(appAppearanceRaw) },
-                    set: { next in
-                        appAppearanceRaw = next.rawValue
-                        AppAppearance.apply(next)
-                    }
-                )) {
-                    ForEach(AppAppearance.allCases, id: \.self) { mode in
-                        Text(mode.title).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 220)
-                .accessibilityLabel("外观")
-            }
-            .onChange(of: appAppearanceRaw) { raw in
-                AppAppearance.apply(AppAppearance.fromRaw(raw))
-            }
-            Divider()
-            Toggle("桌面伴侣 · 番茄仔 Tomy", isOn: $showDesktopPet)
-            if showDesktopPet {
-                VStack(alignment: .leading, spacing: 8) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    GardenNumberInputRow(title: "专注", value: $timer.workIntervalLength, range: 1...180, unit: "分钟")
+                    GardenNumberInputRow(title: "短休息", value: $timer.shortRestIntervalLength, range: 1...60, unit: "分钟")
+                    GardenNumberInputRow(title: "长休息", value: $timer.longRestIntervalLength, range: 1...60, unit: "分钟")
+                    GardenNumberInputRow(title: "每组", value: $timer.workIntervalsInSet, range: 1...10, unit: "个番茄")
+                    Divider()
                     HStack(spacing: 10) {
-                        Text("伴侣尺寸").font(.system(size: 13)).foregroundColor(Garden.muted)
-                        Picker("", selection: $tomyPetSize) {
-                            ForEach(TomyPetSize.allCases, id: \.rawValue) { preset in
-                                Text(preset.shortTitle).tag(preset.rawValue)
+                        Text("外观").font(.system(size: 13))
+                        Spacer()
+                        Picker("", selection: Binding(
+                            get: { AppAppearance.fromRaw(appAppearanceRaw) },
+                            set: { next in
+                                appAppearanceRaw = next.rawValue
+                                AppAppearance.apply(next)
+                            }
+                        )) {
+                            ForEach(AppAppearance.allCases, id: \.self) { mode in
+                                Text(mode.title).tag(mode)
                             }
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
-                        .frame(width: 168)
-                        Spacer()
-                        Button("贴回右下角") { TomyPetController.shared?.resetToDefaultCorner() }
-                            .font(.system(size: 12))
+                        .frame(width: 220)
+                        .accessibilityLabel("外观")
                     }
-                    Toggle("锁定位置并穿透点击", isOn: $tomyPetLocked)
-                        .font(.system(size: 12.5))
-                        .help("鼠标移入自动半透明避让，按住 ⌥ 临时移动")
+                    .onChange(of: appAppearanceRaw) { raw in
+                        AppAppearance.apply(AppAppearance.fromRaw(raw))
+                    }
+                    Divider()
+                    Toggle("桌面伴侣 · 番茄仔 Tomy", isOn: $showDesktopPet)
+                    if showDesktopPet {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 10) {
+                                Text("伴侣尺寸").font(.system(size: 13)).foregroundColor(Garden.muted)
+                                Picker("", selection: $tomyPetSize) {
+                                    ForEach(TomyPetSize.allCases, id: \.rawValue) { preset in
+                                        Text(preset.shortTitle).tag(preset.rawValue)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                                .labelsHidden()
+                                .frame(width: 168)
+                                Spacer()
+                                Button("贴回右下角") { TomyPetController.shared?.resetToDefaultCorner() }
+                                    .font(.system(size: 12))
+                            }
+                            Toggle("锁定位置并穿透点击", isOn: $tomyPetLocked)
+                                .font(.system(size: 12.5))
+                                .help("鼠标移入自动半透明避让，按住 ⌥ 临时移动")
+                        }
+                        .padding(.leading, 18)
+                        .padding(.vertical, 2)
+                    }
+                    Toggle("轻微像素动画", isOn: $animations)
+                    Toggle("菜单栏显示倒计时", isOn: $timer.showTimerInMenuBar).onChange(of: timer.showTimerInMenuBar) { _ in timer.updateStatus() }
+                    LaunchAtLogin.Toggle("登录时启动")
+                    KeyboardShortcuts.Recorder("开始 / 暂停 / 继续", name: .startStopTimer)
+                    if let bridge {
+                        Divider()
+                        BridgeSettingsSection(bridge: bridge, timer: timer)
+                    }
+                    HStack {
+                        Button("打开记录文件夹") { timer.openRecordsFolder() }
+                        Spacer()
+                        if let notice = easterEggNotice {
+                            Text(notice).font(.caption).foregroundColor(Garden.muted).transition(.opacity)
+                        }
+                        Text("Personal · \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—")")
+                            .font(.caption).foregroundColor(Garden.muted)
+                            .contentShape(Rectangle())
+                            .onTapGesture { registerEasterEggTap() }
+                    }
                 }
-                .padding(.leading, 18)
-                .padding(.vertical, 2)
+                .padding(.trailing, 8)
             }
-            Toggle("轻微像素动画", isOn: $animations)
-            Toggle("菜单栏显示倒计时", isOn: $timer.showTimerInMenuBar).onChange(of: timer.showTimerInMenuBar) { _ in timer.updateStatus() }
-            LaunchAtLogin.Toggle("登录时启动")
-            KeyboardShortcuts.Recorder("开始 / 暂停 / 继续", name: .startStopTimer)
-            HStack {
-                Button("打开记录文件夹") { timer.openRecordsFolder() }
-                Spacer()
-                if let notice = easterEggNotice {
-                    Text(notice).font(.caption).foregroundColor(Garden.muted).transition(.opacity)
-                }
-                Text("Personal · \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—")")
-                    .font(.caption).foregroundColor(Garden.muted)
-                    .contentShape(Rectangle())
-                    .onTapGesture { registerEasterEggTap() }
-            }
-        }.padding(28).frame(width: 460).background(Garden.paper).foregroundColor(Garden.ink).accentColor(Garden.redFill)
+        }.padding(24).frame(width: 500, height: 600).background(Garden.paper).foregroundColor(Garden.ink).accentColor(Garden.redFill)
     }
 }
 

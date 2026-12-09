@@ -9,7 +9,7 @@ trap 'rm -rf "$probe_dir"' EXIT
 sed '/^@main$/d' TomatoBar/App.swift > "$probe_dir/App.swift"
 xcrun swiftc -I "$products" \
   TomatoBar/State.swift TomatoBar/Log.swift TomatoBar/Analytics.swift \
-  TomatoBar/TomyPetModel.swift TomatoBar/BridgeContract.swift TomatoBar/FocusSheets.swift TomatoBar/TomyDesktopPet.swift \
+  TomatoBar/TomyPetModel.swift TomatoBar/BridgeContract.swift TomatoBar/FocusSheets.swift TomatoBar/BridgeCoordinator.swift TomatoBar/BridgeViews.swift TomatoBar/TomyDesktopPet.swift \
   TomatoBar/Timer.swift TomatoBar/View.swift TomatoBar/MainWindow.swift \
   TomatoBar/FocusCharts.swift TomatoBar/Notifications.swift TomatoBar/LaunchContext.swift \
   "$probe_dir/App.swift" Tests/BridgeReview/main.swift \

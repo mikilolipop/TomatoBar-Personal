@@ -200,6 +200,7 @@ struct TBPopoverView: View {
 
     @ObservedObject var timer: TBTimer
     @ObservedObject var sizingContext: PopoverSizingContext
+    let bridge: BridgeCoordinator?
     @State private var route: PopoverRoute = .focus
     @State private var intervalsReturnRoute: PopoverRoute = .focus
     @State private var naturalRouteHeight: CGFloat = 0
@@ -225,9 +226,10 @@ struct TBPopoverView: View {
     // longer .work) leaving exactly the record the user just tried to discard.
     @State private var cancelWasPaused = false
 
-    init(timer: TBTimer, sizingContext: PopoverSizingContext = PopoverSizingContext()) {
+    init(timer: TBTimer, sizingContext: PopoverSizingContext = PopoverSizingContext(), bridge: BridgeCoordinator? = nil) {
         self.timer = timer
         self.sizingContext = sizingContext
+        self.bridge = bridge
     }
 
     private var maxContentHeight: CGFloat? {
@@ -529,6 +531,12 @@ struct TBPopoverView: View {
             }
             .font(.system(size: 12))
             .padding(.horizontal, 2)
+
+            if let bridge {
+                BridgePopoverHintBar(bridge: bridge) {
+                    TBStatusItem.shared?.showMainWindow()
+                }
+            }
 
             if let error = timer.storageError {
                 VStack(alignment: .leading, spacing: 5) {

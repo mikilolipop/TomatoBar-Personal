@@ -208,8 +208,10 @@ final class TBTimer: ObservableObject {
     // so the bridge suite can assert the reset without waiting out the 30s window.
     private(set) var lastFailedSave = Date.distantPast
     private var loadFailed = false
+    private var lastCommittedRevision = 0
     var onAttention: (() -> Void)?
     var onWorkCancelled: (() -> Void)?
+    var onStateCommitted: (() -> Void)?
 
     init(store: FocusStore = FocusStore()) {
         self.store = store
@@ -220,6 +222,7 @@ final class TBTimer: ObservableObject {
             loadFailed = true
             storageError = "无法读取专注记录，已保留原文件未覆盖。可打开记录文件夹检查，修复后点「重新读取」。"
         }
+        lastCommittedRevision = state.localStateRevision
         history.update(from: state, storageError: storageError)
         // Keep the event field in step with the loaded selection. A leftover name from an
         // earlier session would otherwise be recorded for a task whose UI hides the field.
@@ -597,6 +600,7 @@ final class TBTimer: ObservableObject {
             history.update(from: updated, storageError: storageError)
             lastSave = updated.checkpoint
             lastFailedSave = .distantPast
+            notifyStateCommittedIfNeeded()
             return nil
         } catch let error as RecordEditError {
             return error.localizedDescription
@@ -624,6 +628,7 @@ final class TBTimer: ObservableObject {
             history.update(from: updated, storageError: storageError)
             lastSave = updated.checkpoint
             lastFailedSave = .distantPast
+            notifyStateCommittedIfNeeded()
             return nil
         } catch let error as RecordEditError {
             return error.localizedDescription
@@ -651,6 +656,7 @@ final class TBTimer: ObservableObject {
             history.update(from: updated, storageError: storageError)
             lastSave = freshNow
             lastFailedSave = .distantPast
+            notifyStateCommittedIfNeeded()
             return nil
         } catch let error as LocalizedError {
             return error.errorDescription ?? saveFailMessage
@@ -781,6 +787,71 @@ final class TBTimer: ObservableObject {
         }
     }
 
+    private func notifyStateCommittedIfNeeded() {
+        guard state.localStateRevision != lastCommittedRevision else { return }
+        lastCommittedRevision = state.localStateRevision
+        onStateCommitted?()
+    }
+
+    func applyConfirmedBridgeProposal(
+        _ proposal: BridgePendingProposal,
+        userChoices: [String: BridgeConflictChoice]? = nil
+    ) -> Result<BridgeReceipt, BridgeErrorCode> {
+        guard !loadFailed, storageError == nil else {
+            return .failure(.STORAGE_LOCKED)
+        }
+        let freshNow = Date()
+        var updated = state
+        let result = BridgeContract.applyConfirmedProposal(
+            proposal,
+            userChoices: userChoices,
+            to: &updated,
+            at: freshNow
+        )
+        guard case let .success(receipt) = result else {
+            return result
+        }
+        updated.checkpoint = freshNow
+        do {
+            try store.save(updated)
+            state = updated
+            storageError = nil
+            now = freshNow
+            history.updateCalendar(at: freshNow)
+            history.update(from: updated, storageError: nil)
+            lastSave = freshNow
+            lastFailedSave = .distantPast
+            notifyStateCommittedIfNeeded()
+            return .success(receipt)
+        } catch {
+            return .failure(.STORAGE_LOCKED)
+        }
+    }
+
+    func rejectBridgeProposal(_ proposal: BridgePendingProposal) -> Result<BridgeReceipt, BridgeErrorCode> {
+        guard !loadFailed, storageError == nil else {
+            return .failure(.STORAGE_LOCKED)
+        }
+        let freshNow = Date()
+        var updated = state
+        let receipt = BridgeContract.rejectProposal(proposal, in: &updated, at: freshNow)
+        updated.checkpoint = freshNow
+        do {
+            try store.save(updated)
+            state = updated
+            storageError = nil
+            now = freshNow
+            history.updateCalendar(at: freshNow)
+            history.update(from: updated, storageError: nil)
+            lastSave = freshNow
+            lastFailedSave = .distantPast
+            notifyStateCommittedIfNeeded()
+            return .success(receipt)
+        } catch {
+            return .failure(.STORAGE_LOCKED)
+        }
+    }
+
     /// A category's icon: the user's override when they set one, otherwise the automatic
     /// glyph. Resolution lives here rather than in State.swift because Garden imports
     /// SwiftUI while State.swift must stay in the Foundation-only test compile set.
@@ -813,6 +884,7 @@ final class TBTimer: ObservableObject {
             let freshNow = Date()
             now = freshNow
             lastSave = freshNow
+            lastCommittedRevision = state.localStateRevision
             history.updateCalendar(at: freshNow)
             history.update(from: state, storageError: storageError)
             syncTicker()
@@ -926,8 +998,16 @@ final class TBTimer: ObservableObject {
             return
         }
         state.checkpoint = now
-        do { try store.save(state); storageError = nil; lastSave = now; lastFailedSave = .distantPast }
-        catch { storageError = "记录保存失败，请检查磁盘空间。当前记录仍保留在内存中。"; lastFailedSave = now }
+        do {
+            try store.save(state)
+            storageError = nil
+            lastSave = now
+            lastFailedSave = .distantPast
+            notifyStateCommittedIfNeeded()
+        } catch {
+            storageError = "记录保存失败，请检查磁盘空间。当前记录仍保留在内存中。"
+            lastFailedSave = now
+        }
         // Publish a failure (and its recovery) even when every other context field is
         // unchanged, so the row controls disable and re-enable with the save state.
         history.update(from: state, storageError: storageError)

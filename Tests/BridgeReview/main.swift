@@ -1909,3 +1909,270 @@ do {
           "loadFailed blocks all backfill and reflection writes and preserves corrupt file bytes")
 }
 print("PASS: \(checks) actual TBTimer bridge checks including Phase 4.2 Path B UX tests")
+
+// MARK: - Phase 4.3 Path A BridgeCoordinator File-System & Privacy Tests
+
+do {
+    func jsonBytes(_ obj: [String: Any]) throws -> Data {
+        try JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])
+    }
+
+    let p43AppSupport = scratch.appendingPathComponent("phase4-3-support")
+    let p43SyncDir = scratch.appendingPathComponent("phase4-3-sync")
+    try FileManager.default.createDirectory(at: p43AppSupport, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: p43SyncDir, withIntermediateDirectories: true)
+
+    let p43Store = FocusStore(url: p43AppSupport.appendingPathComponent("sessions.json"))
+    let p43Timer = TBTimer(store: p43Store)
+    p43Timer.addTodo("纯本地自建保密任务", tags: ["个人"])
+    let localTodoID = p43Timer.state.todos.first!.id
+    p43Timer.toggleTodo(id: localTodoID) // completed local task MUST be excluded from bridge summary & tasks.json!
+
+    let metaURL = p43AppSupport.appendingPathComponent("bridge-state.json")
+
+    // 1. Default OFF: fresh coordinator has bridgeEnabled=false & creates zero files
+    let offCoord = BridgeCoordinator(timer: p43Timer, metadataURL: metaURL, testDirectoryOverrideURL: p43SyncDir)
+    let syncContentsInitial = try FileManager.default.contentsOfDirectory(atPath: p43SyncDir.path)
+    check(!offCoord.config.bridgeEnabled && !offCoord.config.exportRecentSessions && syncContentsInitial.isEmpty,
+          "fresh BridgeCoordinator defaults to disabled and writes zero files")
+
+    // 2. Corrupt bridge-state.json fails closed without clearing FocusState ledger
+    var seedLedgerState = p43Timer.state
+    seedLedgerState.appliedRequestLedger["muse|keep-ledger"] = AppliedRequestRecord(
+        localPayloadSHA256: "abc", status: .applied, appliedAt: now, requestCreatedAt: now, targetID: nil
+    )
+    try p43Store.save(seedLedgerState)
+    let ledgerTimer = TBTimer(store: p43Store)
+    let corruptMetaURL = scratch.appendingPathComponent("corrupt-bridge-state.json")
+    try Data("{bad-meta".utf8).write(to: corruptMetaURL)
+    let corruptCoord = BridgeCoordinator(timer: ledgerTimer, metadataURL: corruptMetaURL, testDirectoryOverrideURL: p43SyncDir)
+    corruptCoord.scanInbox(now: now)
+    corruptCoord.refreshExports(now: now)
+    let corruptSyncContents = try FileManager.default.contentsOfDirectory(atPath: p43SyncDir.path)
+    check(corruptCoord.isMetadataCorrupt && !corruptCoord.config.bridgeEnabled &&
+          corruptCoord.bridgeError != nil &&
+          ledgerTimer.state.appliedRequestLedger["muse|keep-ledger"] != nil &&
+          corruptSyncContents.isEmpty,
+          "corrupt bridge-state.json pauses automation fail-closed without clearing FocusState ledger")
+
+    // Enable bridge for real file-exchange tests
+    let coord = BridgeCoordinator(timer: p43Timer, metadataURL: metaURL, testDirectoryOverrideURL: p43SyncDir)
+    coord.configureDirectoryForTesting(p43SyncDir)
+    coord.setBridgeEnabled(true, acknowledgeDisclosure: true)
+    check(coord.config.bridgeEnabled, "Path A bridge enables cleanly after directory & disclosure confirmation")
+
+    let inboxDir = p43SyncDir.appendingPathComponent("inbox", isDirectory: true)
+    let outboxDir = p43SyncDir.appendingPathComponent("outbox", isDirectory: true)
+    let exportsDir = p43SyncDir.appendingPathComponent("exports", isDirectory: true)
+    let rejectedDir = p43SyncDir.appendingPathComponent("rejected", isDirectory: true)
+
+    // Wire onStateCommitted -> refreshExportsIfEnabled
+    p43Timer.onStateCommitted = { [weak coord] in coord?.refreshExportsIfEnabled() }
+
+    // 3. End-to-end sync_tasks v1 -> confirm -> outbox receipt + 11-key summary + row-filtered 8-key tasks.json
+    let bridgeNow = p43Timer.now
+    let bridgeNowUTC = BridgeContract.formatISO8601UTC(bridgeNow)
+    let syncV1Req = inboxDir.appendingPathComponent("01_sync_v1.req.json")
+    try jsonBytes([
+        "schema_version": 1,
+        "source": "muse",
+        "created_at": bridgeNowUTC,
+        "idempotency_key": "e2e-sync-v1",
+        "op": "sync_tasks",
+        "scope": "daily_study_plan",
+        "snapshot_version": 1,
+        "is_complete_snapshot": true,
+        "tasks": [
+            ["external_id": "m-1", "title": "线性代数习题", "tags": ["数学"]],
+            ["external_id": "m-2", "title": "页表实验", "tags": ["OS"]]
+        ]
+    ]).write(to: syncV1Req)
+    coord.scanInbox(now: bridgeNow)
+    check(coord.pendingProposals.count == 1 && !FileManager.default.fileExists(atPath: outboxDir.path + "/muse-e2e-sync-v1"),
+          "sync_tasks queues for preview without prematurely confirming")
+    let v1Outcome = coord.confirmPendingItem(id: coord.pendingProposals[0].id, now: bridgeNow)
+    if case let .applied(receipt) = v1Outcome {
+        check(receipt.status == "applied" && !FileManager.default.fileExists(atPath: syncV1Req.path),
+              "confirmPendingItem applies atomically and removes processed inbox request")
+    } else { fatalError("sync_tasks v1 confirm must return .applied") }
+
+    // Mark authorized Muse task m-1 completed so summary & tasks reflect 1 authorized completion (not pure local one)
+    let m1ID = p43Timer.state.todos.first { $0.externalID == "m-1" }!.id
+    p43Timer.toggleTodo(id: m1ID)
+
+    let summaryData = try Data(contentsOf: exportsDir.appendingPathComponent("summary.json"))
+    let summaryJSON = try JSONSerialization.jsonObject(with: summaryData) as! [String: Any]
+    let expectedSummaryKeys: Set<String> = [
+        "schema_version", "exported_at", "freshness_hint", "day_key",
+        "live_seconds", "confirmed_backfill_seconds", "has_estimated_entries",
+        "by_category_seconds", "completed_tasks_count",
+        "authorized_scope_tasks_count", "shared_reflections_count"
+    ]
+    check(Set(summaryJSON.keys) == expectedSummaryKeys &&
+          (summaryJSON["completed_tasks_count"] as? Int) == 1 &&
+          (summaryJSON["authorized_scope_tasks_count"] as? Int) == 2 &&
+          summaryJSON["authorized_scope"] == nil &&
+          summaryJSON["excluded_local_tasks_count"] == nil,
+          "exports/summary.json emits EXACT 11 keys and excludes completed pure local tasks")
+
+    let tasksData = try Data(contentsOf: exportsDir.appendingPathComponent("tasks.json"))
+    let tasksJSON = try JSONSerialization.jsonObject(with: tasksData) as! [String: Any]
+    let exportedRows = tasksJSON["tasks"] as! [[String: Any]]
+    check(exportedRows.count == 2 &&
+          !exportedRows.contains { ($0["title"] as? String) == "纯本地自建保密任务" } &&
+          Set(exportedRows[0].keys) == ["id", "external_id", "scope", "title", "tags", "isCompleted", "completedDayKey", "isArchivedBySync"],
+          "exports/tasks.json excludes pure local tasks and strictly obeys 8-key allowlist")
+
+    // 4. sync_tasks v2 -> local rename drift -> previewStaleRefreshed -> confirm refreshed succeeds
+    let syncV2Req = inboxDir.appendingPathComponent("02_sync_v2.req.json")
+    try jsonBytes([
+        "schema_version": 1,
+        "source": "muse",
+        "created_at": bridgeNowUTC,
+        "idempotency_key": "e2e-sync-v2",
+        "op": "sync_tasks",
+        "scope": "daily_study_plan",
+        "snapshot_version": 2,
+        "is_complete_snapshot": true,
+        "tasks": [
+            ["external_id": "m-1", "title": "线性代数全套整理", "tags": ["数学"]]
+        ]
+    ]).write(to: syncV2Req)
+    coord.scanInbox(now: bridgeNow)
+    check(coord.pendingProposals.count == 1, "v2 queued for preview")
+    p43Timer.renameTodo(id: m1ID, title: "用户刚刚手改标题")
+    let staleOutcome = coord.confirmPendingItem(id: coord.pendingProposals[0].id, now: bridgeNow)
+    check(staleOutcome == .previewStaleRefreshed &&
+          coord.pendingProposals.count == 1 &&
+          coord.pendingProposals[0].staleRefreshNotice != nil,
+          "local rename during open preview catches drift and refreshes diff without silent overwrite")
+    let v2Confirm = coord.confirmPendingItem(id: coord.pendingProposals[0].id, now: bridgeNow)
+    if case .applied = v2Confirm { checks += 1 } else { fatalError("confirming refreshed v2 proposal failed") }
+    let m2AfterV2 = p43Timer.state.todos.first { $0.externalID == "m-2" }!
+    check(m2AfterV2.isArchivedBySync && p43Timer.state.todos.contains { $0.id == localTodoID },
+          "refreshed v2 archives removed Muse task while keeping local task untouched")
+
+    // 5. Crash-replay: apply manual session -> delete outbox receipt & re-drop same req -> duplicate_ignored rebuilt, zero dup records
+    let backfillReq = inboxDir.appendingPathComponent("03_backfill.req.json")
+    let backfillBytes = try jsonBytes([
+        "schema_version": 1,
+        "source": "muse",
+        "created_at": bridgeNowUTC,
+        "idempotency_key": "e2e-backfill-01",
+        "op": "propose_manual_session",
+        "title": "图书馆补充复习",
+        "occurred_day": FocusRecord.dayKey(for: bridgeNow),
+        "time_zone": TimeZone.current.identifier,
+        "recorded_minutes": 40,
+        "is_estimated": true
+    ])
+    try backfillBytes.write(to: backfillReq)
+    coord.scanInbox(now: bridgeNow)
+    let recordsBeforeBackfill = p43Timer.state.records.count
+    _ = coord.confirmPendingItem(id: coord.pendingProposals[0].id, now: bridgeNow)
+    check(p43Timer.state.records.count == recordsBeforeBackfill + 1, "manual backfill proposal applied once")
+    // Simulate crash by wiping outbox/ and re-dropping the identical inbox file
+    for f in try FileManager.default.contentsOfDirectory(at: outboxDir, includingPropertiesForKeys: nil) {
+        try FileManager.default.removeItem(at: f)
+    }
+    try backfillBytes.write(to: backfillReq)
+    coord.scanInbox(now: bridgeNow)
+    let rebuiltOutbox = try FileManager.default.contentsOfDirectory(at: outboxDir, includingPropertiesForKeys: nil)
+    check(rebuiltOutbox.count == 1 && !FileManager.default.fileExists(atPath: backfillReq.path) &&
+          p43Timer.state.records.count == recordsBeforeBackfill + 1,
+          "crash replay rebuilds duplicate_ignored receipt inside outbox/ with zero duplicate records")
+
+    // 6. Path-traversal idempotency_key cannot escape outbox/
+    let traversalReq = inboxDir.appendingPathComponent("04_traversal.req.json")
+    try jsonBytes([
+        "schema_version": 1,
+        "source": "muse",
+        "created_at": bridgeNowUTC,
+        "idempotency_key": "../../escape-secret",
+        "op": "propose_reflection",
+        "day_key": FocusRecord.dayKey(for: bridgeNow),
+        "takeaway": "路径穿越防护"
+    ]).write(to: traversalReq)
+    coord.scanInbox(now: bridgeNow)
+    _ = coord.confirmPendingItem(id: coord.pendingProposals[0].id, now: bridgeNow)
+    let escapedURL = p43SyncDir.appendingPathComponent("escape-secret.receipt.json")
+    let outboxFilesAfterTraversal = try FileManager.default.contentsOfDirectory(at: outboxDir, includingPropertiesForKeys: nil)
+    check(!FileManager.default.fileExists(atPath: escapedURL.path) &&
+          outboxFilesAfterTraversal.contains { $0.lastPathComponent.contains("escape-secret") },
+          "path-traversal characters in idempotency_key are sanitized cleanly inside outbox/")
+
+    // 7. Forbidden op & missing created_at -> rejected/; rejected proposal replay -> previously_rejected; reflection shareWithMuse=false default
+    let forbidReq = inboxDir.appendingPathComponent("05_forbidden.req.json")
+    try jsonBytes([
+        "schema_version": 1, "source": "muse", "created_at": bridgeNowUTC,
+        "idempotency_key": "forbid-start", "op": "start_timer"
+    ]).write(to: forbidReq)
+    let noDateReq = inboxDir.appendingPathComponent("06_nodate.req.json")
+    try jsonBytes([
+        "schema_version": 1, "source": "muse",
+        "idempotency_key": "nodate-1", "op": "propose_reflection",
+        "day_key": FocusRecord.dayKey(for: bridgeNow), "takeaway": "缺日期"
+    ]).write(to: noDateReq)
+    coord.scanInbox(now: bridgeNow)
+    let rejectedList = try FileManager.default.contentsOfDirectory(at: rejectedDir, includingPropertiesForKeys: nil).map(\.lastPathComponent)
+    check(rejectedList.contains("05_forbidden.req.json") && rejectedList.contains("06_nodate.req.json") &&
+          coord.pendingProposals.isEmpty,
+          "forbidden ops and missing created_at quarantine into rejected/ without entering preview queue")
+
+    let rejRefReq = inboxDir.appendingPathComponent("07_reject_ref.req.json")
+    let rejRefBytes = try jsonBytes([
+        "schema_version": 1, "source": "muse", "created_at": bridgeNowUTC,
+        "idempotency_key": "user-rej-ref-1", "op": "propose_reflection",
+        "day_key": FocusRecord.dayKey(for: bridgeNow), "takeaway": "用户不想接受的总结"
+    ])
+    try rejRefBytes.write(to: rejRefReq)
+    coord.scanInbox(now: bridgeNow)
+    check(coord.rejectPendingItem(id: coord.pendingProposals[0].id, now: bridgeNow), "user rejection succeeds")
+    try rejRefBytes.write(to: rejRefReq)
+    coord.scanInbox(now: bridgeNow)
+    check(coord.pendingProposals.isEmpty && !FileManager.default.fileExists(atPath: rejRefReq.path),
+          "replaying previously rejected request never re-queues preview")
+
+    let sharedRefData = try Data(contentsOf: exportsDir.appendingPathComponent("reflections_shared.json"))
+    let sharedRefJSON = try JSONSerialization.jsonObject(with: sharedRefData) as! [String: Any]
+    check((sharedRefJSON["reflections"] as! [[String: Any]]).isEmpty,
+          "exports/reflections_shared.json stays empty while confirmed reflection has shareWithMuse=false")
+
+    // 8. recent_sessions.json absent by default, created when opted in, deleted when turned back off
+    let recentExportURL = exportsDir.appendingPathComponent("recent_sessions.json")
+    check(!FileManager.default.fileExists(atPath: recentExportURL.path), "recent_sessions.json absent by default")
+    coord.setExportRecentSessions(true)
+    check(FileManager.default.fileExists(atPath: recentExportURL.path), "recent_sessions.json created when explicitly enabled")
+    coord.setExportRecentSessions(false)
+    check(!FileManager.default.fileExists(atPath: recentExportURL.path), "recent_sessions.json deleted when opted back out")
+
+    // 9. stopAndClearLocalExports disables bridgeEnabled and prevents subsequent refresh recreation
+    coord.stopAndClearLocalExports()
+    let exportsAfterClear = try FileManager.default.contentsOfDirectory(at: exportsDir, includingPropertiesForKeys: nil)
+    coord.refreshExportsIfEnabled()
+    let exportsAfterPostClearRefresh = try FileManager.default.contentsOfDirectory(at: exportsDir, includingPropertiesForKeys: nil)
+    check(!coord.config.bridgeEnabled && exportsAfterClear.isEmpty && exportsAfterPostClearRefresh.isEmpty,
+          "stopAndClearLocalExports deletes all exports and disables bridgeEnabled so later refresh writes zero files")
+
+    // 10. loadFailed pauses inbox consumption cleanly without removing files
+    let lockedSupport = scratch.appendingPathComponent("phase4-3-locked-support")
+    try FileManager.default.createDirectory(at: lockedSupport, withIntermediateDirectories: true)
+    let lockedSessionsURL = lockedSupport.appendingPathComponent("sessions.json")
+    try Data("{bad-json".utf8).write(to: lockedSessionsURL)
+    let lockedBridgeTimer = TBTimer(store: FocusStore(url: lockedSessionsURL))
+    let lockedInbox = scratch.appendingPathComponent("phase4-3-locked-sync")
+    let lockedInboxDir = lockedInbox.appendingPathComponent("inbox", isDirectory: true)
+    try FileManager.default.createDirectory(at: lockedInboxDir, withIntermediateDirectories: true)
+    let lockedReqURL = lockedInboxDir.appendingPathComponent("99_locked.req.json")
+    try backfillBytes.write(to: lockedReqURL)
+    let lockedMetaURL = scratch.appendingPathComponent("locked-bridge-state.json")
+    let lockedCoord = BridgeCoordinator(timer: lockedBridgeTimer, metadataURL: lockedMetaURL, testDirectoryOverrideURL: lockedInbox)
+    lockedCoord.configureDirectoryForTesting(lockedInbox)
+    lockedCoord.setBridgeEnabled(true, acknowledgeDisclosure: true)
+    lockedCoord.scanInbox(now: bridgeNow)
+    check(lockedBridgeTimer.storageError != nil &&
+          FileManager.default.fileExists(atPath: lockedReqURL.path) &&
+          lockedCoord.pendingProposals.isEmpty,
+          "storage loadFailed pauses inbox scanning and preserves request file untouched")
+}
+print("PASS: \(checks) actual TBTimer bridge checks including Phase 4.3 Path A file bridge & privacy tests")
