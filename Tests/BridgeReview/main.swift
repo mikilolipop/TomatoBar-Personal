@@ -2972,6 +2972,71 @@ do {
           "explicit reload adopts newer primary state only after the local completion is recoverable")
 }
 
+// Regular task forms must preserve their input on a rejected write, without
+// prematurely publishing it to the model or mistaking a reload for a resubmission.
+do {
+    typealias ApplyForm = (TBTimer, UUID, UUID, String) -> String?
+    typealias IsCommitted = (FocusState, UUID, UUID, String) -> Bool
+    let cases: [(String, ApplyForm, IsCommitted)] = [
+        ("add-todo", { $0.addTodo($3, projectID: $2) }, { state, _, projectID, name in
+            state.todos.contains { $0.title == name && $0.projectID == projectID }
+        }),
+        ("rename-todo", { $0.renameTodo(id: $1, title: $3) }, { state, todoID, _, name in
+            state.todos.contains { $0.id == todoID && $0.title == name }
+        }),
+        ("add-project", { timer, _, _, name in timer.addProject(name: name) }, { state, _, _, name in
+            state.projects.contains { $0.name == name }
+        }),
+        ("update-project", { $0.updateProject(id: $2, name: $3) }, { state, _, projectID, name in
+            state.projects.contains { $0.id == projectID && $0.name == name }
+        })
+    ]
+
+    for (name, submit, isCommitted) in cases {
+        let url = scratch.appendingPathComponent("atomic-form-\(name)/sessions.json")
+        let store = FocusStore(url: url)
+        let stale = TBTimer(store: store)
+        guard stale.addProject(name: "Original synthetic project") == nil, let project = stale.state.projects.first,
+              stale.addTodo("Original synthetic todo", projectID: project.id) == nil, let todo = stale.state.todos.first else {
+            fatalError("failed to seed synthetic regular form: \(name)")
+        }
+        stale.selectCurrentTodo(todo.id)
+        let displayedName = stale.eventName
+        let original = stale.state
+
+        let peer = TBTimer(store: FocusStore(url: url))
+        guard peer.renameTodo(id: todo.id, title: "Canonical synthetic todo") == nil,
+              peer.updateProject(id: project.id, name: "Canonical synthetic project") == nil else {
+            fatalError("failed to advance synthetic regular form: \(name)")
+        }
+        let canonical = try store.load()
+        let canonicalBytes = try Data(contentsOf: url)
+        let rejectedDraft = "Rejected \(name)"
+        let rejection = submit(stale, todo.id, project.id, rejectedDraft)
+        let bytesAfterRejection = try Data(contentsOf: url)
+        check(rejection != nil && stale.storageError != nil && !stale.hasUnsavedChanges &&
+              stale.storageRetryTitle == "重新读取" && bytesAfterRejection == canonicalBytes &&
+              stale.state.todos == original.todos && stale.state.projects == original.projects &&
+              stale.eventName == displayedName && !isCommitted(stale.state, todo.id, project.id, rejectedDraft),
+              "\(name) storage conflict preserves the canonical file and does not publish draft")
+
+        stale.retryStorage()
+        let bytesAfterReload = try Data(contentsOf: url)
+        check(stale.storageError == nil && stale.state.todos == canonical.todos &&
+              stale.state.projects == canonical.projects && bytesAfterReload == canonicalBytes &&
+              !isCommitted(stale.state, todo.id, project.id, rejectedDraft),
+              "\(name) explicit read adopts peer edits and never applies rejected draft")
+
+        let newDraft = "Explicit new \(name)"
+        let success = submit(stale, todo.id, project.id, newDraft)
+        let disk = try store.load()
+        check(success == nil && stale.storageError == nil && stale.state.todos == disk.todos &&
+              stale.state.projects == disk.projects && isCommitted(disk, todo.id, project.id, newDraft) &&
+              !isCommitted(disk, todo.id, project.id, rejectedDraft),
+              "\(name) only explicit post-read resubmission reaches memory and disk")
+    }
+}
+
 // Consent settings are written to a synthetic file. A directory occupying its exact
 // destination makes the atomic write fail deterministically without relying on privileges.
 do {

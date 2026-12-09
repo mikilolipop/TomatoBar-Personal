@@ -31,6 +31,7 @@ struct MainWindowView: View {
     @State private var justCompletedTodo: FocusTodo?
     @AppStorage("mainArchivedSyncTodosCollapsed") private var isArchivedSyncTodosCollapsed = true
     @State private var newTodoTitle = ""
+    @State private var todoDraftError: String?
     @State private var editingTodoID: UUID?
     @State private var editingTodoTitle = ""
     @State private var showingCustomTagAlert = false
@@ -211,9 +212,10 @@ struct MainWindowView: View {
             }
             .sheet(isPresented: $showingNewProjectSheet) {
                 NewProjectSheet(suggestedTags: timer.state.knownTags.isEmpty ? Garden.suggestedCategories : timer.state.knownTags,
-                                onSave: { name, tags in
-                    timer.addProject(name: name, tags: tags)
+                                timer: timer, onSave: { name, tags in
+                    if let error = timer.addProject(name: name, tags: tags) { return error }
                     showingNewProjectSheet = false
+                    return nil
                 }, onCancel: {
                     showingNewProjectSheet = false
                 })
@@ -221,9 +223,10 @@ struct MainWindowView: View {
             .sheet(item: $editingProject) { project in
                 EditProjectSheet(project: project,
                                  suggestedTags: timer.state.knownTags.isEmpty ? Garden.suggestedCategories : timer.state.knownTags,
-                                 onSave: { name, tags in
-                    timer.updateProject(id: project.id, name: name, tags: tags)
+                                 timer: timer, onSave: { name, tags in
+                    if let error = timer.updateProject(id: project.id, name: name, tags: tags) { return error }
                     editingProject = nil
+                    return nil
                 }, onCancel: {
                     editingProject = nil
                 })
@@ -532,6 +535,11 @@ struct MainWindowView: View {
                 .accessibilityLabel("添加待办")
             }
 
+            if let todoDraftError {
+                Text(todoDraftError).font(.caption).foregroundColor(Garden.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             if timer.state.todos.isEmpty && timer.state.projects.isEmpty {
                 VStack(spacing: 8) {
                     GardenArt(name: "PixelSprout", activity: timer.windowActivity)
@@ -787,8 +795,8 @@ struct MainWindowView: View {
         guard let text = inlineSubtaskTitles[projectID], !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let (title, tags) = FocusTodo.parseInput(text)
         guard !title.isEmpty else { return }
-        timer.addTodo(title, tags: tags, projectID: projectID)
-        inlineSubtaskTitles[projectID] = ""
+        todoDraftError = timer.addTodo(title, tags: tags, projectID: projectID)
+        if todoDraftError == nil { inlineSubtaskTitles[projectID] = "" }
     }
 
     @ViewBuilder
@@ -1155,8 +1163,8 @@ struct MainWindowView: View {
     private func addTodo() {
         let (title, tags) = FocusTodo.parseInput(newTodoTitle)
         guard !title.isEmpty else { return }
-        timer.addTodo(title, tags: tags, projectID: nil)
-        newTodoTitle = ""
+        todoDraftError = timer.addTodo(title, tags: tags, projectID: nil)
+        if todoDraftError == nil { newTodoTitle = "" }
     }
 
     private func recordHeader(count: Int) -> some View {
@@ -1763,6 +1771,7 @@ struct TodoRowView: View {
     let onToggleTodo: (FocusTodo) -> Void
 
     @State private var isHovered = false
+    @State private var renameError: String?
 
     var body: some View {
         HStack(spacing: 8) {
@@ -1786,7 +1795,10 @@ struct TodoRowView: View {
                 Button { commitTodoRename() } label: {
                     GardenActionIcon(name: "checkmark", pointSize: 12)
                 }.buttonStyle(.plain).accessibilityLabel("保存待办名称")
-                Button { editingTodoID = nil } label: {
+                Button {
+                    editingTodoID = nil
+                    renameError = nil
+                } label: {
                     GardenActionIcon(name: "xmark", pointSize: 12)
                 }.buttonStyle(.plain).accessibilityLabel("取消重命名")
             } else {
@@ -1861,6 +1873,7 @@ struct TodoRowView: View {
                         }
                     }
                     Button("重命名") {
+                        renameError = nil
                         editingTodoID = todo.id
                         editingTodoTitle = todo.title
                     }
@@ -1894,6 +1907,14 @@ struct TodoRowView: View {
             }
         }
         .opacity(todo.isCompleted ? 0.68 : 1)
+        .alert("待办名称未保存", isPresented: Binding(
+            get: { renameError != nil },
+            set: { if !$0 { renameError = nil } }
+        )) {
+            Button("保留草稿", role: .cancel) { renameError = nil }
+        } message: {
+            Text(renameError ?? "")
+        }
     }
 
     private var todoLabelContent: some View {
@@ -1920,7 +1941,10 @@ struct TodoRowView: View {
     private func commitTodoRename() {
         let title = editingTodoTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { return }
-        timer.renameTodo(id: todo.id, title: title)
+        if let error = timer.renameTodo(id: todo.id, title: title) {
+            renameError = error
+            return
+        }
         editingTodoID = nil
         editingTodoTitle = ""
     }
@@ -1930,19 +1954,22 @@ struct ProjectFormSheet: View {
     let title: String
     let submitTitle: String
     let suggestedTags: [String]
-    let onSave: (String, [String]) -> Void
+    @ObservedObject var timer: TBTimer
+    let onSave: (String, [String]) -> String?
     let onCancel: () -> Void
 
     @State private var name: String
     @State private var tags: [String]
     @State private var tagInput: String = ""
+    @State private var saveError: String?
     @SwiftUI.FocusState private var isFocused: Bool
 
     init(title: String, submitTitle: String, initialName: String = "", initialTags: [String] = [],
-         suggestedTags: [String] = [], onSave: @escaping (String, [String]) -> Void, onCancel: @escaping () -> Void) {
+         suggestedTags: [String] = [], timer: TBTimer, onSave: @escaping (String, [String]) -> String?, onCancel: @escaping () -> Void) {
         self.title = title
         self.submitTitle = submitTitle
         self.suggestedTags = suggestedTags
+        self.timer = timer
         self.onSave = onSave
         self.onCancel = onCancel
         _name = State(initialValue: initialName)
@@ -2075,6 +2102,15 @@ struct ProjectFormSheet: View {
                 }
             }
 
+            if let saveError {
+                Text(saveError).font(.caption).foregroundColor(Garden.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                if timer.storageError != nil {
+                    Button(timer.storageRetryTitle) { timer.retryStorage() }
+                        .font(.caption)
+                }
+            }
+
             HStack {
                 Spacer()
                 Button("取消", action: onCancel)
@@ -2105,13 +2141,14 @@ struct ProjectFormSheet: View {
     private func commit() {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        onSave(trimmed, Self.mergedTags(tags, pendingInput: tagInput))
+        saveError = onSave(trimmed, Self.mergedTags(tags, pendingInput: tagInput))
     }
 }
 
 struct NewProjectSheet: View {
     let suggestedTags: [String]
-    let onSave: (String, [String]) -> Void
+    @ObservedObject var timer: TBTimer
+    let onSave: (String, [String]) -> String?
     let onCancel: () -> Void
 
     var body: some View {
@@ -2119,6 +2156,7 @@ struct NewProjectSheet: View {
             title: "新建大任务",
             submitTitle: "创建大任务",
             suggestedTags: suggestedTags,
+            timer: timer,
             onSave: onSave,
             onCancel: onCancel
         )
@@ -2128,12 +2166,14 @@ struct NewProjectSheet: View {
 struct EditProjectSheet: View {
     let project: FocusProject
     let suggestedTags: [String]
-    let onSave: (String, [String]) -> Void
+    @ObservedObject var timer: TBTimer
+    let onSave: (String, [String]) -> String?
     let onCancel: () -> Void
 
-    init(project: FocusProject, suggestedTags: [String] = [], onSave: @escaping (String, [String]) -> Void, onCancel: @escaping () -> Void) {
+    init(project: FocusProject, suggestedTags: [String] = [], timer: TBTimer, onSave: @escaping (String, [String]) -> String?, onCancel: @escaping () -> Void) {
         self.project = project
         self.suggestedTags = suggestedTags
+        self.timer = timer
         self.onSave = onSave
         self.onCancel = onCancel
     }
@@ -2145,6 +2185,7 @@ struct EditProjectSheet: View {
             initialName: project.name,
             initialTags: project.tags,
             suggestedTags: suggestedTags,
+            timer: timer,
             onSave: onSave,
             onCancel: onCancel
         )

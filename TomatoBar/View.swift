@@ -215,6 +215,7 @@ struct TBPopoverView: View {
     @State private var showCancelConfirm = false
     @State private var isAddingQuickTodo = false
     @State private var quickTodoTitle = ""
+    @State private var quickTodoError: String?
     @SwiftUI.FocusState private var isQuickTodoFocused: Bool
     @State private var showingCustomTagAlert = false
     @State private var customTagTargetTodoID: UUID?
@@ -936,6 +937,13 @@ struct TBPopoverView: View {
                     .disabled(quickTodoTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .accessibilityLabel("添加待办")
                 }
+                if let quickTodoError {
+                    Text(quickTodoError).font(.caption).foregroundColor(Garden.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if timer.storageError != nil {
+                        Button(timer.storageRetryTitle) { timer.retryStorage() }.font(.caption)
+                    }
+                }
             }
         }
         .padding(9)
@@ -948,8 +956,8 @@ struct TBPopoverView: View {
     private func addQuickTodo() {
         let (title, tags) = FocusTodo.parseInput(quickTodoTitle)
         guard !title.isEmpty else { return }
-        timer.addTodo(title, tags: tags)
-        quickTodoTitle = ""
+        quickTodoError = timer.addTodo(title, tags: tags)
+        if quickTodoError == nil { quickTodoTitle = "" }
     }
 
     private var recordsRouteView: some View {

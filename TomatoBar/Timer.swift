@@ -352,24 +352,55 @@ final class TBTimer: ObservableObject {
         }
     }
 
-    func addTodo(_ title: String, tags: [String] = [], projectID: UUID? = nil) {
-        guard storageError == nil else { return }
-        change { state, date in _ = state.addTodo(title: title, tags: tags, projectID: projectID, at: date) }
-    }
+    private enum TaskFormError: LocalizedError {
+        case emptyTodo, emptyProject, missingTodo, missingProject
 
-    func addProject(name: String, tags: [String] = [], color: String? = nil) {
-        guard storageError == nil else { return }
-        change { state, date in _ = state.addProject(name: name, tags: tags, color: color, at: date) }
-    }
-
-    func updateProject(id: UUID, name: String, tags: [String]? = nil, color: String? = nil) {
-        guard storageError == nil else { return }
-        change { state, _ in
-            state.updateProject(id: id, name: name, tags: tags, color: color)
-            if let todo = state.currentTodo, todo.projectID == id {
-                self.eventName = state.displayName(for: todo)
+        var errorDescription: String? {
+            switch self {
+            case .emptyTodo: return "请输入待办名称。"
+            case .emptyProject: return "请输入大任务名称。"
+            case .missingTodo: return "这条待办已不存在，未保存修改。"
+            case .missingProject: return "这个大任务已不存在，未保存修改。"
             }
         }
+    }
+
+    /// Form endpoints publish changes only after durable storage acknowledges them.
+    /// nil means committed; errors let the caller keep the user's unsaved input.
+    @discardableResult
+    func addTodo(_ title: String, tags: [String] = [], projectID: UUID? = nil) -> String? {
+        commitAtomicMutation(lockedMessage: storageError ?? "记录未能读取或存储锁定，暂时无法保存。") { state, date in
+            if let projectID, state.project(for: projectID) == nil {
+                throw TaskFormError.missingProject
+            }
+            guard state.addTodo(title: title, tags: tags, projectID: projectID, at: date) != nil else {
+                throw TaskFormError.emptyTodo
+            }
+        }
+    }
+
+    @discardableResult
+    func addProject(name: String, tags: [String] = [], color: String? = nil) -> String? {
+        commitAtomicMutation(lockedMessage: storageError ?? "记录未能读取或存储锁定，暂时无法保存。") { state, date in
+            guard state.addProject(name: name, tags: tags, color: color, at: date) != nil else {
+                throw TaskFormError.emptyProject
+            }
+        }
+    }
+
+    @discardableResult
+    func updateProject(id: UUID, name: String, tags: [String]? = nil, color: String? = nil) -> String? {
+        let error = commitAtomicMutation(lockedMessage: storageError ?? "记录未能读取或存储锁定，暂时无法保存。") { state, _ in
+            guard state.project(for: id) != nil else { throw TaskFormError.missingProject }
+            guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw TaskFormError.emptyProject
+            }
+            state.updateProject(id: id, name: name, tags: tags, color: color)
+        }
+        if error == nil, let todo = state.currentTodo, todo.projectID == id {
+            eventName = state.displayName(for: todo)
+        }
+        return error
     }
 
     func renameProject(id: UUID, name: String) {
@@ -427,18 +458,21 @@ final class TBTimer: ObservableObject {
         setDraftTags(FocusRecord.togglingTag(tag, in: state.draftTags))
     }
 
-    func renameTodo(id: UUID, title: String) {
-        guard storageError == nil else { return }
-        change { state, _ in state.renameTodo(id: id, title: title) }
-        guard let todo = state.todos.first(where: { $0.id == id }) else { return }
-        // The current selection owns the event field: selectCurrentTodo/setEventName only
-        // ever leave it holding the current task's display name, so a rename must follow.
-        // The series task is NOT the field's owner — after an explicit switch to another
-        // current task it can differ, and rewriting the field there recorded the freshly
-        // chosen task under the old task's name.
-        if state.currentTodoID == id {
+    @discardableResult
+    func renameTodo(id: UUID, title: String) -> String? {
+        let error = commitAtomicMutation(lockedMessage: storageError ?? "记录未能读取或存储锁定，暂时无法保存。") { state, _ in
+            guard state.todos.contains(where: { $0.id == id }) else { throw TaskFormError.missingTodo }
+            guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw TaskFormError.emptyTodo
+            }
+            state.renameTodo(id: id, title: title)
+        }
+        // The selected current task, not a prior round's series task, owns the
+        // event field. Wait until its new name has been durably committed.
+        if error == nil, let todo = state.currentTodo, todo.id == id {
             eventName = state.displayName(for: todo)
         }
+        return error
     }
 
     func toggleTodo(id: UUID) {
