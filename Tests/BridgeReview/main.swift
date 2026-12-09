@@ -2854,4 +2854,115 @@ do {
           "deleted progress history does not become a claim the countdown failed")
 }
 
+// Consent settings are written to a synthetic file. A directory occupying its exact
+// destination makes the atomic write fail deterministically without relying on privileges.
+do {
+    let fm = FileManager.default
+
+    func bridgeFixture(_ name: String) throws -> (BridgeCoordinator, URL, URL) {
+        let root = scratch.appendingPathComponent("consent-" + name, isDirectory: true)
+        let sync = root.appendingPathComponent("synthetic-sync", isDirectory: true)
+        try fm.createDirectory(at: sync, withIntermediateDirectories: true)
+        let store = FocusStore(url: root.appendingPathComponent("synthetic-focus.json"))
+        let metadata = root.appendingPathComponent("bridge-state.json")
+        return (BridgeCoordinator(timer: TBTimer(store: store), metadataURL: metadata,
+                                  testDirectoryOverrideURL: sync),
+                metadata, sync.appendingPathComponent("exports", isDirectory: true))
+    }
+
+    func blockMetadataWrite(_ url: URL) throws -> URL {
+        let backup = url.appendingPathExtension("fixture")
+        if fm.fileExists(atPath: url.path) { try fm.moveItem(at: url, to: backup) }
+        try fm.createDirectory(at: url, withIntermediateDirectories: false)
+        return backup
+    }
+
+    func restoreMetadata(_ url: URL, from backup: URL) throws {
+        try fm.removeItem(at: url)
+        if fm.fileExists(atPath: backup.path) { try fm.moveItem(at: backup, to: url) }
+    }
+
+    let (start, startMeta, startExports) = try bridgeFixture("initial")
+    let startBackup = try blockMetadataWrite(startMeta)
+    start.setBridgeEnabled(true, acknowledgeDisclosure: true)
+    start.refreshExportsIfEnabled()
+    check(!start.config.bridgeEnabled && !start.config.privacyDisclosureAcknowledged &&
+          !fm.fileExists(atPath: startExports.path),
+          "failed initial enable neither records consent nor exports")
+    try restoreMetadata(startMeta, from: startBackup)
+    start.setBridgeEnabled(true)
+    check(!start.config.bridgeEnabled, "retry still requires acknowledgment after failed write")
+    start.setBridgeEnabled(true, acknowledgeDisclosure: true)
+    check(start.config.bridgeEnabled && fm.fileExists(atPath: startExports.path),
+          "durably saved initial consent permits publishing")
+
+    let (expand, expandMeta, expandExports) = try bridgeFixture("expansion")
+    expand.setBridgeEnabled(true, acknowledgeDisclosure: true)
+    let expandBackup = try blockMetadataWrite(expandMeta)
+    expand.setAuthorizedScopes(["daily_study_plan", "unpersisted_scope"])
+    expand.setExportRecentSessions(true)
+    expand.refreshExportsIfEnabled()
+    expand.scanInboxIfEnabled()
+    check(expand.config.bridgeEnabled && expand.config.authorizedScopes == ["daily_study_plan"] &&
+          !expand.config.exportRecentSessions &&
+          !fm.fileExists(atPath: expandExports.appendingPathComponent("recent_sessions.json").path),
+          "failed expansion retains last persisted scope and recent-session permissions during automatic refresh")
+    try restoreMetadata(expandMeta, from: expandBackup)
+    expand.setAuthorizedScopes(["daily_study_plan", "permitted_scope"])
+    expand.setExportRecentSessions(true)
+    let recentFile = expandExports.appendingPathComponent("recent_sessions.json")
+    check(expand.config.authorizedScopes == ["daily_study_plan", "permitted_scope"] &&
+          expand.config.exportRecentSessions && fm.fileExists(atPath: recentFile.path),
+          "successfully persisted expansion makes new authorization effective")
+
+    let narrowBackup = try blockMetadataWrite(expandMeta)
+    let oldSummaryURL = expandExports.appendingPathComponent("summary.json")
+    let oldSummary = try Data(contentsOf: oldSummaryURL)
+    let oldRecent = try Data(contentsOf: recentFile)
+    let previousScan = expand.config.lastScannedAt
+    expand.setAuthorizedScopes(["daily_study_plan", "unpersisted_replacement"])
+    expand.setExportRecentSessions(false)
+    expand.refreshExports(now: Date().addingTimeInterval(60))
+    expand.scanInbox(now: Date().addingTimeInterval(60))
+    let afterSummary = try Data(contentsOf: oldSummaryURL)
+    let afterRecent = try Data(contentsOf: recentFile)
+    check(!expand.config.bridgeEnabled && !expand.config.exportRecentSessions &&
+          expand.config.authorizedScopes == ["daily_study_plan"] &&
+          expand.pendingProposals.isEmpty && expand.config.lastScannedAt == previousScan &&
+          afterSummary == oldSummary && afterRecent == oldRecent,
+          "failed mixed restriction never adopts new scopes and pauses export and inbox without changing existing snapshots")
+    check(expand.bridgeError?.contains("重启后可能恢复旧授权") == true &&
+          expand.bridgeError?.contains("旧快照仍可能残留") == true,
+          "failed restriction reports restart risk and residual snapshots")
+    expand.setBridgeEnabled(true)
+    check(!expand.config.bridgeEnabled && expand.bridgeError?.contains("重启后可能恢复旧授权") == true,
+          "failed resume cannot overwrite prior restriction failure warning")
+    try restoreMetadata(expandMeta, from: narrowBackup)
+    let prior = try JSONDecoder().decode(BridgeTransportConfig.self, from: Data(contentsOf: expandMeta))
+    check(prior.bridgeEnabled && prior.exportRecentSessions && prior.authorizedScopes.contains("permitted_scope"),
+          "failed writes left prior durable consent unchanged")
+    let stopped = expand.stopAndClearLocalExports()
+    let durableStop = try JSONDecoder().decode(BridgeTransportConfig.self, from: Data(contentsOf: expandMeta))
+    check(stopped.isFullyClean && !durableStop.bridgeEnabled && !durableStop.exportRecentSessions &&
+          durableStop.authorizedScopes == ["daily_study_plan"] &&
+          expand.bridgeError?.contains("重启后可能恢复旧授权") != true,
+          "retry persists the narrowed permissions and clears only owned local files and stale warning")
+
+    let (pause, pauseMeta, pauseExports) = try bridgeFixture("manual-pause")
+    pause.setBridgeEnabled(true, acknowledgeDisclosure: true)
+    let pauseBackup = try blockMetadataWrite(pauseMeta)
+    let lastExport = pause.config.lastExportedAt
+    pause.setBridgeEnabled(false)
+    pause.refreshExportsIfEnabled()
+    check(!pause.config.bridgeEnabled && pause.config.lastExportedAt == lastExport &&
+          fm.fileExists(atPath: pauseExports.appendingPathComponent("summary.json").path) &&
+          pause.bridgeError?.contains("重启后可能恢复旧授权") == true,
+          "failed manual pause stops current process publishing but reports the remaining old files and restart risk")
+    try restoreMetadata(pauseMeta, from: pauseBackup)
+    pause.setBridgeEnabled(false)
+    let durablePause = try JSONDecoder().decode(BridgeTransportConfig.self, from: Data(contentsOf: pauseMeta))
+    check(!durablePause.bridgeEnabled && pause.bridgeError?.contains("重启后可能恢复旧授权") != true,
+          "successful pause retry prevents old publishing from returning after restart")
+}
+
 print("PASS: \(checks) total TBTimer bridge checks including opt-in ChatGPT focus")

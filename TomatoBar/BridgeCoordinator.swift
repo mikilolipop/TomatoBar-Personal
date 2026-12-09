@@ -180,6 +180,7 @@ final class BridgeCoordinator: ObservableObject {
 
     // Channel-separated errors so unrelated export/scan successes cannot silently wipe outbox/quarantine/residual notices.
     @Published private(set) var metadataError: String?
+    @Published private var restrictionPersistenceError: String?
     @Published private(set) var exportError: String?
     @Published private(set) var receiptError: String?
     @Published private(set) var quarantineError: String?
@@ -188,7 +189,7 @@ final class BridgeCoordinator: ObservableObject {
     @Published var statusNotice: String?
 
     var bridgeError: String? {
-        let parts = [metadataError, stopClearError, receiptError, quarantineError, exportError, scanError]
+        let parts = [metadataError, restrictionPersistenceError, stopClearError, receiptError, quarantineError, exportError, scanError]
             .compactMap { $0 }
             .filter { !$0.isEmpty }
         return parts.isEmpty ? nil : parts.joined(separator: "；")
@@ -353,11 +354,29 @@ final class BridgeCoordinator: ObservableObject {
         }
     }
 
-    private func saveMetadata() throws {
+    private func saveMetadata(_ candidate: BridgeTransportConfig? = nil) throws {
         try FileManager.default.createDirectory(at: metadataURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(config).write(to: metadataURL, options: .atomic)
+        try encoder.encode(candidate ?? config).write(to: metadataURL, options: .atomic)
+    }
+
+    /// An expansion or a new destination is never effective until its consent is durable.
+    private func commitMetadata(_ candidate: BridgeTransportConfig) throws {
+        try saveMetadata(candidate)
+        config = candidate
+        restrictionPersistenceError = nil
+    }
+
+    /// Do not restore wider live permissions when persisting a restriction fails.
+    /// Existing exports are not affected by a failed config write.
+    private func suspendAfterFailedRestriction(_ restricted: BridgeTransportConfig, reason: String) {
+        var paused = restricted
+        paused.bridgeEnabled = false
+        config = paused
+        pendingProposals = []
+        statusNotice = nil
+        restrictionPersistenceError = "\(reason)；当前进程已暂停导出与接收。重启后可能恢复旧授权，本机旧快照仍可能残留，已同步的副本也不会被收回。请重试保存停用或使用「停止发布并清理本地 exports/」。"
     }
 
     var hasDirectoryConfigured: Bool {
@@ -384,29 +403,43 @@ final class BridgeCoordinator: ObservableObject {
                 includingResourceValuesForKeys: nil,
                 relativeTo: nil
             )
-            config.bookmarkData = bookmark
-            config.displayFolderPath = url.path
+            var candidate = config
+            candidate.bookmarkData = bookmark
+            candidate.displayFolderPath = url.path
+            try commitMetadata(candidate)
             pendingProposals = []
             isMetadataCorrupt = false
             metadataError = nil
             stopClearError = nil
             scanError = nil
-            try saveMetadata()
             statusNotice = "已授权同步目录：\(url.lastPathComponent)"
         } catch {
-            metadataError = "无法创建目录持久化授权，请重试选择目录。"
+            if config.bridgeEnabled {
+                // A failed directory switch never exports to the new destination, nor keeps
+                // publishing to the old one after the user has tried to replace it.
+                metadataError = nil
+                suspendAfterFailedRestriction(config, reason: "无法保存新目录授权")
+            } else {
+                metadataError = "无法创建目录持久化授权，请重试选择目录。"
+                statusNotice = nil
+            }
         }
     }
 
     func configureDirectoryForTesting(_ url: URL) {
-        testDirectoryOverrideURL = url
-        config.displayFolderPath = url.path
-        pendingProposals = []
-        isMetadataCorrupt = false
-        metadataError = nil
-        stopClearError = nil
-        scanError = nil
-        try? saveMetadata()
+        var candidate = config
+        candidate.displayFolderPath = url.path
+        do {
+            try commitMetadata(candidate)
+            testDirectoryOverrideURL = url
+            pendingProposals = []
+            isMetadataCorrupt = false
+            metadataError = nil
+            stopClearError = nil
+            scanError = nil
+        } catch {
+            metadataError = "无法保存测试同步目录。"
+        }
     }
 
     func setBridgeEnabled(_ enabled: Bool, acknowledgeDisclosure: Bool = false) {
@@ -415,21 +448,22 @@ final class BridgeCoordinator: ObservableObject {
             metadataError = "桥接配置已损坏，请先重新选择同步目录恢复。"
             return
         }
+        var candidate = config
         if enabled {
             guard hasDirectoryConfigured else {
                 metadataError = "请先选择专属同步目录后再启用桥接。"
                 return
             }
             if acknowledgeDisclosure {
-                config.privacyDisclosureAcknowledged = true
+                candidate.privacyDisclosureAcknowledged = true
             }
-            guard config.privacyDisclosureAcknowledged else {
+            guard candidate.privacyDisclosureAcknowledged else {
                 metadataError = "启用前请确认已知悉云端数据披露边界。"
                 return
             }
-            config.bridgeEnabled = true
+            candidate.bridgeEnabled = true
             do {
-                try saveMetadata()
+                try commitMetadata(candidate)
                 metadataError = nil
                 stopClearError = nil
                 statusNotice = "Muse 受控目录桥接已启用（所有写入仍需应用内确认）"
@@ -438,33 +472,38 @@ final class BridgeCoordinator: ObservableObject {
                     scanInbox(now: Date())
                 }
             } catch {
-                config.bridgeEnabled = false
-                pendingProposals = []
-                metadataError = "无法保存桥接配置，启用未生效。"
+                metadataError = "无法保存桥接配置，启用请求未生效。"
+                statusNotice = nil
             }
         } else {
-            config.bridgeEnabled = false
-            pendingProposals = []
+            candidate.bridgeEnabled = false
             do {
-                try saveMetadata()
+                try commitMetadata(candidate)
+                pendingProposals = []
                 metadataError = nil
                 statusNotice = "已暂停 Muse 桥接发布，本机已有快照保留。"
             } catch {
-                metadataError = "无法保存停用状态。"
-                statusNotice = nil
+                metadataError = nil
+                suspendAfterFailedRestriction(candidate, reason: "无法保存停用状态")
             }
         }
     }
 
     func setExportRecentSessions(_ enabled: Bool) {
         guard !isMetadataCorrupt else { return }
-        config.exportRecentSessions = enabled
+        var candidate = config
+        candidate.exportRecentSessions = enabled
         do {
-            try saveMetadata()
+            try commitMetadata(candidate)
             metadataError = nil
         } catch {
-            metadataError = "无法保存近期会话导出设置。"
-            statusNotice = nil
+            if !enabled {
+                metadataError = nil
+                suspendAfterFailedRestriction(candidate, reason: "无法保存近期会话导出停用设置")
+            } else {
+                metadataError = "无法保存近期会话导出设置，未扩大导出范围。"
+                statusNotice = nil
+            }
             return
         }
 
@@ -495,16 +534,29 @@ final class BridgeCoordinator: ObservableObject {
     func setAuthorizedScopes(_ scopes: [String]) {
         guard !isMetadataCorrupt else { return }
         let clean = Array(Set(scopes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })).sorted()
-        config.authorizedScopes = clean.isEmpty ? ["daily_study_plan"] : clean
-        pendingProposals = []
+        var candidate = config
+        candidate.authorizedScopes = clean.isEmpty ? ["daily_study_plan"] : clean
         do {
-            try saveMetadata()
+            try commitMetadata(candidate)
+            pendingProposals = []
             metadataError = nil
             if config.bridgeEnabled {
                 refreshExports(now: Date())
             }
         } catch {
-            metadataError = "无法保存授权计划范围。"
+            let previous = Set(config.authorizedScopes)
+            let requested = Set(candidate.authorizedScopes)
+            if !previous.isSubset(of: requested) {
+                // Mixed narrowing/expansion may retain only the intersection, never the
+                // unsaved additions. The bridge stays paused until the user retries.
+                var restricted = config
+                restricted.authorizedScopes = previous.intersection(requested).sorted()
+                metadataError = nil
+                suspendAfterFailedRestriction(restricted, reason: "无法保存缩小后的授权计划范围")
+            } else {
+                metadataError = "无法保存授权计划范围，未扩大导出范围。"
+                statusNotice = nil
+            }
         }
     }
 
@@ -553,8 +605,11 @@ final class BridgeCoordinator: ObservableObject {
             needsStop = true
             if isStale,
                let refreshed = try? resolved.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil) {
-                config.bookmarkData = refreshed
-                try? saveMetadata()
+                var candidate = config
+                candidate.bookmarkData = refreshed
+                if (try? saveMetadata(candidate)) != nil {
+                    config = candidate
+                }
             }
             rawDirURL = resolved
         }
@@ -1603,7 +1658,8 @@ final class BridgeCoordinator: ObservableObject {
         var persistedDisabled = true
         var persistError: String? = nil
         do {
-            try saveMetadata()
+            try commitMetadata(config)
+            metadataError = nil
         } catch {
             persistedDisabled = false
             persistError = "无法将停用状态持久化到 bridge-state.json（重启后可能恢复旧配置）"
