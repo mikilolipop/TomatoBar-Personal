@@ -174,7 +174,7 @@ do {
     var modernState = FocusState()
     modernState.records = [FocusRecord(id: UUID(), name: "空标签现代记录", startedAt: base, endedAt: base.addingTimeInterval(30), plannedSeconds: 30, completed: true, segments: [FocusSegment(start: base, end: base.addingTimeInterval(30))], tags: [])]
     let modernStore = FocusStore(url: modernDir.appendingPathComponent("sessions.json"))
-    try modernStore.save(modernState)
+    modernState = try modernStore.save(modernState)
     _ = try modernStore.load()
     check(!FileManager.default.fileExists(atPath: modernDir.appendingPathComponent("sessions.pre-v1.1.json").path),
           "modern records with empty tags array do not trigger pre-v1.1 backup")
@@ -303,11 +303,13 @@ repairState.startWork(name: "修复前", seconds: 60, at: base)
 repairState.tick(at: base.addingTimeInterval(60))
 check(repairState.records.count == 1 && repairState.phase == .workFinished, "repair fixture completes one record")
 try repairStore.save(repairState)
+let repairFixtureBytes = try Data(contentsOf: repairStore.url)
 try Data("{ truncated".utf8).write(to: repairStore.url)
 do { _ = try repairStore.load(); fatalError("corrupt file must not load") } catch { checks += 1 }
 check((try? String(contentsOf: repairStore.url, encoding: .utf8)) == "{ truncated",
       "failed load leaves the corrupt bytes untouched")
-try repairStore.save(repairState)   // stands in for the user repairing the file externally
+// Replacing synthetic fixture bytes stands in for an external user repair.
+try repairFixtureBytes.write(to: repairStore.url, options: .atomic)
 var repaired = try repairStore.load()
 repaired.recover()
 check(repaired.records.count == 1 && repaired.records[0].name == "修复前",

@@ -123,17 +123,17 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
             if model.state.needsAttention { reminder.show(timer: model) }
         }
     }
-    @objc private func willSleep() { model.pause() }
+    @objc private func willSleep() { model.pauseForLifecycle() }
     @objc private func didWake() {
         model?.refreshCalendarIfNeeded()
         bridgeCoordinator?.scanInboxIfEnabled()
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        model.pause()
+        model.pauseForLifecycle()
         guard model.hasUnsavedChanges else { return .terminateNow }
         let alert = NSAlert()
         alert.messageText = "专注记录尚未保存"
-        alert.informativeText = "请检查磁盘空间后重试保存，避免丢失当前记录。"
+        alert.informativeText = model.storageError ?? "请先保存当前记录，再退出。"
         alert.addButton(withTitle: "返回")
         alert.runModal()
         return .terminateCancel

@@ -208,6 +208,8 @@ final class TBTimer: ObservableObject {
     // so the bridge suite can assert the reset without waiting out the 30s window.
     private(set) var lastFailedSave = Date.distantPast
     private var loadFailed = false
+    private var storageConflict = false
+    private var conflictHasUnpreservedChanges = false
     private var lastCommittedRevision = 0
     var onAttention: (() -> Void)?
     var onWorkCancelled: (() -> Void)?
@@ -218,6 +220,9 @@ final class TBTimer: ObservableObject {
         do {
             state = try store.load()
             state.recover()
+        } catch let error as FocusStoreError {
+            loadFailed = true
+            storageError = error.errorDescription
         } catch {
             loadFailed = true
             storageError = "无法读取专注记录，已保留原文件未覆盖。可打开记录文件夹检查，修复后点「重新读取」。"
@@ -596,6 +601,12 @@ final class TBTimer: ObservableObject {
         }
     }
     func pause() { change { $0.pause(at: $1) } }
+
+    /// Sleep and quit must not manufacture a write from an idle/paused snapshot.
+    func pauseForLifecycle() {
+        guard state.isTiming, !state.paused, !storageConflict else { return }
+        pause()
+    }
     func stop() {
         gentleTargetBanner = nil
         nextSessionTimingMode = .fixed
@@ -629,13 +640,13 @@ final class TBTimer: ObservableObject {
     /// `expected` is the record the editor loaded when it opened — see FocusState.editRecord (P26).
     func editRecord(id: UUID, name: String, tags: [String], styleChanges: [String: String?]? = nil,
                     expected: FocusRecord? = nil) -> String? {
-        guard !loadFailed else { return "记录未能读取，暂时无法编辑。" }
+        guard !loadFailed, !storageConflict else { return storageError ?? "记录未能读取，暂时无法编辑。" }
         var updated = state
         do {
             let editNow = Date()
             try updated.editRecord(id: id, name: name, tags: tags, styleChanges: styleChanges, expected: expected, at: editNow)
             updated.checkpoint = editNow
-            try store.save(updated)
+            updated = try store.save(updated)
             state = updated
             storageError = nil
             history.update(from: updated, storageError: storageError)
@@ -645,6 +656,10 @@ final class TBTimer: ObservableObject {
             return nil
         } catch let error as RecordEditError {
             return error.localizedDescription
+        } catch FocusStoreError.staleSnapshot, FocusStoreError.unsupportedSchemaVersion(_) {
+            return markStorageConflict(hasUnsavedState: storageError != nil)
+        } catch FocusStoreError.writeLockBusy {
+            return "另一实例正在保存，本次修改未写入。可稍后重试。"
         } catch {
             return "保存失败，修改尚未写入。请检查磁盘空间后重试。"
         }
@@ -658,12 +673,12 @@ final class TBTimer: ObservableObject {
     /// Setting it would make hasUnsavedChanges true and block quitting over a delete that
     /// simply did not happen. The caller surfaces the returned message instead.
     func deleteRecord(id: UUID) -> String? {
-        guard !loadFailed else { return "记录未能读取，暂时无法删除。" }
+        guard !loadFailed, !storageConflict else { return storageError ?? "记录未能读取，暂时无法删除。" }
         var updated = state
         do {
             try updated.deleteRecord(id: id)
             updated.checkpoint = Date()
-            try store.save(updated)
+            updated = try store.save(updated)
             state = updated
             storageError = nil
             history.update(from: updated, storageError: storageError)
@@ -673,6 +688,10 @@ final class TBTimer: ObservableObject {
             return nil
         } catch let error as RecordEditError {
             return error.localizedDescription
+        } catch FocusStoreError.staleSnapshot, FocusStoreError.unsupportedSchemaVersion(_) {
+            return markStorageConflict(hasUnsavedState: storageError != nil)
+        } catch FocusStoreError.writeLockBusy {
+            return "另一实例正在保存，本次删除未写入。可稍后重试。"
         } catch {
             return "保存失败，记录尚未删除。请检查磁盘空间后重试。"
         }
@@ -689,7 +708,7 @@ final class TBTimer: ObservableObject {
         do {
             try mutate(&updated, freshNow)
             updated.checkpoint = freshNow
-            try store.save(updated)
+            updated = try store.save(updated)
             state = updated
             storageError = nil
             now = freshNow
@@ -699,6 +718,8 @@ final class TBTimer: ObservableObject {
             lastFailedSave = .distantPast
             notifyStateCommittedIfNeeded()
             return nil
+        } catch FocusStoreError.staleSnapshot, FocusStoreError.unsupportedSchemaVersion(_) {
+            return markStorageConflict(hasUnsavedState: false)
         } catch let error as LocalizedError {
             return error.errorDescription ?? saveFailMessage
         } catch {
@@ -855,7 +876,7 @@ final class TBTimer: ObservableObject {
         }
         updated.checkpoint = freshNow
         do {
-            try store.save(updated)
+            updated = try store.save(updated)
             state = updated
             storageError = nil
             now = freshNow
@@ -865,6 +886,9 @@ final class TBTimer: ObservableObject {
             lastFailedSave = .distantPast
             notifyStateCommittedIfNeeded()
             return .success(receipt)
+        } catch FocusStoreError.staleSnapshot, FocusStoreError.unsupportedSchemaVersion(_) {
+            markStorageConflict(hasUnsavedState: false)
+            return .failure(.STORAGE_LOCKED)
         } catch {
             return .failure(.STORAGE_LOCKED)
         }
@@ -882,7 +906,7 @@ final class TBTimer: ObservableObject {
         }
         updated.checkpoint = freshNow
         do {
-            try store.save(updated)
+            updated = try store.save(updated)
             state = updated
             storageError = nil
             now = freshNow
@@ -892,6 +916,9 @@ final class TBTimer: ObservableObject {
             lastFailedSave = .distantPast
             notifyStateCommittedIfNeeded()
             return .success(receipt)
+        } catch FocusStoreError.staleSnapshot, FocusStoreError.unsupportedSchemaVersion(_) {
+            markStorageConflict(hasUnsavedState: false)
+            return .failure(.STORAGE_LOCKED)
         } catch {
             return .failure(.STORAGE_LOCKED)
         }
@@ -907,9 +934,62 @@ final class TBTimer: ObservableObject {
     /// A failed read and a failed write recover differently, so both the action and its
     /// label depend on which happened. Offering "retry save" after a failed load used to
     /// render a button that could never do anything, because persist() guards on loadFailed.
-    func retryStorage() { if loadFailed { reload() } else { persist() } }
-    var storageRetryTitle: String { loadFailed ? "重新读取" : "重试保存" }
-    var hasUnsavedChanges: Bool { storageError != nil && !loadFailed }
+    func retryStorage() {
+        if storageConflict && conflictHasUnpreservedChanges {
+            preserveConflictingLocalState()
+        } else if loadFailed || storageConflict {
+            reload()
+        } else {
+            persist()
+        }
+    }
+
+    var storageRetryTitle: String {
+        if storageConflict && conflictHasUnpreservedChanges { return "保存本机恢复副本" }
+        return loadFailed || storageConflict ? "重新读取" : "重试保存"
+    }
+
+    var hasUnsavedChanges: Bool {
+        if storageConflict { return conflictHasUnpreservedChanges }
+        return storageError != nil && !loadFailed
+    }
+
+    @discardableResult
+    private func markStorageConflict(hasUnsavedState: Bool) -> String {
+        storageConflict = true
+        conflictHasUnpreservedChanges = conflictHasUnpreservedChanges || hasUnsavedState ||
+            (state.isTiming && !state.paused)
+        let message = conflictHasUnpreservedChanges
+            ? "磁盘上的专注记录已改变或来自较新版本。计时已冻结，当前修改仍在内存中；请先保存本机恢复副本。"
+            : "磁盘上的专注记录已改变或来自较新版本，本次操作未写入。请先重新读取或使用兼容版本。"
+        storageError = message
+        history.update(from: state, storageError: message)
+        syncTicker()
+        updateStatus()
+        return message
+    }
+
+    /// Preserve local changes without touching the canonical file, and never
+    /// automatically merge or resume from this recovery copy.
+    private func preserveConflictingLocalState() {
+        do {
+            let folder = store.url.deletingLastPathComponent()
+                .appendingPathComponent("storage-recovery-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let file = folder.appendingPathComponent("sessions.json")
+            let bytes = try encoder.encode(state)
+            try bytes.write(to: file, options: .atomic)
+            guard try Data(contentsOf: file) == bytes else { throw CocoaError(.fileWriteUnknown) }
+            conflictHasUnpreservedChanges = false
+            storageError = "本机恢复副本已保存（记录文件夹内 \(folder.lastPathComponent)）。未覆盖磁盘记录；可重新读取。"
+        } catch {
+            storageError = "无法保存本机恢复副本，当前修改仍在内存中。磁盘记录未覆盖，请检查目录权限或空间。"
+        }
+        history.update(from: state, storageError: storageError)
+    }
 
     /// Adopting freshly loaded state cannot discard user data: while loadFailed is set,
     /// startWork is blocked by storageError and editRecord and persist are blocked by
@@ -925,6 +1005,8 @@ final class TBTimer: ObservableObject {
             // left from the failed-load period cannot be recorded for that task.
             if let current = state.currentTodo { eventName = state.displayName(for: current) }
             loadFailed = false
+            storageConflict = false
+            conflictHasUnpreservedChanges = false
             storageError = nil
             let freshNow = Date()
             now = freshNow
@@ -934,6 +1016,9 @@ final class TBTimer: ObservableObject {
             history.update(from: state, storageError: storageError)
             syncTicker()
             updateStatus()
+        } catch let error as FocusStoreError {
+            storageError = error.errorDescription
+            history.update(from: state, storageError: storageError)
         } catch {
             storageError = "仍然无法读取专注记录，原文件已保留。请修复文件后重试，或重启应用。"
             history.update(from: state, storageError: storageError)
@@ -952,7 +1037,7 @@ final class TBTimer: ObservableObject {
     }
 
     private func syncTicker() {
-        let shouldRun = state.isTiming && !state.paused
+        let shouldRun = !storageConflict && state.isTiming && !state.paused
         if shouldRun {
             guard ticker == nil else { return }
             let timer = Foundation.Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
@@ -980,6 +1065,7 @@ final class TBTimer: ObservableObject {
     /// within the same day; a running session ticks at once so its deadline check and
     /// countdown do not lag until the next 1Hz wakeup.
     func systemClockDidChange(at freshNow: Date = Date(), calendar: Calendar = .current) {
+        guard !storageConflict else { return }
         // A day rollover publishes freshNow. Compare with the last observed clock
         // before that publication, or a jump across midnight looks zero seconds long.
         let previousNow = now
@@ -1001,6 +1087,7 @@ final class TBTimer: ObservableObject {
     }
 
     private func change(_ mutation: (inout FocusState, Date) -> Void) {
+        guard !storageConflict else { return }
         let previous = state.phase
         now = Date()
         history.updateCalendar(at: now)
@@ -1011,6 +1098,7 @@ final class TBTimer: ObservableObject {
         if state.needsAttention && previous != state.phase { onAttention?() }
     }
     private func tick(at freshNow: Date = Date(), calendar: Calendar = .current) {
+        guard !storageConflict else { return }
         let calendarChanged = history.updateCalendar(at: freshNow, calendar: calendar)
         guard state.isTiming && !state.paused else {
             if calendarChanged || !calendar.isDate(now, inSameDayAs: freshNow) {
@@ -1037,7 +1125,7 @@ final class TBTimer: ObservableObject {
     }
 
     private func persist() {
-        guard !loadFailed else {
+        guard !loadFailed, !storageConflict else {
             // The session's storage-error gate lives in the history context too, so a
             // failed load must reach the main window's row controls. Only an actual
             // change publishes; the per-tick persist below stays silent.
@@ -1046,11 +1134,17 @@ final class TBTimer: ObservableObject {
         }
         state.checkpoint = now
         do {
-            try store.save(state)
+            state = try store.save(state)
             storageError = nil
             lastSave = now
             lastFailedSave = .distantPast
             notifyStateCommittedIfNeeded()
+        } catch FocusStoreError.staleSnapshot, FocusStoreError.unsupportedSchemaVersion(_) {
+            markStorageConflict(hasUnsavedState: true)
+            return
+        } catch FocusStoreError.writeLockBusy {
+            storageError = "另一实例正在保存，当前修改仍保留在内存中。可稍后重试。"
+            lastFailedSave = now
         } catch {
             storageError = "记录保存失败，请检查磁盘空间。当前记录仍保留在内存中。"
             lastFailedSave = now
@@ -1070,13 +1164,14 @@ final class TBTimer: ObservableObject {
     }
 
     var statusTitle: String? {
+        if storageConflict { return "记录冲突" }
         if state.needsAttention { return "请确认" }
         if state.isTiming && showTimerInMenuBar { return timeLeft }
         return nil
     }
 
     var isStatusPaused: Bool {
-        state.isTiming && state.paused
+        state.isTiming && (state.paused || storageConflict)
     }
 
     var statusIcon: TBStatusItem.StatusIcon {

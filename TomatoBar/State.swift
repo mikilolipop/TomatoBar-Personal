@@ -556,6 +556,8 @@ struct FocusState: Codable {
     /// stable across pause, recovery, and mid-break setting edits. Nil outside `.rest` and
     /// for pre-existing `.rest` saves (which treat nil as `.short`).
     var restKind: FocusRestKind?
+    /// Process-local source version used by FocusStore; intentionally not a CodingKey.
+    var storageSnapshot: FocusStore.Snapshot?
     static let currentSchemaVersion = 2
     var schemaVersion: Int = FocusState.currentSchemaVersion
     /// Monotonically incremented whenever local tasks, projects, records, or reflections change.

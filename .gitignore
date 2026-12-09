@@ -21,6 +21,7 @@ __pycache__/
 
 # User focus data & secrets (never commit real user DB or signing credentials)
 sessions.json
+sessions.json.lock
 !/demo/sessions.json
 sessions.pre-*.json
 TomatoBar-ChatGPT-Focus/

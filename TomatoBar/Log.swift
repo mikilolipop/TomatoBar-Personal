@@ -2,7 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 
-enum FocusStoreError: Error {
+enum FocusStoreError: LocalizedError {
     /// A pre-v1.1 file is still the only copy of the user's history and its backup could
     /// not be written. Saving would overwrite that sole original, so the write is refused.
     case legacyBackupUnavailable
@@ -12,19 +12,60 @@ enum FocusStoreError: Error {
     /// This version cannot preserve fields written by a newer schema.
     case unsupportedSchemaVersion(Int)
     case duplicateTodoIdentifiers
+    /// The in-memory value no longer describes the bytes currently on disk.
+    case staleSnapshot
+    /// Another cooperating writer has the short-lived store transaction lock.
+    case writeLockBusy
+    case invalidWriteLock
+
+    var errorDescription: String? {
+        switch self {
+        case .legacyBackupUnavailable, .preV17BackupUnavailable:
+            return "无法备份旧版记录，未覆盖原文件。请检查存储目录权限。"
+        case .unsupportedSchemaVersion:
+            return "记录来自较新版本，未覆盖原文件。请使用兼容的新版本。"
+        case .duplicateTodoIdentifiers:
+            return "记录包含重复的待办标识，未覆盖原文件。"
+        case .staleSnapshot:
+            return "磁盘上的记录已被另一个实例修改或替换。本次未写入，不能直接重试覆盖。"
+        case .writeLockBusy:
+            return "另一个实例正在保存记录，本次未写入。请稍后重试。"
+        case .invalidWriteLock:
+            return "无法验证记录目录的保存锁，本次未写入。"
+        }
+    }
 }
 
 struct FocusStore {
     let url: URL
-    /// Reference box so load()/save() stay non-mutating while sharing flags across the
-    /// copies TBTimer holds. Modern files pay no extra I/O on save().
-    private final class BackupGuard {
-        var pendingLegacyBackup = false
-        var pendingPreV17Backup = false
-        var loadedNeedsLegacyMigration = false
-        var loadedNeedsPreV17Migration = false
+    /// Copied with each FocusState, never encoded. Each candidate retains its own
+    /// parent revision; sharing a store or loading a fresh value cannot advance it.
+    struct Snapshot {
+        fileprivate let storePath: String
+        fileprivate let digest: SHA256Digest?
+        fileprivate let needsLegacyBackup: Bool
+        fileprivate let needsPreV17Backup: Bool
     }
-    private let backupGuard = BackupGuard()
+
+    /// Last observed migration status is diagnostic only. Authorization to write
+    /// comes from the candidate's immutable lineage and the current disk bytes.
+    private final class BackupStatus {
+        private let lock = NSLock()
+        private var flags = (legacy: false, preV17: false)
+
+        func get() -> (legacy: Bool, preV17: Bool) {
+            lock.lock()
+            defer { lock.unlock() }
+            return flags
+        }
+
+        func set(legacy: Bool, preV17: Bool) {
+            lock.lock()
+            defer { lock.unlock() }
+            flags = (legacy, preV17)
+        }
+    }
+    private let backupStatus = BackupStatus()
 
     init(url: URL? = nil) {
         self.url = url ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -33,17 +74,31 @@ struct FocusStore {
     }
 
     var legacyBackupURL: URL {
-        url.deletingLastPathComponent().appendingPathComponent("sessions.pre-v1.1.json")
+        migrationBackupURL(suffix: "pre-v1.1")
     }
 
     var preV17BackupURL: URL {
-        url.deletingLastPathComponent().appendingPathComponent("sessions.pre-v1.7.json")
+        migrationBackupURL(suffix: "pre-v1.7")
     }
 
-    /// True while a loaded pre-v1.1 file still lacks a valid backup; save() must create
-    /// one before it may overwrite `url`.
-    var pendingLegacyBackup: Bool { backupGuard.pendingLegacyBackup }
-    var pendingPreV17Backup: Bool { backupGuard.pendingPreV17Backup }
+    private func migrationBackupURL(suffix: String) -> URL {
+        // Keep the existing production names without making stores at other
+        // basenames share a migration backup protected by a different lock.
+        let stem = url.lastPathComponent == "sessions.json" ? "sessions" : "custom-store-" + url.lastPathComponent
+        return url.deletingLastPathComponent().appendingPathComponent("\(stem).\(suffix).json")
+    }
+
+    private var lockURL: URL {
+        url.deletingLastPathComponent().appendingPathComponent(url.lastPathComponent + ".lock")
+    }
+
+    private var canonicalStorePath: String {
+        url.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+            .appendingPathComponent(url.lastPathComponent).path
+    }
+
+    var pendingLegacyBackup: Bool { backupStatus.get().legacy }
+    var pendingPreV17Backup: Bool { backupStatus.get().preV17 }
 
     private enum BackupKind {
         case preV11
@@ -72,10 +127,10 @@ struct FocusStore {
         }
     }
 
-    private func checkExistingSchemaBeforeWrite() throws {
+    private func readExistingPrimary() throws -> Data? {
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else {
-            if errno == ENOENT { return }
+            if errno == ENOENT { return nil }
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         let reader = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -84,7 +139,43 @@ struct FocusStore {
         guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
             throw POSIXError(.EINVAL)
         }
-        try rejectFutureSchema(in: reader.readToEnd() ?? Data())
+        return try reader.readToEnd() ?? Data()
+    }
+
+    private func withWriteLock<T>(_ body: (_ verifyLock: () throws -> Void) throws -> T) throws -> T {
+        // Do not lock or delete the data inode: an atomic replacement gives it a
+        // new inode. Keep this empty sidecar even after close; unlinking it can
+        // give two writers distinct locks for the same store. A crash releases
+        // flock via the kernel; the sidecar itself contains no data.
+        let path = lockURL.path
+        let fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            let code = errno
+            if code == ELOOP || code == EISDIR || code == ENOTDIR {
+                throw FocusStoreError.invalidWriteLock
+            }
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        }
+        defer { close(fd) }
+        func verifyLock() throws {
+            var held = stat()
+            var named = stat()
+            guard fstat(fd, &held) == 0, lstat(path, &named) == 0,
+                  (held.st_mode & S_IFMT) == S_IFREG, held.st_uid == geteuid(),
+                  held.st_nlink == 1, (held.st_mode & 0o077) == 0,
+                  held.st_dev == named.st_dev, held.st_ino == named.st_ino else {
+                throw FocusStoreError.invalidWriteLock
+            }
+        }
+        try verifyLock()
+        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            let code = errno
+            if code == EINTR { continue }
+            if code == EWOULDBLOCK { throw FocusStoreError.writeLockBusy }
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        }
+        try verifyLock()
+        return try body(verifyLock)
     }
 
     private func validateUniqueTodos(in state: FocusState) throws {
@@ -214,99 +305,122 @@ struct FocusStore {
     }
 
     func load() throws -> FocusState {
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            backupGuard.pendingLegacyBackup = false
-            backupGuard.pendingPreV17Backup = false
-            backupGuard.loadedNeedsLegacyMigration = false
-            backupGuard.loadedNeedsPreV17Migration = false
-            return FocusState()
+        guard let data = try readExistingPrimary() else {
+            var state = FocusState()
+            state.storageSnapshot = Snapshot(
+                storePath: canonicalStorePath, digest: nil,
+                needsLegacyBackup: false, needsPreV17Backup: false
+            )
+            backupStatus.set(legacy: false, preV17: false)
+            return state
         }
-        let data = try Data(contentsOf: url)
         try rejectFutureSchema(in: data)
         let decoder = JSONDecoder()
         let tracker = LegacyDecodeTracker()
         decoder.userInfo[.legacyDecodeTracker] = tracker
-        let state = try decoder.decode(FocusState.self, from: data)
+        var state = try decoder.decode(FocusState.self, from: data)
         try validateUniqueTodos(in: state)
-        // Keep an untouched copy before the first migrated save. A failed backup must not
-        // block reading (the file itself is fine), and save() always re-verifies before overwriting.
-        if tracker.sawUntaggedRecord {
-            backupGuard.loadedNeedsLegacyMigration = true
-            do {
-                try ensureVerifiedBackupCopy(data, primaryURL: legacyBackupURL, kind: .preV11)
-                backupGuard.pendingLegacyBackup = false
-            } catch {
-                backupGuard.pendingLegacyBackup = true
+        state.storageSnapshot = Snapshot(
+            storePath: canonicalStorePath, digest: SHA256.hash(data: data),
+            needsLegacyBackup: tracker.sawUntaggedRecord, needsPreV17Backup: tracker.sawPreV17Schema
+        )
+        var legacyPending = tracker.sawUntaggedRecord
+        var preV17Pending = tracker.sawPreV17Schema
+        if legacyPending || preV17Pending {
+            // Reading a valid legacy file remains possible when the sidecar or
+            // backup cannot be created (e.g. a read-only directory). No migration
+            // backup is written outside the lock, or for bytes that are now stale.
+            try? withWriteLock { verify in
+                guard try readExistingPrimary() == data else { return }
+                if legacyPending {
+                    do {
+                        try verify()
+                        try ensureVerifiedBackupCopy(data, primaryURL: legacyBackupURL, kind: .preV11)
+                        legacyPending = false
+                    } catch { /* Keep the save-time safeguard armed. */ }
+                }
+                if preV17Pending {
+                    do {
+                        try verify()
+                        try ensureVerifiedBackupCopy(data, primaryURL: preV17BackupURL, kind: .preV17)
+                        preV17Pending = false
+                    } catch { /* Keep the save-time safeguard armed. */ }
+                }
             }
-        } else {
-            backupGuard.loadedNeedsLegacyMigration = false
-            backupGuard.pendingLegacyBackup = false
         }
-        if tracker.sawPreV17Schema {
-            backupGuard.loadedNeedsPreV17Migration = true
-            do {
-                try ensureVerifiedBackupCopy(data, primaryURL: preV17BackupURL, kind: .preV17)
-                backupGuard.pendingPreV17Backup = false
-            } catch {
-                backupGuard.pendingPreV17Backup = true
-            }
-        } else {
-            backupGuard.loadedNeedsPreV17Migration = false
-            backupGuard.pendingPreV17Backup = false
-        }
+        backupStatus.set(legacy: legacyPending, preV17: preV17Pending)
         return state
     }
 
-    private func ensureBackup(
-        needed: Bool,
-        armed: inout Bool,
-        primaryURL: URL,
-        kind: BackupKind,
-        error backupError: FocusStoreError
-    ) throws {
-        guard needed || armed else { return }
-        if FileManager.default.fileExists(atPath: url.path) {
-            let originalData = try Data(contentsOf: url)
-            do {
-                try ensureVerifiedBackupCopy(originalData, primaryURL: primaryURL, kind: kind)
-            } catch {
-                armed = true
-                throw backupError
-            }
-        }
-        armed = false
-    }
-
-    func save(_ state: FocusState) throws {
+    /// Save returns the committed snapshot. Any further changes must derive
+    /// from that value (or a fresh load), never from the old input snapshot.
+    @discardableResult
+    func save(_ state: FocusState) throws -> FocusState {
         if state.schemaVersion > FocusState.currentSchemaVersion {
             throw FocusStoreError.unsupportedSchemaVersion(state.schemaVersion)
         }
-        // A file opened by a newer version, then restored/replaced while this
-        // app is running, must not be overwritten either. Avoid following a
-        // special file here. This check is not an inter-process writer lock.
         try validateUniqueTodos(in: state)
-        try checkExistingSchemaBeforeWrite()
-        try ensureBackup(
-            needed: backupGuard.loadedNeedsLegacyMigration,
-            armed: &backupGuard.pendingLegacyBackup,
-            primaryURL: legacyBackupURL,
-            kind: .preV11,
-            error: .legacyBackupUnavailable
-        )
-        try ensureBackup(
-            needed: backupGuard.loadedNeedsPreV17Migration,
-            armed: &backupGuard.pendingPreV17Backup,
-            primaryURL: preV17BackupURL,
-            kind: .preV17,
-            error: .preV17BackupUnavailable
-        )
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let parent = url.deletingLastPathComponent()
+        if !FileManager.default.fileExists(atPath: parent.path) {
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        }
+        let snapshot = state.storageSnapshot
+        let path = canonicalStorePath
+        guard snapshot.map({ $0.storePath == path }) ?? true else {
+            throw FocusStoreError.staleSnapshot
+        }
         var normalized = state
         normalized.schemaVersion = max(state.schemaVersion, FocusState.currentSchemaVersion)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(normalized).write(to: url, options: .atomic)
-        backupGuard.loadedNeedsLegacyMigration = false
-        backupGuard.loadedNeedsPreV17Migration = false
+        let newBytes = try encoder.encode(normalized)
+        let nextDigest = SHA256.hash(data: newBytes)
+        do {
+            try withWriteLock { verify in
+                let original = try readExistingPrimary()
+                let currentDigest = original.map { SHA256.hash(data: $0) }
+                guard currentDigest == snapshot?.digest else {
+                    if let original { try rejectFutureSchema(in: original) }
+                    throw FocusStoreError.staleSnapshot
+                }
+
+                var legacyPending = snapshot?.needsLegacyBackup ?? false
+                var preV17Pending = snapshot?.needsPreV17Backup ?? false
+                defer { backupStatus.set(legacy: legacyPending, preV17: preV17Pending) }
+                if let original, legacyPending {
+                    try verify()
+                    do {
+                        try ensureVerifiedBackupCopy(original, primaryURL: legacyBackupURL, kind: .preV11)
+                        legacyPending = false
+                    } catch { throw FocusStoreError.legacyBackupUnavailable }
+                }
+                if let original, preV17Pending {
+                    try verify()
+                    do {
+                        try ensureVerifiedBackupCopy(original, primaryURL: preV17BackupURL, kind: .preV17)
+                        preV17Pending = false
+                    } catch { throw FocusStoreError.preV17BackupUnavailable }
+                }
+                try verify()
+                // For an unchanged value the source is already durable. Updating
+                // the inode is unnecessary and would create extra observer churn.
+                if currentDigest != nextDigest {
+                    try newBytes.write(to: url, options: .atomic)
+                }
+            }
+        } catch let error as POSIXError where error.code == .EACCES || error.code == .EPERM || error.code == .EROFS {
+            // Preserve the actionable legacy failure when the parent is unwritable
+            // before even acquiring the lock. This never weakens the CAS check.
+            let legacy = snapshot?.needsLegacyBackup ?? false
+            let preV17 = snapshot?.needsPreV17Backup ?? false
+            backupStatus.set(legacy: legacy, preV17: preV17)
+            if legacy { throw FocusStoreError.legacyBackupUnavailable }
+            if preV17 { throw FocusStoreError.preV17BackupUnavailable }
+            throw error
+        }
+        normalized.storageSnapshot = Snapshot(
+            storePath: path, digest: nextDigest, needsLegacyBackup: false, needsPreV17Backup: false
+        )
+        return normalized
     }
 }
