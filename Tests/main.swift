@@ -1870,6 +1870,65 @@ do {
     check(!FileManager.default.fileExists(atPath: v2Store.preV17BackupURL.path) && !v2Store.pendingPreV17Backup,
           "modern schemaVersion 2 files never create sessions.pre-v1.7.json")
 
+    // A downgrade must not re-encode fields from a newer schema.
+    let futureDir = FileManager.default.temporaryDirectory.appendingPathComponent("future-schema-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: futureDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: futureDir) }
+    let futureStore = FocusStore(url: futureDir.appendingPathComponent("sessions.json"))
+    try futureStore.save(FocusState())
+    let cachedOlderState = try futureStore.load()
+    let nextSchema = FocusState.currentSchemaVersion + 1
+    var newerEnvelope = try JSONSerialization.jsonObject(with: JSONEncoder().encode(FocusState())) as! [String: Any]
+    newerEnvelope["schemaVersion"] = nextSchema
+    newerEnvelope["futureSyntheticField"] = "preserve these bytes"
+    let futureBytes = try JSONSerialization.data(withJSONObject: newerEnvelope)
+    try futureBytes.write(to: futureStore.url)
+    var rejectedFutureRead = false
+    do { _ = try futureStore.load() }
+    catch FocusStoreError.unsupportedSchemaVersion(let version) { rejectedFutureRead = version == nextSchema }
+    check(rejectedFutureRead, "newer schema is refused before domain decoding or migration")
+    var rejectedFutureOverwrite = false
+    do { try futureStore.save(cachedOlderState) }
+    catch FocusStoreError.unsupportedSchemaVersion(let version) { rejectedFutureOverwrite = version == nextSchema }
+    let unchangedFuture = try Data(contentsOf: futureStore.url)
+    check(rejectedFutureOverwrite && unchangedFuture == futureBytes,
+          "an older in-memory state cannot overwrite a newly replaced future file")
+    var futureState = cachedOlderState
+    futureState.schemaVersion = nextSchema
+    var rejectedFutureState = false
+    do { try futureStore.save(futureState) }
+    catch FocusStoreError.unsupportedSchemaVersion(let version) { rejectedFutureState = version == nextSchema }
+    check(rejectedFutureState, "cannot emit a state claiming a schema this app does not support")
+
+    let opaqueFutureBackup = try JSONSerialization.data(withJSONObject: [
+        "schemaVersion": nextSchema, "futureShape": ["different": true]
+    ])
+    try opaqueFutureBackup.write(to: futureStore.preV17BackupURL)
+    try v16Bytes.write(to: futureStore.url)
+    let supportedOldState = try futureStore.load()
+    try futureStore.save(supportedOldState)
+    let preservedBackup = try Data(contentsOf: futureStore.preV17BackupURL)
+    let backupNames = try FileManager.default.contentsOfDirectory(atPath: futureDir.path)
+    check(preservedBackup == opaqueFutureBackup &&
+          backupNames.contains { $0.hasPrefix("sessions.pre-v1.7.") && $0 != "sessions.pre-v1.7.json" },
+          "migrating supported history preserves opaque newer backups and archives separately")
+
+    var duplicateTodoState = FocusState()
+    _ = duplicateTodoState.addTodo(title: "synthetic duplicated id", at: dec09Morning)
+    duplicateTodoState.todos.append(duplicateTodoState.todos[0])
+    let ambiguousBytes = try JSONEncoder().encode(duplicateTodoState)
+    try ambiguousBytes.write(to: futureStore.url)
+    var rejectedDuplicates = false
+    do { _ = try futureStore.load() }
+    catch FocusStoreError.duplicateTodoIdentifiers { rejectedDuplicates = true }
+    let unchangedAmbiguous = try Data(contentsOf: futureStore.url)
+    check(rejectedDuplicates && unchangedAmbiguous == ambiguousBytes,
+          "ambiguous stored todo IDs fail closed before export and preserve bytes")
+    var rejectedDuplicateSave = false
+    do { try futureStore.save(duplicateTodoState) }
+    catch FocusStoreError.duplicateTodoIdentifiers { rejectedDuplicateSave = true }
+    check(rejectedDuplicateSave, "duplicate task IDs cannot be written by the store")
+
     // 4. Reflections privacy defaults (REQ-E1 + B4)
     var refState = FocusState()
     check(refState.addReflection(dayKey: "2026-12-09", takeaway: "   ", at: dec09Morning) == nil,

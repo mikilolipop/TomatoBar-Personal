@@ -9,6 +9,9 @@ enum FocusStoreError: Error {
     /// A pre-v1.7 file is still the only copy of the user's history and its backup could
     /// not be written before schemaVersion 2 persistence.
     case preV17BackupUnavailable
+    /// This version cannot preserve fields written by a newer schema.
+    case unsupportedSchemaVersion(Int)
+    case duplicateTodoIdentifiers
 }
 
 struct FocusStore {
@@ -53,6 +56,41 @@ struct FocusStore {
         case validMatchingSource
         case emptyOrCorrupt
         case distinctRecoverableSnapshot
+    }
+
+    private struct SchemaEnvelope: Decodable {
+        let schemaVersion: Int?
+    }
+
+    private func rejectFutureSchema(in data: Data) throws {
+        // Missing schema is the supported legacy shape. The full load decoder
+        // validates all other fields; a valid future envelope is protected even
+        // if this app cannot understand its remaining fields.
+        if let version = (try? JSONDecoder().decode(SchemaEnvelope.self, from: data))?.schemaVersion,
+           version > FocusState.currentSchemaVersion {
+            throw FocusStoreError.unsupportedSchemaVersion(version)
+        }
+    }
+
+    private func checkExistingSchemaBeforeWrite() throws {
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
+            if errno == ENOENT { return }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        let reader = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? reader.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+            throw POSIXError(.EINVAL)
+        }
+        try rejectFutureSchema(in: reader.readToEnd() ?? Data())
+    }
+
+    private func validateUniqueTodos(in state: FocusState) throws {
+        guard Set(state.todos.map(\.id)).count == state.todos.count else {
+            throw FocusStoreError.duplicateTodoIdentifiers
+        }
     }
 
     private func sha256Prefix8(_ data: Data) -> String {
@@ -112,6 +150,10 @@ struct FocusStore {
                 return .emptyOrCorrupt
             }
         }
+
+        // Keep an opaque newer backup even if the old decoder would reject it.
+        do { try rejectFutureSchema(in: backupData) }
+        catch { return .distinctRecoverableSnapshot }
 
         let verifier = JSONDecoder()
         let tracker = LegacyDecodeTracker()
@@ -180,10 +222,12 @@ struct FocusStore {
             return FocusState()
         }
         let data = try Data(contentsOf: url)
+        try rejectFutureSchema(in: data)
         let decoder = JSONDecoder()
         let tracker = LegacyDecodeTracker()
         decoder.userInfo[.legacyDecodeTracker] = tracker
         let state = try decoder.decode(FocusState.self, from: data)
+        try validateUniqueTodos(in: state)
         // Keep an untouched copy before the first migrated save. A failed backup must not
         // block reading (the file itself is fine), and save() always re-verifies before overwriting.
         if tracker.sawUntaggedRecord {
@@ -234,6 +278,14 @@ struct FocusStore {
     }
 
     func save(_ state: FocusState) throws {
+        if state.schemaVersion > FocusState.currentSchemaVersion {
+            throw FocusStoreError.unsupportedSchemaVersion(state.schemaVersion)
+        }
+        // A file opened by a newer version, then restored/replaced while this
+        // app is running, must not be overwritten either. Avoid following a
+        // special file here. This check is not an inter-process writer lock.
+        try validateUniqueTodos(in: state)
+        try checkExistingSchemaBeforeWrite()
         try ensureBackup(
             needed: backupGuard.loadedNeedsLegacyMigration,
             armed: &backupGuard.pendingLegacyBackup,
