@@ -37,6 +37,17 @@ var checks = 0
 func check(_ value: @autoclosure () -> Bool, _ name: String) {
     precondition(value(), name); checks += 1
 }
+// Obstruct a synthetic store temporarily without deleting its last known snapshot.
+func blockSyntheticStore(_ directory: URL, message: String) throws {
+    try FileManager.default.moveItem(at: directory, to: directory.appendingPathExtension("unavailable-fixture"))
+    try Data(message.utf8).write(to: directory)
+}
+
+func restoreSyntheticStore(_ directory: URL) throws {
+    try FileManager.default.removeItem(at: directory)
+    try FileManager.default.moveItem(at: directory.appendingPathExtension("unavailable-fixture"), to: directory)
+}
+
 let a = record("Swift"), b = record("阅读")
 var initial = FocusState()
 initial.records = [a, b]
@@ -93,13 +104,12 @@ gate.rounds = 1
 gate.records = [record("复习")]
 try gateStore.save(gate)
 let gated = TBTimer(store: gateStore)
-try FileManager.default.removeItem(at: gateDir)
-try Data("QA13 rest gate".utf8).write(to: gateDir)
+try blockSyntheticStore(gateDir, message: "QA13 rest gate")
 gated.pause()
 check(gated.storageError != nil, "rest-gate probe reached the failed-save state")
 gated.startRest()
 check(gated.state.phase == .workFinished, "startRest blocked while the completion is unsaved")
-try FileManager.default.removeItem(at: gateDir)
+try restoreSyntheticStore(gateDir)
 gated.retryStorage()
 check(gated.storageError == nil, "retryStorage recovers once the disk is writable again")
 gated.startRest()
@@ -118,18 +128,16 @@ try backoffStore.save(backoffSeed)
 let recovering = TBTimer(store: backoffStore)
 recovering.startWork()
 check(recovering.state.phase == .work, "backoff probe started a work session")
-try FileManager.default.removeItem(at: backoffDir)
-try Data("QA13 backoff".utf8).write(to: backoffDir)
+try blockSyntheticStore(backoffDir, message: "QA13 backoff")
 recovering.pause()
 check(recovering.storageError != nil && recovering.lastFailedSave != .distantPast, "failed persist armed the 30s backoff")
-try FileManager.default.removeItem(at: backoffDir)
+try restoreSyntheticStore(backoffDir)
 recovering.retryStorage()
 check(recovering.storageError == nil && recovering.lastFailedSave == .distantPast, "manual retry success clears the backoff")
-try FileManager.default.removeItem(at: backoffDir)
-try Data("QA13 backoff".utf8).write(to: backoffDir)
+try blockSyntheticStore(backoffDir, message: "QA13 backoff")
 recovering.cancel()
 check(recovering.storageError != nil && recovering.lastFailedSave != .distantPast, "second failure re-armed the backoff")
-try FileManager.default.removeItem(at: backoffDir)
+try restoreSyntheticStore(backoffDir)
 let backoffRecord = recovering.state.records[0]
 check(recovering.editRecord(id: backoffRecord.id, name: "重命名", tags: backoffRecord.tags, expected: backoffRecord) == nil,
       "direct edit write succeeds once the disk is writable again")
@@ -137,12 +145,11 @@ check(recovering.lastFailedSave == .distantPast &&
       recovering.storageError == nil &&
       recovering.history.session.storageError == nil,
       "editRecord success clears the backoff, timer storageError, and history session storageError")
-try FileManager.default.removeItem(at: backoffDir)
-try Data("QA13 backoff".utf8).write(to: backoffDir)
+try blockSyntheticStore(backoffDir, message: "QA13 backoff")
 recovering.startWork()
 check(recovering.storageError != nil && recovering.history.session.storageError != nil,
       "failed write before deleteRecord surfaces storageError on both timer and history session")
-try FileManager.default.removeItem(at: backoffDir)
+try restoreSyntheticStore(backoffDir)
 check(recovering.deleteRecord(id: backoffRecord.id) == nil,
       "deleteRecord succeeds once the disk is writable again")
 check(recovering.lastFailedSave == .distantPast &&
@@ -416,7 +423,8 @@ check(reloadTimer.storageError != nil, "reload probe starts from an unreadable f
 reloadTimer.setEventName("临时名字")
 check(reloadTimer.eventName != "临时名字",
       "setEventName is gated while storageError is active on failed load")
-try reloadStore.save(reloadSeed)
+// Model the user repairing a corrupt synthetic source outside the app's write path.
+try JSONEncoder().encode(reloadSeed).write(to: reloadURL, options: .atomic)
 reloadTimer.retryStorage()
 check(reloadTimer.storageError == nil && reloadTimer.state.currentTodoID == reloadTodo,
       "retryStorage recovers the selection")
@@ -426,15 +434,14 @@ check(reloadTimer.eventName == "恢复任务", "a successful reload re-mirrors t
 // or attempts persist() while storageError is active.
 reloadTimer.selectCurrentTodo(reloadTodo)
 let reloadEventBeforeError = reloadTimer.eventName
-try FileManager.default.removeItem(at: reloadDir)
-try Data("blocker".utf8).write(to: reloadDir)
+try blockSyntheticStore(reloadDir, message: "blocker")
 reloadTimer.startWork()
 check(reloadTimer.storageError != nil && reloadTimer.state.currentTodoID == reloadTodo,
       "write failure surfaces storageError while preserving currentTodoID")
 reloadTimer.setEventName("磁盘错误期间修改")
 check(reloadTimer.eventName == reloadEventBeforeError && reloadTimer.state.currentTodoID == reloadTodo,
       "setEventName does not mutate eventName or currentTodoID under write storageError")
-try FileManager.default.removeItem(at: reloadDir)
+try restoreSyntheticStore(reloadDir)
 reloadTimer.retryStorage()
 reloadTimer.cancel()
 
@@ -543,8 +550,9 @@ statusTimer.stop()
 
 var attentionSeed = FocusState()
 attentionSeed.phase = .workFinished
-try statusStore.save(attentionSeed)
-let attentionTimer = TBTimer(store: statusStore)
+let attentionStore = FocusStore(url: scratch.appendingPathComponent("status-attention/sessions.json"))
+try attentionStore.save(attentionSeed)
+let attentionTimer = TBTimer(store: attentionStore)
 attentionTimer.showTimerInMenuBar = false
 check(attentionTimer.statusTitle == "请确认" && !attentionTimer.isStatusPaused,
       "attention state always shows 请确认 even when timer text is hidden")
@@ -663,8 +671,9 @@ do {
     var shortSeed = FocusState()
     shortSeed.phase = .workFinished
     shortSeed.rounds = 1
-    try restIconStore.save(shortSeed)
-    let shortTimer = TBTimer(store: restIconStore)
+    let shortRestStore = FocusStore(url: scratch.appendingPathComponent("short-rest-icon/sessions.json"))
+    try shortRestStore.save(shortSeed)
+    let shortTimer = TBTimer(store: shortRestStore)
     shortTimer.workIntervalsInSet = 4
     check(!shortTimer.isLongRestNext, "rounds % groupSize != 0 signals short rest next")
     shortTimer.startRest()
@@ -676,8 +685,9 @@ do {
     var legacyRestSeed = FocusState()
     legacyRestSeed.phase = .rest
     legacyRestSeed.restKind = nil
-    try restIconStore.save(legacyRestSeed)
-    let legacyRestTimer = TBTimer(store: restIconStore)
+    let legacyRestStore = FocusStore(url: scratch.appendingPathComponent("legacy-rest-icon/sessions.json"))
+    try legacyRestStore.save(legacyRestSeed)
+    let legacyRestTimer = TBTimer(store: legacyRestStore)
     check(legacyRestTimer.statusIcon == .asset(.shortRest),
           "legacy .rest state with nil restKind falls back to .shortRest icon")
 }
@@ -818,8 +828,7 @@ do {
     check(resizeReminder.isVisible && baseHeight > 0, "TBReminder shows visible panel with initial height")
 
     // Trigger write failure on stop(): panel must remain visible and grow to fit the error banner
-    try FileManager.default.removeItem(at: resizeDir)
-    try Data("blocker".utf8).write(to: resizeDir)
+    try blockSyntheticStore(resizeDir, message: "blocker")
     resizeTimer.stop()
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
     let errorHeight = reminderPanel?.contentView?.frame.height ?? 0
@@ -827,7 +836,7 @@ do {
           "TBReminder stays open and grows vertically when storageError banner appears")
 
     // Recover disk and retry: panel automatically dismisses because phase is now .idle
-    try FileManager.default.removeItem(at: resizeDir)
+    try restoreSyntheticStore(resizeDir)
     resizeTimer.retryStorage()
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
     check(!resizeReminder.isVisible && resizeTimer.storageError == nil,
@@ -841,13 +850,12 @@ do {
     shrinkSeed.name = "收缩测试"
     try shrinkStore.save(shrinkSeed)
     let shrinkTimer = TBTimer(store: shrinkStore)
-    try FileManager.default.removeItem(at: shrinkDir)
-    try Data("blocker".utf8).write(to: shrinkDir)
+    try blockSyntheticStore(shrinkDir, message: "blocker")
     shrinkTimer.pause() // Triggers persist() failure while keeping .workFinished
     resizeReminder.show(timer: shrinkTimer)
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
     let shrinkErrorHeight = reminderPanel?.contentView?.frame.height ?? 0
-    try FileManager.default.removeItem(at: shrinkDir)
+    try restoreSyntheticStore(shrinkDir)
     shrinkTimer.retryStorage()
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
     let shrinkCleanHeight = reminderPanel?.contentView?.frame.height ?? 0
@@ -988,8 +996,9 @@ do {
 
     ghostSeed.phase = .restFinished
     ghostSeed.seriesTodoID = validTodo
-    try ghostStore.save(ghostSeed)
-    let emptyNameTimer = TBTimer(store: ghostStore)
+    let emptyNameStore = FocusStore(url: scratch.appendingPathComponent("b1-1-ghost-empty/sessions.json"))
+    try emptyNameStore.save(ghostSeed)
+    let emptyNameTimer = TBTimer(store: emptyNameStore)
     emptyNameTimer.setEventName("")
     emptyNameTimer.startWork()
     check(emptyNameTimer.state.name == "未命名专注" &&
@@ -998,8 +1007,9 @@ do {
           "bridge empty eventName never inherits a ghost todo")
     emptyNameTimer.cancel()
 
-    try ghostStore.save(ghostSeed)
-    let continueTimer = TBTimer(store: ghostStore)
+    let continueStore = FocusStore(url: scratch.appendingPathComponent("b1-1-ghost-continue/sessions.json"))
+    try continueStore.save(ghostSeed)
+    let continueTimer = TBTimer(store: continueStore)
     continueTimer.setEventName("有效任务")
     continueTimer.startWork()
     check(continueTimer.state.activeTodoID == validTodo &&
@@ -1160,8 +1170,9 @@ do {
 
     var finishedSeed = FocusState()
     finishedSeed.phase = .workFinished
-    try tickerStore.save(finishedSeed)
-    let finishedTimer = TBTimer(store: tickerStore)
+    let finishedStore = FocusStore(url: scratch.appendingPathComponent("b3-ticker-finished/sessions.json"))
+    try finishedStore.save(finishedSeed)
+    let finishedTimer = TBTimer(store: finishedStore)
     check(!finishedTimer.isTickerRunning, "attention phase keeps 1Hz wakeup timer stopped")
     finishedTimer.startRest()
     check(finishedTimer.isTickerRunning, "active rest schedules 1Hz wakeup timer")
@@ -1833,8 +1844,9 @@ do {
     gSeed.startWork(name: "柔性桥梁测试", seconds: 1500, tags: ["数学"], timingMode: .gentle, at: gStart)
     gSeed.tick(at: gStart.addingTimeInterval(1500))
     check(gSeed.reachedTarget && gSeed.phase == .work && gSeed.deadline == nil, "pre-condition: gentle overtime active")
-    try p42Store.save(gSeed)
-    let gTimer = TBTimer(store: p42Store)
+    let gStore = FocusStore(url: scratch.appendingPathComponent("phase4-2-gentle/sessions.json"))
+    try gStore.save(gSeed)
+    let gTimer = TBTimer(store: gStore)
     // Loaded running session recovers to paused at checkpoint while preserving reachedTarget
     check(gTimer.state.timingMode == .gentle && gTimer.state.reachedTarget && gTimer.state.paused,
           "TBTimer reload preserves gentle reachedTarget paused cleanly at checkpoint")
@@ -1908,8 +1920,8 @@ do {
         seededWithArchive.todos[idx].isArchivedBySync = true
         seededWithArchive.todos[idx].archivedBySyncAt = todayDate
     }
-    try p42Store.save(seededWithArchive)
-    let archTimer = TBTimer(store: p42Store)
+    try gStore.save(seededWithArchive)
+    let archTimer = TBTimer(store: gStore)
     check(archTimer.history.reviewStats(period: .day, date: todayDate, calendar: cal).completedTodosCount >= 1,
           "reviewStats keeps archived completed todos in today's completedTodosCount")
 
@@ -1969,13 +1981,15 @@ do {
     check(!offCoord.config.bridgeEnabled && !offCoord.config.exportRecentSessions && syncContentsInitial.isEmpty,
           "fresh BridgeCoordinator defaults to disabled and writes zero files")
 
-    // 2. Corrupt bridge-state.json fails closed without clearing FocusState ledger
-    var seedLedgerState = p43Timer.state
+    // 2. Corrupt bridge-state.json fails closed without clearing its own FocusState
+    // ledger. Use a separate fixture rather than making the later test's writer stale.
+    let ledgerStore = FocusStore(url: p43AppSupport.appendingPathComponent("corrupt-fixture/sessions.json"))
+    var seedLedgerState = FocusState()
     seedLedgerState.appliedRequestLedger["muse|keep-ledger"] = AppliedRequestRecord(
         localPayloadSHA256: "abc", status: .applied, appliedAt: now, requestCreatedAt: now, targetID: nil
     )
-    try p43Store.save(seedLedgerState)
-    let ledgerTimer = TBTimer(store: p43Store)
+    try ledgerStore.save(seedLedgerState)
+    let ledgerTimer = TBTimer(store: ledgerStore)
     let corruptMetaURL = scratch.appendingPathComponent("corrupt-bridge-state.json")
     try Data("{bad-meta".utf8).write(to: corruptMetaURL)
     let corruptCoord = BridgeCoordinator(timer: ledgerTimer, metadataURL: corruptMetaURL, testDirectoryOverrideURL: p43SyncDir)
@@ -2788,6 +2802,28 @@ do {
         return try JSONDecoder().decode(ChatGPTFocusWire.Receipt.self, from: body)
     }
 
+    // Simulate a second native instance committing through a separate store object.
+    let nativePeer = TBTimer(store: FocusStore(url: focusStore.url))
+    nativePeer.addTodo("Synthetic native edit")
+    let peerTodo = nativePeer.state.todos.last!
+    let nativeBytes = try Data(contentsOf: focusStore.url)
+    let conflictedID = UUID()
+    let conflictedStart = try packet(conflictedID, "start_focus", minutes: 1, label: "Stale synthetic start")
+    let refusedStart = try deliver(conflictedID, conflictedStart)
+    let afterRefusal = try Data(contentsOf: focusStore.url)
+    check(refusedStart?.status == .storageUnavailable && afterRefusal == nativeBytes &&
+          localTimer.state.phase == .idle && !localTimer.hasUnsavedChanges &&
+          localTimer.storageRetryTitle == "重新读取",
+          "stale signed start cannot overwrite the native edit or create a dirty countdown")
+    localTimer.retryStorage()
+    check(localTimer.storageError == nil && localTimer.state.todos.contains(where: { $0.id == peerTodo.id }),
+          "clean conflict reloads the current native snapshot")
+    let repeatedRefusal = try deliver(conflictedID, conflictedStart)
+    let afterRefusedRetry = try Data(contentsOf: focusStore.url)
+    check(repeatedRefusal?.status == .storageUnavailable && afterRefusedRetry == nativeBytes &&
+          localTimer.state.phase == .idle,
+          "same signed request ID returns its original refusal, without starting or rewriting")
+
     let id = UUID()
     let start = try packet(id, "start_focus", minutes: 1, label: todo.title)
     let started = try deliver(id, start)
@@ -2795,8 +2831,16 @@ do {
     check(started?.status == .started && started?.remaining_seconds == 60 &&
           onDisk.phase == .work && onDisk.activeAssistantFocusID == id &&
           onDisk.activeTodoID == nil && onDisk.currentTodoID == todo.id &&
+          onDisk.todos.contains(where: { $0.id == peerTodo.id }) &&
           onDisk.planned == 60 && onDisk.activeTags.isEmpty && onDisk.timingMode == .fixed,
-          "started means atomically persisted real timing without attaching or modifying a task")
+          "fresh signed start uses the current native snapshot without attaching or modifying tasks")
+
+    let activeBytes = try Data(contentsOf: focusStore.url)
+    nativePeer.pauseForLifecycle()
+    let afterStaleIdlePause = try Data(contentsOf: focusStore.url)
+    check(nativePeer.state.phase == .idle && nativePeer.storageError == nil &&
+          activeBytes == afterStaleIdlePause,
+          "stale idle instance lifecycle pause neither writes over signed start nor invents a storage error")
 
     let replay = try deliver(id, start)
     check(replay?.status == .started && localTimer.state.activeAssistantFocusID == id &&
@@ -2883,6 +2927,49 @@ do {
     check(completed.deleteRecord(id: focusID) == nil &&
           completed.assistantFocusStatus(id: focusID).0 == .outcomeUnavailable,
           "deleted progress history does not become a claim the countdown failed")
+}
+
+// A running native instance may have a completion that another instance has not seen.
+// Preserve the completion separately; never save its stale history over the primary.
+do {
+    let recoveryDirectory = scratch.appendingPathComponent("native-writer-conflict", isDirectory: true)
+    let url = recoveryDirectory.appendingPathComponent("sessions.json")
+    let active = TBTimer(store: FocusStore(url: url))
+    active.startWork()
+    guard let deadline = active.state.deadline else { fatalError("synthetic native timer did not start") }
+    let peer = TBTimer(store: FocusStore(url: url))
+    peer.addTodo("Synthetic newer native task")
+    let newerTask = peer.state.todos.last!.id
+    let newerBytes = try Data(contentsOf: url)
+
+    active.systemClockDidChange(at: deadline)
+    guard let pending = active.state.records.first else { fatalError("synthetic completion was not retained") }
+    let bytesAfterConflict = try Data(contentsOf: url)
+    check(pending.completed && active.state.phase == .workFinished && active.hasUnsavedChanges &&
+          active.storageError != nil && bytesAfterConflict == newerBytes,
+          "dirty completion is retained in memory while the competing native snapshot stays byte-identical")
+
+    active.retryStorage()
+    let copies = try FileManager.default.contentsOfDirectory(at: recoveryDirectory,
+        includingPropertiesForKeys: nil).filter { $0.lastPathComponent.hasPrefix("storage-recovery-") }
+    guard copies.count == 1, let recoveryCopy = copies.first else {
+        fatalError("dirty completion must be saved to one separate recovery directory")
+    }
+    let directoryMode = try FileManager.default.attributesOfItem(atPath: recoveryCopy.path)[.posixPermissions] as? NSNumber
+    let recoveryData = try Data(contentsOf: recoveryCopy.appendingPathComponent("sessions.json"))
+    let recoveredState = try JSONDecoder().decode(FocusState.self, from: recoveryData)
+    let bytesAfterBackup = try Data(contentsOf: url)
+    check(directoryMode?.intValue == 0o700 && recoveredState.records.map(\.id) == [pending.id] &&
+          recoveredState.records.first?.completed == true && bytesAfterBackup == newerBytes,
+          "dirty retry saves the completion in a private recovery snapshot without overwriting newer data")
+
+    active.retryStorage()
+    let bytesAfterReload = try Data(contentsOf: url)
+    check(active.storageError == nil && !active.hasUnsavedChanges &&
+          active.state.todos.contains(where: { $0.id == newerTask }) &&
+          !active.state.records.contains(where: { $0.id == pending.id }) &&
+          FileManager.default.fileExists(atPath: recoveryCopy.path) && bytesAfterReload == newerBytes,
+          "explicit reload adopts newer primary state only after the local completion is recoverable")
 }
 
 // Consent settings are written to a synthetic file. A directory occupying its exact

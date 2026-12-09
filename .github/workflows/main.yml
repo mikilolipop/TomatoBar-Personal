@@ -37,6 +37,9 @@ jobs:
       - name: Domain tests
         run: sh scripts/test.sh
 
+      - name: Storage consistency checks (isolated processes)
+        run: sh scripts/test-storage-consistency.sh
+
       - name: MCP adapter checks (offline synthetic fixtures)
         env:
           PYTHONDONTWRITEBYTECODE: '1'
