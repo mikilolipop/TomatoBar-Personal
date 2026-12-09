@@ -2,36 +2,40 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-echo "1/4 正在生成纯净隔离的演示数据源 (demo/sessions.json)..."
-mkdir -p demo
-seed_bin=$(mktemp -t seed-showcase)
-trap 'rm -f "$seed_bin"' EXIT
-xcrun swiftc TomatoBar/State.swift TomatoBar/Log.swift TomatoBar/Analytics.swift scripts/seed-showcase.swift -o "$seed_bin"
-"$seed_bin" demo/sessions.json
+echo "1/4 正在生成纯净隔离的临时演示数据源..."
+probe_dir=$(mktemp -d -t tomatobar-showcase-capture)
+trap 'rm -rf "$probe_dir"' EXIT
+seed_bin="$probe_dir/seed-showcase"
+demo_file="$probe_dir/sessions.json"
+xcrun swiftc TomatoBar/State.swift TomatoBar/Log.swift TomatoBar/Analytics.swift TomatoBar/TomyPetModel.swift TomatoBar/BridgeContract.swift scripts/seed-showcase.swift -o "$seed_bin"
+"$seed_bin" "$demo_file"
 
 echo "2/4 正在编译独立隔离的主窗口渲染器..."
-products="/tmp/TomatoBar-personal-build/Build/Products/Release"
+products="${TOMATOBAR_BUILD_DIR:-/tmp/TomatoBar-personal-build}/Build/Products/Release"
 if [ ! -f "$products/KeyboardShortcuts.o" ]; then
     echo "正在构建依赖库..."
     ./scripts/build.sh
 fi
 
-probe_dir=$(mktemp -d -t tomatobar-showcase-capture)
-trap 'rm -rf "$probe_dir" "$seed_bin"' EXIT
-
 sed '/^@main$/d' TomatoBar/App.swift > "$probe_dir/App.swift"
 
 xcrun swiftc -I "$products" \
   TomatoBar/State.swift TomatoBar/Log.swift TomatoBar/Analytics.swift \
-  TomatoBar/TomyPetModel.swift TomatoBar/TomyDesktopPet.swift \
+  TomatoBar/TomyPetModel.swift TomatoBar/BridgeContract.swift TomatoBar/FocusSheets.swift \
+  TomatoBar/BridgeCoordinator.swift TomatoBar/BridgeViews.swift TomatoBar/ChatGPTFocusBridge.swift TomatoBar/TomyDesktopPet.swift \
   TomatoBar/Timer.swift TomatoBar/View.swift TomatoBar/MainWindow.swift \
   TomatoBar/FocusCharts.swift TomatoBar/Notifications.swift TomatoBar/LaunchContext.swift \
   "$probe_dir/App.swift" scripts/capture-window.swift \
   "$products/KeyboardShortcuts.o" "$products/LaunchAtLogin.o" -o "$probe_dir/capture-host"
 
+if [ "${1:-}" = "--compile-only" ]; then
+    echo "PASS: synthetic data and isolated screenshot host compiled; no window opened"
+    exit 0
+fi
+
 echo "3/4 启动隔离窗口并捕捉视网膜截图..."
 log_file="$probe_dir/capture.log"
-"$probe_dir/capture-host" "$(pwd)/demo/sessions.json" > "$log_file" 2>&1 &
+"$probe_dir/capture-host" "$demo_file" > "$log_file" 2>&1 &
 host_pid=$!
 
 # Wait for window ID
