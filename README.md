@@ -93,15 +93,17 @@ xattr -dr com.apple.quarantine "/Applications/TomatoBar Personal.app"
 ## 开发
 
 ```sh
-./scripts/test.sh                  # 领域层测试（无需签名，CI 同款）
-./scripts/test-bridge.sh           # 桥接层测试（真实依赖 + 临时 QA 目录）
-./scripts/build.sh                 # Release 构建
+sh scripts/test.sh                      # 领域检查，不需要签名
+sh scripts/build.sh                     # 构建应用和 SwiftPM 依赖
+sh scripts/test-bridge.sh               # 构建后运行，复用同一 TOMATOBAR_BUILD_DIR
+sh scripts/test-launch-context.sh        # 合成启动事件
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v Tests.MCPReview.test_bridge_server
 ```
 
 - 领域层（状态机、存储、统计）与 UI 分离，`test.sh` 只编译领域层，秒级完成
 - 默认分支为 **`main`**（个人版主线）；`upstream/main` 保留用于追踪和对比上游基线
 - 提交前 `scripts/test.sh` 必须全绿
-- 开发分支的 ChatGPT/Gemini 接入、数据边界与 MCP 测试见 [助手提案桥接](docs/助手提案桥接.md)。
+- 开发分支里的助手提案和 ChatGPT 本机计时是独立功能；本地测试通过不代表已合入主线或随安装包发布。见 [助手提案桥接](docs/助手提案桥接.md) 和 [ChatGPT 本机专注](docs/ChatGPT本机专注.md)。
 - 更多约定见 [`AGENTS.md`](AGENTS.md) 与 [`docs/GIT_WORKFLOW.md`](docs/GIT_WORKFLOW.md)，演进记录见 [`docs/HANDOFF.md`](docs/HANDOFF.md) 与 [`docs/BACKLOG.md`](docs/BACKLOG.md)
 
 ## 与外部工具的集成

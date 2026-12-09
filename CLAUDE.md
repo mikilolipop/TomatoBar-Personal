@@ -14,7 +14,7 @@
 开始时：`git status` → `git log --oneline -5` → `./scripts/test.sh`（必须全绿；项数以末行
 PASS 为准）→ 读上述四份文档。
 
-结束时：`./scripts/test.sh` 全绿 → 更新 `docs/HANDOFF.md` → commit + push。**不得留下未提交的工作。**
+结束时：`./scripts/test.sh` 全绿 → 更新 `docs/HANDOFF.md` → 核对暂存内容并创建本地 commit。**只有用户明确批准才推送，不得留下未提交的工作。**
 
 ## 最高优先红线
 

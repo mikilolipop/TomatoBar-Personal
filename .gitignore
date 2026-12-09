@@ -15,12 +15,21 @@ DerivedData/
 tmp/
 qa_output/
 
+# Python bytecode
+__pycache__/
+*.py[cod]
+
 # User focus data & secrets (never commit real user DB or signing credentials)
 sessions.json
-!demo/sessions.json
+!/demo/sessions.json
 sessions.pre-*.json
 TomatoBar-ChatGPT-Focus/
+pairing.json
 *.p12
+*.pfx
+*.pem
+*.key
+*.ppk
 *.cer
 *.mobileprovision
 .env

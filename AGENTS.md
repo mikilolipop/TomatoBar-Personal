@@ -115,7 +115,7 @@ scripts/deploy-site.sh # 把 site/ 发布到 gh-pages 分支（GitHub Pages）�
 - 🚫 **`scripts/test.sh` 不绿不得提交。**
 - 🚫 **绝不执行 `git checkout .` / `git clean -fd` / `git reset --hard`**，除非用户明确要求。
   这类强制重置会不可逆丢弃未提交工作区改动；主线 `main` 亦禁止 `--force` 重写历史。
-- 🚫 **会话结束不得留下未提交的工作。** 提交并推送。
+- 🚫 **会话结束不得留下未提交的工作。** 完成本地提交；推送远端必须另获明确批准。
 - 🚫 **不要向 `upstream` 推送任何东西。** `origin` 才是本项目的远程。
 - 🚫 **仓库现为 public**（2026-09-29 用户决定并实测确认；曾为私有）。**不要把真实个人使用数据
   提交进仓库**（文档、测试、截图里的分类/事件名注意脱敏）；可见性再变更必须用户明确决定。
@@ -126,7 +126,7 @@ scripts/deploy-site.sh # 把 site/ 发布到 gh-pages 分支（GitHub Pages）�
 
 ## UI 自动化与 QA 隔离
 
-改动 UI 层时，`scripts/test.sh` **完全覆盖不到**（它只编译领域层 4 个文件：`State.swift`、`Log.swift`、`Analytics.swift`、`TomyPetModel.swift`）。
+改动 UI 层时，`scripts/test.sh` **完全覆盖不到**（它只编译领域层：`State.swift`、`Log.swift`、`Analytics.swift`、`TomyPetModel.swift` 与 `BridgeContract.swift`）。
 验收方式是构建一个隔离 QA 变体：
 
 ```sh
@@ -188,7 +188,8 @@ git log --oneline -5       # 上一个 AI 做了什么
 ```sh
 ./scripts/test.sh          # 必须全绿
 # 更新 docs/HANDOFF.md：当前状态 / 进行中 / 下一步 / 刚做完 / 已否决方案
-git add -A && git commit && git push
+# 逐文件暂存并检查 git diff --cached；完成本地提交。
+# 获得明确批准之后，才可向 origin 推送。
 ```
 
 **「已否决的方案」必须写进 HANDOFF.md** —— 这是防止另一个 AI 重走已排除路径的关键。
