@@ -41,8 +41,17 @@ final class BridgeCoordinator: ObservableObject {
     let metadataURL: URL
     private let testDirectoryOverrideURL: URL?
 
+    static let maxIncomingRequestBytes = 1_048_576
+
     static var recommendedSyncDirectoryURL: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let realHome: URL
+        if let pw = getpwuid(getuid()), let homeCStr = pw.pointee.pw_dir {
+            realHome = URL(fileURLWithPath: String(cString: homeCStr), isDirectory: true)
+        } else {
+            realHome = FileManager.default.homeDirectoryForCurrentUser
+        }
+        return realHome
+            .appendingPathComponent("Documents", isDirectory: true)
             .appendingPathComponent("TomatoBar-Muse-Sync", isDirectory: true)
     }
 
@@ -104,12 +113,7 @@ final class BridgeCoordinator: ObservableObject {
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
         panel.allowsMultipleSelection = false
-        let rec = Self.recommendedSyncDirectoryURL
-        if FileManager.default.fileExists(atPath: rec.path) {
-            panel.directoryURL = rec
-        } else {
-            panel.directoryURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
-        }
+        panel.directoryURL = Self.recommendedSyncDirectoryURL.deletingLastPathComponent()
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
             let bookmark = try url.bookmarkData(
@@ -204,12 +208,12 @@ final class BridgeCoordinator: ObservableObject {
 
     func openDirectoryInFinder() {
         do {
-            try withAuthorizedDirectory(createSubdirs: false) { dir in
-                NSWorkspace.shared.open(dir)
+            _ = try withAuthorizedDirectory(createSubdirs: false) { dir in
+                _ = NSWorkspace.shared.open(dir)
             }
         } catch {
             if let path = config.displayFolderPath {
-                NSWorkspace.shared.open(URL(fileURLWithPath: path, isDirectory: true))
+                _ = NSWorkspace.shared.open(URL(fileURLWithPath: path, isDirectory: true))
             }
         }
     }
@@ -348,6 +352,19 @@ final class BridgeCoordinator: ObservableObject {
 
                 let scopes = Set(config.authorizedScopes)
                 for reqURL in files {
+                    let attrs = try? FileManager.default.attributesOfItem(atPath: reqURL.path)
+                    let fileType = attrs?[.type] as? FileAttributeType
+                    let fileSize = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+                    let resourceVals = try? reqURL.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey, .fileSizeKey])
+                    if resourceVals?.isSymbolicLink == true ||
+                        fileType != .typeRegular ||
+                        resourceVals?.isRegularFile != true ||
+                        fileSize > Self.maxIncomingRequestBytes ||
+                        (resourceVals?.fileSize ?? 0) > Self.maxIncomingRequestBytes {
+                        moveToRejected(reqURL, errorCode: .INVALID_SCHEMA, in: rootDir)
+                        pendingProposals.removeAll { $0.sourceFileURL == reqURL }
+                        continue
+                    }
                     guard let rawData = try? Data(contentsOf: reqURL) else { continue }
                     let eval = BridgeContract.evaluateIncomingRequest(
                         rawJSONData: rawData,

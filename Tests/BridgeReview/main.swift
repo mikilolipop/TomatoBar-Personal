@@ -2146,6 +2146,21 @@ do {
     coord.setExportRecentSessions(false)
     check(!FileManager.default.fileExists(atPath: recentExportURL.path), "recent_sessions.json deleted when opted back out")
 
+    // 8b. Symlink and >1 MB oversized files in inbox/ are quarantined without leaking or queuing
+    let symlinkReqURL = inboxDir.appendingPathComponent("08_symlink.req.json")
+    try FileManager.default.createSymbolicLink(at: symlinkReqURL, withDestinationURL: p43Store.url)
+    let oversizeReqURL = inboxDir.appendingPathComponent("09_oversize.req.json")
+    let oversizeData = Data(repeating: 0x20, count: BridgeCoordinator.maxIncomingRequestBytes + 64)
+    try oversizeData.write(to: oversizeReqURL)
+    coord.scanInbox(now: bridgeNow)
+    let rejectedAfterGuard = try FileManager.default.contentsOfDirectory(at: rejectedDir, includingPropertiesForKeys: nil).map(\.lastPathComponent)
+    check(rejectedAfterGuard.contains("08_symlink.req.json") &&
+          rejectedAfterGuard.contains("09_oversize.req.json") &&
+          !FileManager.default.fileExists(atPath: symlinkReqURL.path) &&
+          !FileManager.default.fileExists(atPath: oversizeReqURL.path) &&
+          coord.pendingProposals.isEmpty,
+          "inbox symlink and >1MB oversized requests are quarantined into rejected/ without queuing")
+
     // 9. stopAndClearLocalExports disables bridgeEnabled and prevents subsequent refresh recreation
     coord.stopAndClearLocalExports()
     let exportsAfterClear = try FileManager.default.contentsOfDirectory(at: exportsDir, includingPropertiesForKeys: nil)
