@@ -15,6 +15,13 @@ macOS 菜单栏番茄钟 · [TomatoBar](https://github.com/ivoronin/TomatoBar) �
 ![Swift](https://img.shields.io/badge/Swift-SwiftUI%20%2B%20AppKit-orange)
 [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
+### 稳定源码与安装包
+
+`stable/2026-12-10` 封存已验收的稳定源码（应用构建仍报告 **1.6.0 (9)**）。这是源码标签，不是 GitHub Release，也不附带新的安装包。官网的下载入口仍指向原有的 V1.6.0 Release。
+
+本机助手集成默认不开放数据；由使用者选择并授权专用位置。仓库只包含接口源码与合成示例，不应提交真实专注记录、配对配置或凭证。
+
+
 </div>
 
 <picture>
