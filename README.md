@@ -17,7 +17,7 @@ macOS 菜单栏番茄钟 · [TomatoBar](https://github.com/ivoronin/TomatoBar) �
 
 ### 稳定源码与安装包
 
-**现在下载的是 [V1.6.0（build 9）](https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v1.6.0)。V1.6.1（build 10）是发布候选，不是已批准的公开安装包。** [候选版升级、回滚与助手权限](docs/release-candidate-guide.md)
+TomatoBar Personal 是个人独立维护的免费 MIT 开源项目。**[v1.6.1（build 10）仅发布源码](https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v1.6.1)，不提供可安装的 DMG 或 ZIP。** 现有 [v1.6.0（build 9）安装包](https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v1.6.0)仍可找到。GitHub 自动生成的 Source code ZIP 不是安装包。
 
 [`stable/2026-12-10`](https://github.com/mikilolipop/TomatoBar-Personal/tree/stable/2026-12-10) 封存了后续存储修复的源码；该源码仍显示 1.6.0 (9)，与早前的同号安装包不是同一份构建。请用源码提交或发布页区分，不要只看版本号。
 
@@ -72,7 +72,7 @@ macOS 菜单栏番茄钟 · [TomatoBar](https://github.com/ivoronin/TomatoBar) �
 | ZIP | 解压，将 App 拷贝到「应用程序」 |
 | GitHub 的 Source code | 这是代码，不是可直接安装的 App |
 
-旧版下载包使用 ad-hoc 签名，没有 Apple 公证。**若系统无法验证或阻止打开，请停止，不要移除隔离标记或关闭安全设置。** 可继续使用已验证的旧版，或等待正式签名、公证的包。开发者可使用 Xcode 在独立目录构建自己审阅过的源码（见下节）。[查看升级与回滚步骤](docs/release-candidate-guide.md)
+旧版下载包使用 ad-hoc 签名，没有 Apple 公证。**若系统无法验证或阻止打开，请停止，不要移除隔离标记或关闭安全设置。** 可继续使用已经可用的旧版。正式 Developer ID 分发签名及公证暂不在开发计划内；如需自行构建，请参考[源码构建指南](docs/release-candidate-guide.md#从源码构建)。[查看升级与回滚步骤](docs/release-candidate-guide.md)
 
 ## 开发
 

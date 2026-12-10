@@ -1,12 +1,25 @@
-# V1.6.1 候选版：升级、回滚与助手权限
+# v1.6.1：源码构建、回滚与助手权限
 
-**只想用番茄钟？** 从[当前公开发布页 V1.6.0](https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v1.6.0)看安装包，不需要安装插件、配对账号或共享文件。V1.6.1（build 10）是候选版，目前没有批准公开的新安装包。仓库的 Source code ZIP 不是安装包。
+**只想用番茄钟？** 从[当前公开发布页 V1.6.0](https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v1.6.0)看安装包，不需要安装插件、配对账号或共享文件。[v1.6.1（build 10）](https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v1.6.1)仅提供源码，GitHub 的 Source code ZIP 不是安装包。项目免费、MIT 开源，由个人独立维护。正式 Developer ID 分发签名和 Apple 公证暂不在计划内。
+
+## 从源码构建
+
+需要 Mac、Xcode（含命令行工具）和 Git。在与正式应用隔离的新目录检出源码：
+
+```sh
+git clone --branch v1.6.1 https://github.com/mikilolipop/TomatoBar-Personal.git TomatoBar-v1.6.1
+cd TomatoBar-v1.6.1
+sh scripts/test.sh
+open TomatoBar.xcodeproj
+```
+
+在 Xcode 选择 `TomatoBar` scheme、目标 My Mac，再按 Product → Build。若工具提示需要签名，可按 Xcode 正常流程使用自己已有的开发签名；没有合适环境就先停在源码阅读和测试阶段。构建成功不代表该包可以公开分发。不应为了启动应用而关闭或绕过系统保护。
 
 ## 安装和升级前后
 
-1. 先确认来源、版本和系统要求。拿到批准用于测试的包后，在存放包的同一目录核对随包校验清单（如清单名为 `SHA256SUMS.txt`，可运行 `shasum -a 256 -c SHA256SUMS.txt`）。摘要不一致就停止。摘要一致仅说明文件内容一致，不是 Apple 签名或公证。
+1. 先确认来源、版本和系统要求。如果使用已有的公开旧包，请把其校验值与发行页对照；若发行附带清单，在存放包的同一目录核对（如清单名为 `SHA256SUMS.txt`，可运行 `shasum -a 256 -c SHA256SUMS.txt`）。摘要不一致就停止。摘要一致仅说明文件内容一致，不是 Apple 签名或公证。
 2. 保存当前编辑，正常退出 TomatoBar，不要同时运行两个版本。保留旧 App 的完整副本，并将**本机私有数据和设置**备份到本人控制的位置。沙盒安装通常把历史保存在 `~/Library/Containers/com.dilyar.TomatoBarPersonal/Data/Library/Application Support/TomatoBarPersonal/`；该目录不是 App 本身，也不代表备齐偏好设置。要保留完整设置，可保留完整的升级前系统备份。不要把数据、恢复副本或配对凭证传给助手或提交到仓库。
-3. DMG 与 ZIP 是同一个 App 的两种封装，只需一种。若 macOS 阻止打开，应停止安装。**不要降低 Gatekeeper 设置、清除隔离属性或绕过系统拦截。** 如需公开部署，请等待 Developer ID 签名并经 Apple 公证的安装包。项目不承诺每台 Mac 都能运行测试包。
+3. DMG 与 ZIP 是同一个 App 的两种封装，只需一种。若 macOS 阻止打开，应停止安装。**不要降低 Gatekeeper 设置、清除隔离属性或绕过系统拦截。** 本次不分发 v1.6.1 的可安装文件。现有 v1.6.0 安装包没有 Developer ID 分发签名和 Apple 公证，Gatekeeper 可能阻止启动。
 4. 首次启动后核对版本，检查是否能查看已有记录，用无敏感信息的短计时确认运行正常。如果出现存储冲突，保留提示和编辑草稿，退出重复实例，从最新状态重新核对；不要反复点击写入。不要交替运行旧版和新版并同时写同一份数据。
 5. **回滚**：先退出候选版，另存升级后的数据以保留新增记录。恢复备份的旧 App；若旧版提示数据不兼容，勿继续写入或手改 JSON。需要恢复升级前的备份时，应在两版都已退出的状态下进行。回到旧快照不会自动合并升级后的新记录。不恢复或沿用助手配对密钥；需要时重新授权。
 
