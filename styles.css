@@ -197,3 +197,16 @@ code{min-width:0;overflow-x:auto;font:13px/1.8 ui-monospace,SFMono-Regular,Menlo
   .theme-switch,.nav-download,.close-preview,.thanks li,.companion-points code{background:var(--soft)}.companion-badge{color:#34291d}
   .preview-dialog::backdrop{background:#100c09cc}
 }
+
+/* Experimental binaries stay separate from the default v1.6.0 links. */
+.experimental{margin-top:16px;padding-inline:16px;background:var(--surface);border:1px solid var(--line);border-radius:10px}
+.experimental summary{justify-content:flex-start;gap:10px;min-height:48px;padding-block:10px;font-size:14px;line-height:1.5}
+.experimental summary::before{content:"";width:7px;height:7px;flex:none;border-right:2px solid var(--red);border-bottom:2px solid var(--red);transform:rotate(-45deg)}
+.experimental[open] summary::before{transform:rotate(45deg)}
+.experimental-body{border-top:1px solid var(--line);padding-block:13px 15px}
+.experimental-body p{color:var(--muted);font-size:14px;line-height:1.7}
+.experimental-body p strong{color:var(--ink)}
+.experimental-body p+p{margin-top:9px}
+.experimental-downloads{list-style:none;display:flex;flex-wrap:wrap;gap:7px 16px;padding:0;margin:10px 0 7px}
+.experimental-downloads a{display:inline-flex;align-items:center;min-height:44px;font-weight:650;font-size:14px}
+.experimental-body p.experimental-small{font-size:12px}
