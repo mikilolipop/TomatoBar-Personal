@@ -15,10 +15,12 @@
       ? "TomatoBar Personal V1.6.0 主窗口（暖炭纸感深色模式，示例数据）"
       : "TomatoBar Personal V1.6.0 主窗口（浅色模式，示例数据）";
     if (heroImg) {
+      var autoDark = document.getElementById("hero-auto-dark");
+      if (autoDark) autoDark.media = currentHeroTheme === "dark" ? "all" : "not all";
       heroImg.src = src;
       heroImg.alt = alt;
     }
-    if (dialogImg) {
+    if (dialogImg && dialog.open) {
       dialogImg.src = src;
       dialogImg.alt = alt;
     }
@@ -43,6 +45,7 @@
   document.querySelectorAll("[data-preview]").forEach(function (button) {
     button.addEventListener("click", function () {
       dialog.showModal();
+      applyHeroTheme(currentHeroTheme);
       document.body.classList.add("preview-open");
     });
   });
@@ -63,47 +66,7 @@
   });
   window.addEventListener("hashchange", revealInstall);
   revealInstall();
-  document.getElementById("copy-command").addEventListener("click", async function () {
-    var status = document.getElementById("copy-feedback");
-    try {
-      await navigator.clipboard.writeText(document.getElementById("install-command").textContent);
-      status.textContent = "已复制。请在终端粘贴执行。";
-    } catch (_) {
-      status.textContent = "未能自动复制，请选中上方命令手动复制。";
-    }
-  });
-  // Static URLs work even when the release API is unavailable.
-  var controller = new AbortController();
-  var timeout = setTimeout(function () { controller.abort(); }, 6000);
-  fetch("https://api.github.com/repos/mikilolipop/TomatoBar-Personal/releases/latest", {
-    headers: { Accept: "application/vnd.github+json" }, signal: controller.signal
-  })
-    .then(function (response) { if (!response.ok) throw new Error("Release unavailable"); return response.json(); })
-    .then(function (release) {
-      if (!Array.isArray(release.assets) || typeof release.tag_name !== "string") return;
-      var packages = {};
-      release.assets.forEach(function (asset) {
-        var match = /^TomatoBarPersonal-v?[\d.]+(?:-[\w.]+)?\.(dmg|zip)$/.exec(asset.name);
-        if (match && typeof asset.browser_download_url === "string") {
-          var url = new URL(asset.browser_download_url);
-          if (url.origin === "https://github.com" && url.pathname.startsWith("/mikilolipop/TomatoBar-Personal/releases/download/")) {
-            packages[match[1]] = asset;
-          }
-        }
-      });
-      // Keep the version and package types consistent.
-      if (packages.dmg && packages.zip) {
-        ["dmg", "zip"].forEach(function (type) {
-          document.querySelectorAll('[data-download="' + type + '"]').forEach(function (link) { link.href = packages[type].browser_download_url; });
-          if (Number.isFinite(packages[type].size) && packages[type].size > 0) {
-            document.querySelectorAll('[data-download-size="' + type + '"]').forEach(function (label) { label.textContent = (packages[type].size / 1048576).toFixed(1) + " MB"; });
-          }
-        });
-        document.querySelectorAll("[data-release-version]").forEach(function (label) { label.textContent = release.tag_name; });
-      }
-    })
-    .catch(function () { /* The static links remain usable. */ })
-    .finally(function () { clearTimeout(timeout); });
+  // Download URLs are deliberately pinned in the HTML to the approved public release.
 
   // Tomy v11 8x9 desktop pet interactive showcase
   var companionSection = document.getElementById("companion");
@@ -166,7 +129,7 @@
     var reducedMotionQuery = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)");
     var petState = "work";
     var petPaused = !!(reducedMotionQuery && reducedMotionQuery.matches);
-    var petOffscreen = false;
+    var petOffscreen = "IntersectionObserver" in window;
     var petDocHidden = document.hidden;
     var petWaveReturn = null;
     var petWaveTimer = null;
@@ -187,7 +150,10 @@
       renderPetFrame();
       syncCompanionPlayback();
     });
-    atlasImg.src = "assets/tomy-atlas-2x.webp";
+    function loadAtlas() {
+      if (!atlasImg.hasAttribute("src")) atlasImg.src = "assets/tomy-atlas-2x.webp";
+    }
+    if (!("IntersectionObserver" in window)) loadAtlas();
 
     function canAnimatePet() {
       return !petOffscreen && !petDocHidden && (!petPaused || petWaveTimer !== null);
@@ -348,18 +314,12 @@
       syncCompanionPlayback();
     });
 
-    if ("contentVisibility" in document.documentElement.style) {
-      companionSection.addEventListener("contentvisibilityautostatechange", function (event) {
-        petOffscreen = !!event.skipped;
-        syncCompanionPlayback();
-      });
-    } else if ("IntersectionObserver" in window) {
+    if ("IntersectionObserver" in window) {
       var io = new IntersectionObserver(function (entries) {
-        entries.forEach(function (entry) {
-          petOffscreen = !entry.isIntersecting;
-          syncCompanionPlayback();
-        });
-      }, { rootMargin: "200px" });
+        petOffscreen = !entries[entries.length - 1].isIntersecting;
+        if (!petOffscreen) loadAtlas();
+        syncCompanionPlayback();
+      }, { rootMargin: "150px" });
       io.observe(companionSection);
     }
 
