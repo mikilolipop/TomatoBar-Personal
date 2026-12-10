@@ -9,7 +9,7 @@ macOS 菜单栏番茄钟 · [TomatoBar](https://github.com/ivoronin/TomatoBar) �
 完全无声 · 事件记录 · 日／周／月复盘 · 原生桌面伴侣
 
 [![tests](https://github.com/mikilolipop/TomatoBar-Personal/actions/workflows/main.yml/badge.svg?branch=main)](https://github.com/mikilolipop/TomatoBar-Personal/actions/workflows/main.yml)
-[![download](https://img.shields.io/badge/下载-V1.6.0-orange)](https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v1.6.0)
+[![download](https://img.shields.io/badge/实验下载-v1.6.1-orange)](https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v1.6.1)
 [![website](https://img.shields.io/badge/官网-mikilolipop.github.io-8a6d3b)](https://mikilolipop.github.io/TomatoBar-Personal/)
 ![macOS](https://img.shields.io/badge/macOS-12.3%2B-blue)
 ![Swift](https://img.shields.io/badge/Swift-SwiftUI%20%2B%20AppKit-orange)
@@ -17,7 +17,7 @@ macOS 菜单栏番茄钟 · [TomatoBar](https://github.com/ivoronin/TomatoBar) �
 
 ### 稳定源码与安装包
 
-TomatoBar Personal 是个人独立维护的免费 MIT 开源项目。**[v1.6.1（build 10）仅发布源码](https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v1.6.1)，不提供可安装的 DMG 或 ZIP。** 现有 [v1.6.0（build 9）安装包](https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v1.6.0)仍可找到。GitHub 自动生成的 Source code ZIP 不是安装包。
+TomatoBar Personal 是个人独立维护的免费 MIT 开源项目。**[v1.6.1（build 10）实验版](https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v1.6.1)提供 DMG、可安装 ZIP 和 SHA-256 校验清单。** 它未经 Apple 公证，也没有 Developer ID 分发签名；Gatekeeper 可能拒绝启动。 现有 [v1.6.0（build 9）安装包](https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v1.6.0)仍可找到。GitHub 自动生成的 Source code ZIP 不是安装包。
 
 [`stable/2026-12-10`](https://github.com/mikilolipop/TomatoBar-Personal/tree/stable/2026-12-10) 封存了后续存储修复的源码；该源码仍显示 1.6.0 (9)，与早前的同号安装包不是同一份构建。请用源码提交或发布页区分，不要只看版本号。
 
@@ -64,7 +64,7 @@ TomatoBar Personal 是个人独立维护的免费 MIT 开源项目。**[v1.6.1�
 
 ## 安装
 
-**[打开已公开的 V1.6.0 下载页](https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v1.6.0)**。如有旧版，先妥善退出并保留 App 和数据备份。只选一种格式：
+**[打开 v1.6.1 实验版下载页](https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v1.6.1)**，也可以选择[旧版 v1.6.0](https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v1.6.0)。如有旧版，先妥善退出并保留 App 和数据备份。不要直接覆盖正在使用的旧 App。DMG 和安装版 ZIP 只需选一种：
 
 | 文件 | 用法 |
 |---|---|
@@ -72,7 +72,7 @@ TomatoBar Personal 是个人独立维护的免费 MIT 开源项目。**[v1.6.1�
 | ZIP | 解压，将 App 拷贝到「应用程序」 |
 | GitHub 的 Source code | 这是代码，不是可直接安装的 App |
 
-旧版下载包使用 ad-hoc 签名，没有 Apple 公证。**若系统无法验证或阻止打开，请停止，不要移除隔离标记或关闭安全设置。** 可继续使用已经可用的旧版。正式 Developer ID 分发签名及公证暂不在开发计划内；如需自行构建，请参考[源码构建指南](docs/release-candidate-guide.md#从源码构建)。[查看升级与回滚步骤](docs/release-candidate-guide.md)
+v1.6.1 实验包使用 ad-hoc 签名，没有 Developer ID 分发签名或 Apple 公证，本轮 Gatekeeper 检查未通过。**若系统无法验证或阻止打开，请停止，不要移除隔离标记或关闭安全设置。** 可继续使用已经可用的旧版。正式 Developer ID 分发签名及公证暂不在开发计划内；如需自行构建，请参考[源码构建指南](docs/release-candidate-guide.md#从源码构建)。[查看升级与回滚步骤](docs/release-candidate-guide.md)
 
 ## 开发
 

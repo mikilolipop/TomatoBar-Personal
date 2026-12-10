@@ -5,14 +5,14 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="generator" content="site/ published by scripts/deploy-site.sh">
 <title>TomatoBar Personal · 给眼前的事，一段安静的专注时间</title>
-<meta name="description" content="在 Mac 菜单栏安静计时，按日、周、月回看投入。查看真实界面、下载已发布的 v1.6.0，或了解可选的本机 ChatGPT/MCP 工作流。">
+<meta name="description" content="在 Mac 菜单栏安静计时，按日、周、月回看投入。查看真实界面、下载 v1.6.1 实验版，或了解可选的本机 ChatGPT/MCP 工作流。">
 <meta property="og:title" content="TomatoBar Personal · 一段安静的专注时间">
 <meta property="og:description" content="无声计时，随时暂停。大任务拆解层级专注，搭配原生桌面伴侣番茄仔 Tomy，回看时间去了哪里。">
 <meta property="og:image" content="https://mikilolipop.github.io/TomatoBar-Personal/hero-day.png">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://mikilolipop.github.io/TomatoBar-Personal/">
 <link rel="icon" type="image/png" href="icon.png">
-<link rel="stylesheet" href="styles.css?v=release-guide-1">
+<link rel="stylesheet" href="styles.css?v=experimental-download-1">
 <script src="script.js?v=release-guide-1" defer></script>
 </head>
 <body>
@@ -28,11 +28,11 @@
       <h1 id="hero-title"><span>给眼前的事，</span><span>一段安静的</span><span class="accent">专注时间。</span></h1>
       <p class="hero-description">写下这一轮要做的事，在菜单栏开始计时。<br>到点安静提醒，再回看时间去了哪里。</p>
       <div class="actions" id="download">
-        <a class="button button-primary" id="btn-dmg" data-download="dmg" href="https://github.com/mikilolipop/TomatoBar-Personal/releases/download/v1.6.0/TomatoBarPersonal-1.6.0.dmg">下载 v1.6.0 · DMG<img class="ui-icon" src="assets/download.svg" alt="" width="20" height="20"></a>
+        <a class="button button-primary" id="btn-dmg" data-download="dmg" href="https://github.com/mikilolipop/TomatoBar-Personal/releases/download/v1.6.1/TomatoBarPersonal-1.6.1-EXPERIMENTAL.dmg">下载 v1.6.1 实验版 · DMG<img class="ui-icon" src="assets/download.svg" alt="" width="20" height="20"></a>
         <a class="button button-secondary" href="#install">安装指南<img class="ui-icon" src="assets/arrow-right.svg" alt="" width="18" height="18"></a>
       </div>
-      <p class="compatibility">macOS 12.3 及以上 · Apple Silicon / Intel<br>公开包未经 Apple 公证。<a href="#install">安装前须知</a></p>
-      <p class="download-alternatives"><a id="btn-zip" data-download="zip" href="https://github.com/mikilolipop/TomatoBar-Personal/releases/download/v1.6.0/TomatoBarPersonal-1.6.0.zip">下载 macOS ZIP</a><span aria-hidden="true">·</span><a href="https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v1.6.0">v1.6.0 更新说明</a></p>
+      <p class="compatibility">macOS 12.3 及以上 · Apple Silicon / Intel<br>实验版未经 Apple 公证，Gatekeeper 可能拒绝启动。<a href="#install">安装前须知</a></p>
+      <p class="download-alternatives"><a id="btn-zip" data-download="zip" href="https://github.com/mikilolipop/TomatoBar-Personal/releases/download/v1.6.1/TomatoBarPersonal-1.6.1-EXPERIMENTAL.zip">下载实验版 ZIP</a><span aria-hidden="true">·</span><a href="https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v1.6.1">v1.6.1 更新说明</a></p>
     </div>
     <figure class="hero-preview">
       <button class="screenshot-button" type="button" data-preview aria-label="查看 TomatoBar Personal V1.6.0 主窗口大图"><picture><source id="hero-auto-dark" media="(prefers-color-scheme: dark)" srcset="hero-day-dark.png?v=1.6.0"><img class="app-screenshot" id="hero-screenshot-img" src="hero-day.png?v=1.6.0" alt="TomatoBar Personal V1.6.0 主窗口：大任务层级管理、分类与待办（示例数据）" width="1920" height="1440" fetchpriority="high"></picture></button>
@@ -111,28 +111,42 @@
     <div class="closing-copy"><h2 id="closing-title">下一段，专注什么？</h2><p>在安静中，积累每一段有意义的时间。</p></div>
     <div class="closing-download">
       <div class="actions">
-        <a class="button button-primary" data-download="dmg" href="https://github.com/mikilolipop/TomatoBar-Personal/releases/download/v1.6.0/TomatoBarPersonal-1.6.0.dmg">下载 v1.6.0 · DMG<img class="ui-icon" src="assets/download.svg" alt="" width="20" height="20"></a>
+        <a class="button button-primary" data-download="dmg" href="https://github.com/mikilolipop/TomatoBar-Personal/releases/download/v1.6.1/TomatoBarPersonal-1.6.1-EXPERIMENTAL.dmg">下载 v1.6.1 实验版 · DMG<img class="ui-icon" src="assets/download.svg" alt="" width="20" height="20"></a>
         <a class="button button-secondary" href="#install">安装指南<img class="ui-icon" src="assets/arrow-right.svg" alt="" width="18" height="18"></a>
       </div>
-      <p class="compatibility">macOS 12.3+ (Apple Silicon / Intel) · 未经 Apple 公证</p>
+      <p class="compatibility">macOS 12.3+ · 实验版未经 Apple 公证，Gatekeeper 可能拒绝启动</p>
     </div>
     <img class="closing-tomato pixel-art" src="assets/pixel-tomato-display.png" alt="" width="120" height="120" loading="lazy">
   </section>
   <section class="installation container" id="install" aria-label="安装指南">
     <details id="install-details"><summary><span>首次安装？从这里开始。</span><span class="summary-hint">展开安装指南</span></summary>
       <ol class="installation-steps">
-        <li><h3>认准公开版本</h3><p>本页提供 v1.6.0（build 9）。DMG 和 ZIP 均含 Apple Silicon 与 Intel 两种架构。<a href="https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v1.6.1">v1.6.1（build 10）已发布源码</a>，不提供安装包。GitHub 的 Source code ZIP 不是安装包。</p><a class="text-link" href="https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v1.6.0">查看 v1.6.0 发布记录</a></li>
-        <li><h3>复制应用</h3><p>打开 DMG 或解压 ZIP，将 TomatoBar Personal 拖入“应用程序”。升级前先退出旧版，并保留原安装包和自己的记录备份。</p></li>
-        <li><h3>尊重系统提示</h3><p>v1.6.0 公开包只有临时签名（ad hoc），没有 Developer ID 分发签名和 Apple 公证，Gatekeeper 可能阻止启动。若被拦截，请停止安装，不要关闭系统保护。正式签名与公证暂不列入开发计划。</p></li>
+        <li><h3>认准公开版本</h3><p>默认下载是 <a href="#experimental">v1.6.1（build 10）实验版</a>。DMG 和可安装 ZIP 均为双架构；GitHub 的 Source code ZIP 是源码，不是安装包。</p><a class="text-link" href="https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v1.6.1">查看 v1.6.1 发布记录</a></li>
+        <li><h3>复制应用</h3><p>打开 DMG 或解压 ZIP。首次安装可将 App 拖入“应用程序”。已有版本时先退出并备份，不要直接覆盖现用 App，也不要让两版同时写入同一份记录。</p></li>
+        <li><h3>尊重系统提示</h3><p>v1.6.1 实验包仅为临时签名（ad hoc），没有 Developer ID 分发签名或 Apple 公证，本轮 Gatekeeper 检查未通过。若被拦截，请停止安装，不要关闭系统保护。正式签名与公证暂不列入开发计划。</p></li>
       </ol>
-      <details class="checksums"><summary>核对 v1.6.0 安装包的 SHA-256</summary><p>与 GitHub 已发布资产比对；校验一致只能确认文件一致，不等于 Apple 公证。</p><dl><dt>DMG</dt><dd><code>b60dacb20940874c4f60cd680bacc29c71fedfba14b658f2ed10f348ddbb892c</code></dd><dt>ZIP</dt><dd><code>821dc262bce8b56dea0cfc088d4594051f7859b6f4491a65aa7318169f86bbd1</code></dd></dl></details>
+      <details class="checksums"><summary>核对 v1.6.1 实验安装包的 SHA-256</summary><p>与 GitHub 已发布资产比对；校验一致只能确认文件一致，不等于 Apple 公证。</p><dl><dt>DMG</dt><dd><code>07085f76a2019359d563341a635c32e1828cfa412b1c442de624cf75da36acdd</code></dd><dt>ZIP</dt><dd><code>89441e3dafe2fdb3742c67b8613c5c9825fde82e11ea571f07687e368dcdb074</code></dd></dl></details>
     </details>
   </section>
   <section class="release-strip container" aria-labelledby="releases-heading">
     <div><p class="section-kicker">版本手记</p><h2 id="releases-heading">现在可以下载什么？</h2></div>
     <div class="release-rows">
-      <article><p><strong>v1.6.0</strong><span class="release-label">公开下载</span></p><p>大任务与子任务、浅深色主窗口和桌面番茄仔。<a href="https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v1.6.0">完整更新说明</a></p></article>
-      <article><p><strong>v1.6.1</strong><span class="release-label">仅源码</span></p><p>修复多个实例保存时，旧记录快照可能覆盖新记录的问题。<a href="https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v1.6.1">查看源码发布</a> · <a href="https://github.com/mikilolipop/TomatoBar-Personal/blob/v1.6.1/docs/release-candidate-guide.md#从源码构建">自行构建</a></p></article>
+      <article><p><strong>v1.6.0</strong><span class="release-label">旧版备用</span></p><p>保留原有下载：<a href="https://github.com/mikilolipop/TomatoBar-Personal/releases/download/v1.6.0/TomatoBarPersonal-1.6.0.dmg">v1.6.0 DMG</a> · <a href="https://github.com/mikilolipop/TomatoBar-Personal/releases/download/v1.6.0/TomatoBarPersonal-1.6.0.zip">v1.6.0 ZIP</a> · <a href="https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v1.6.0">更新与校验说明</a></p></article>
+      <article><p><strong>v1.6.1</strong><span class="release-label pending">当前下载 · 实验版</span></p><p>修复多个实例保存时，旧记录快照可能覆盖新记录的问题。<a href="https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v1.6.1">查看发布与源码</a> · <a href="https://github.com/mikilolipop/TomatoBar-Personal/blob/v1.6.1/docs/release-candidate-guide.md#从源码构建">自行构建</a></p>
+        <details class="experimental" id="experimental">
+          <summary><span>查看 v1.6.1 实验下载</span></summary>
+          <div class="experimental-body">
+            <p><strong>未经 Apple 公证，Gatekeeper 检查未通过。</strong>实验包仅采用临时签名（ad hoc），没有 Developer ID 分发签名。若 macOS 拒绝启动，请停止，不要关闭或绕过系统保护。</p>
+            <p>仅供愿意测试的用户。需要 macOS 12.3 或更新版本，包含 Apple Silicon 与 Intel 双架构，Intel 未做实机验收。请正常退出旧版并备份，不要直接覆盖现用 App 或让两版同时写入同一份数据。</p>
+            <ul class="experimental-downloads" aria-label="v1.6.1 实验安装包选项">
+              <li><a href="https://github.com/mikilolipop/TomatoBar-Personal/releases/download/v1.6.1/TomatoBarPersonal-1.6.1-EXPERIMENTAL.dmg">v1.6.1 实验版 DMG</a></li>
+              <li><a href="https://github.com/mikilolipop/TomatoBar-Personal/releases/download/v1.6.1/TomatoBarPersonal-1.6.1-EXPERIMENTAL.zip">v1.6.1 实验版 ZIP</a></li>
+              <li><a href="https://github.com/mikilolipop/TomatoBar-Personal/releases/download/v1.6.1/SHA256SUMS.txt">SHA-256 校验清单</a></li>
+            </ul>
+            <p class="experimental-small">DMG 和 ZIP 选其一即可。校验一致只说明文件内容一致，不代表 Apple 签名或公证。</p>
+          </div>
+        </details>
+      </article>
     </div>
   </section>
   <section class="thanks container" id="thanks" aria-labelledby="thanks-title"><h2 id="thanks-title">感谢最早的支持</h2><p>谢谢你们在 TomatoBar Personal 起步时给予的信任。</p><ul role="list" aria-label="第一批客户"><li>nafi</li><li>Chiwawa</li><li>ElF</li></ul></section>

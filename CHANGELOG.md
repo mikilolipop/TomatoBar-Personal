@@ -2,11 +2,11 @@
 
 此文件区分稳定源码标签与安装包发布；历史安装包以 GitHub Release 为准。
 
-## v1.6.1（build 10，仅源码）
+## v1.6.1（build 10，源码与实验安装包）
 
 - 本版将 `stable/2026-12-10` 的存储可靠性修复纳入独立版本号。与早先公开的 V1.6.0 安装包相比，两个实例都实施现行存储保护时，后写入的一方不能用过期快照覆盖新记录；遇到冲突会提示并保留草稿。不建议与未采用现行保护的旧版或外部工具同时写入。
 - 本版还包括：拒绝破坏性覆盖未来版本或损坏的数据、更安全的助手共享范围变更，以及柔性计时跨日校时修复。此轮不扩展助手的权限。
-- 安装、回滚、ChatGPT/Gemini 手动提案与本机计时的区别见[源码构建和助手权限指南](docs/release-candidate-guide.md)。[v1.6.1 源码发布页](https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v1.6.1)不提供安装包；现有安装包仍是 [v1.6.0](https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v1.6.0)。
+- 安装、回滚、ChatGPT/Gemini 手动提案与本机计时的区别见[源码构建和助手权限指南](docs/release-candidate-guide.md)。[v1.6.1 发布页](https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v1.6.1)首发仅含源码，之后新增未经公证的实验 DMG、ZIP 和校验清单；仍为 Pre-release。[v1.6.0](https://github.com/mikilolipop/TomatoBar-Personal/releases/tag/v1.6.0)作为旧版保留。
 
 ## stable/2026-12-10（稳定源码，不含新安装包）
 
