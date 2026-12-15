@@ -2606,3 +2606,93 @@ do {
 }
 
 print("PASS: \(checks) total checks including Phase 4.1 V1.7 domain, migration and BridgeContract tests")
+
+// Pixel workspace uses only synthetic tasks and records.
+do {
+    var state = FocusState()
+    let today = day(2026, 9, 28)
+    let tomorrow = day(2026, 9, 29)
+    let plan = TaskPlan(note: "example", priority: .high, goalMinutes: 90,
+                        start: today, due: tomorrow, rule: .daily)
+    let id = try state.saveTask(nil, title: "  Task  ", tags: ["Alpha", "alpha"], plan: plan, at: today)
+    let original = state.todos[0]
+    check(original.title == "Task" && original.tags == ["Alpha"], "planner trims titles and deduplicates tags")
+    let decoded = try JSONDecoder().decode(FocusTodo.self, from: JSONEncoder().encode(original))
+    check(decoded == original, "task plan survives encoding")
+    var legacy = try JSONSerialization.jsonObject(with: JSONEncoder().encode(original)) as! [String: Any]
+    legacy.removeValue(forKey: "plan")
+    let old = try JSONDecoder().decode(FocusTodo.self, from: JSONSerialization.data(withJSONObject: legacy))
+    check(old.plan == TaskPlan(), "old tasks remain open-ended and unscheduled")
+    check(!plan.upcoming(at: today, calendar: cal) && plan.upcoming(at: day(2026,9,27), calendar: cal),
+          "today includes a task on its start date")
+    for bad in [TaskPlan(goalMinutes: 0), TaskPlan(start: tomorrow, due: today)] {
+        do {
+            try state.saveTask(original, title: "No", tags: [], plan: bad, at: today)
+            check(false, "reject invalid plan")
+        } catch TaskPlanError.invalid { check(state.todos == [original], "invalid plan is atomic") }
+    }
+    state.selectCurrentTodo(id)
+    state.toggleTodo(id: id, at: today)
+    check(state.currentTodo == nil && state.todos.count == 2, "completion creates next occurrence and clears selection")
+    let next = state.todos[1]
+    check(next.id != id && next.plan.successorID == nil && next.tags == original.tags &&
+          next.plan.goalMinutes == 90 && !next.isCompleted, "next occurrence has fresh identity and inherited goal")
+    check(next.plan.start == Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: today)),
+          "repeat is scheduled on the next local day")
+    state.toggleTodo(id: id, at: today)
+    state.toggleTodo(id: id, at: today)
+    check(state.todos.count == 2, "reopened occurrence cannot fork twice")
+    do {
+        try state.saveTask(original, title: "Old", tags: [], plan: plan, at: today)
+        check(false, "stale edit must fail")
+    } catch TaskPlanError.changed { check(state.todos[0].isCompleted, "stale edit preserves completion") }
+
+    var pinned = FocusTodo(title: "Z", createdAt: today)
+    pinned.plan.pinned = true
+    let loose = FocusTodo(title: "A", createdAt: today)
+    let tasks = [loose, pinned, original]
+    check(TaskOrder.priority.sorted(tasks, seconds: [:]) == [pinned, original, loose], "pinned precedes priority")
+    check(TaskOrder.manual.sorted(tasks, seconds: [:]) == [pinned, loose, original], "manual order stable inside pins")
+    check(TaskOrder.long.sorted(tasks, seconds: [id: 30]).last == loose, "sort by recorded time")
+    check(TaskOrder.due.sorted(tasks, seconds: [:])[1] == original, "missing deadline sorts last")
+
+    state.records = [crossingRecord]
+    try state.addDurationOnlyBackfill(name: "Sample", occurredDayKey: "2026-09-28",
+                                      timeZoneIdentifier: cal.timeZone.identifier, minutes: 20, todoID: id, at: today)
+    let activity = FocusActivity(records: state.records, calendar: cal)
+    check(activity.count == 2 && activity.days.count == 2 && activity.days[today] == 2100,
+          "heatmap splits across midnight and counts duration-only records once")
+    check(activity.byTask[id] == 1200 && activity.byTask[next.id] == nil, "a repeat does not inherit focus seconds")
+    check(activity.streak(through: today, calendar: cal) == 2 &&
+          activity.streak(through: tomorrow, calendar: cal) == 0, "streak ends on selected local day")
+}
+print("PASS: \(checks) total checks including task plans and activity")
+
+do {
+    var s = FocusState()
+    let t = day(2026, 9, 27, 23, 45)
+    let task = s.addTodo(title: "Count", tags: ["A", "B"], at: t)!
+    s.selectCurrentTodo(task)
+    s.startWork(name: "Count", seconds: 60, todoID: task, timingMode: .countUp, at: t)
+    s.tick(at: t.addingTimeInterval(600))
+    check(s.phase == .work && s.deadline == nil && s.elapsedWorkSeconds(at: t.addingTimeInterval(600)) == 600,
+          "count-up passes a default countdown duration without finishing")
+    s.pause(at: t.addingTimeInterval(600))
+    s.resume(at: t.addingTimeInterval(900))
+    s.setActiveTimingMode(.fixed, at: t.addingTimeInterval(901))
+    check(s.deadline == nil && s.timingMode == .countUp, "resume cannot introduce a countdown deadline")
+    s.checkpoint = t.addingTimeInterval(990)
+    var copy = try JSONDecoder().decode(FocusState.self, from: JSONEncoder().encode(s))
+    copy.recover()
+    check(copy.paused && copy.elapsedWorkSeconds(at: t.addingTimeInterval(3500)) == 690, "recovery excludes offline time")
+    copy.finishCountUp(at: t.addingTimeInterval(4000))
+    copy.finishCountUp(at: t.addingTimeInterval(4100))
+    check(copy.phase == .workFinished && copy.rounds == 1 && copy.records.count == 1, "finish count-up exactly once")
+    check(copy.records[0].seconds == 690 && copy.records[0].plannedSeconds == nil && copy.records[0].completed,
+          "count-up records only active seconds with no invented target")
+    check(copy.records[0].category == "A" && copy.records[0].todoID == task && copy.currentTodoID == task,
+          "finishing one round does not complete its task")
+    s.cancel(at: t.addingTimeInterval(990))
+    check(s.records.isEmpty && s.phase == .idle, "cancel count-up records nothing")
+}
+print("PASS: \(checks) total checks including count-up")

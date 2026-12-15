@@ -421,7 +421,7 @@ struct TBPopoverView: View {
                                 if timer.state.phase == .rest {
                                     timer.skipRest()
                                 } else {
-                                    timer.stop()
+                                    timer.endWork()
                                 }
                             } label: {
                                 Text(timer.state.phase == .work ? "结束并记录" : "跳过休息")
@@ -469,7 +469,8 @@ struct TBPopoverView: View {
                         .font(.caption)
                         .foregroundColor(Garden.muted)
                     Picker("本段模式", selection: $timer.nextSessionTimingMode) {
-                        Text("固定番茄").tag(FocusTimingMode.fixed)
+                        Text("倒计时").tag(FocusTimingMode.fixed)
+                        Text("正计时").tag(FocusTimingMode.countUp)
                         Text("柔性顺延").tag(FocusTimingMode.gentle)
                     }
                     .pickerStyle(.segmented)
@@ -485,20 +486,22 @@ struct TBPopoverView: View {
                     .buttonStyle(GardenPrimaryButtonStyle())
                     .disabled(timer.storageError != nil)
 
-                    WorkDurationPickerPill(
-                        selection: timer.workIntervalLength,
-                        width: 86,
-                        height: 42,
-                        fontSize: 13,
-                        cornerRadius: Garden.cornerMedium,
-                        onSelectPreset: { minutes in
-                            timer.workIntervalLength = minutes
-                        },
-                        onCustom: {
-                            intervalsReturnRoute = .focus
-                            withAnimation(.easeInOut(duration: 0.16)) { route = .intervals }
-                        }
-                    )
+                    if timer.nextSessionTimingMode != .countUp {
+                        WorkDurationPickerPill(
+                            selection: timer.workIntervalLength,
+                            width: 86,
+                            height: 42,
+                            fontSize: 13,
+                            cornerRadius: Garden.cornerMedium,
+                            onSelectPreset: { minutes in
+                                timer.workIntervalLength = minutes
+                            },
+                            onCustom: {
+                                intervalsReturnRoute = .focus
+                                withAnimation(.easeInOut(duration: 0.16)) { route = .intervals }
+                            }
+                        )
+                    }
                 }
             }
 
@@ -760,7 +763,10 @@ struct TBPopoverView: View {
     }
 
     private var nextTodoSection: some View {
-        let upNext = timer.state.pendingTodos.filter { $0.id != timer.state.currentTodoID }
+        let today = timer.state.pendingTodos.filter {
+            $0.id != timer.state.currentTodoID && !$0.plan.upcoming(at: timer.history.calendarDay, calendar: .current)
+        }
+        let upNext = TaskOrder.priority.sorted(today, seconds: timer.history.activity.byTask)
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Text("接下来")
@@ -820,11 +826,18 @@ struct TBPopoverView: View {
                                         .background(Garden.projectPillBackground)
                                         .cornerRadius(3)
                                 }
+                                if todo.plan.pinned {
+                                    Image(systemName: "pin.fill").font(.caption2).foregroundColor(Garden.red)
+                                }
                                 Text(todo.title)
                                     .font(.system(size: 12))
                                     .foregroundColor(Garden.ink)
                                     .lineLimit(1)
-                                if !todo.tags.isEmpty {
+                                if let goal = todo.plan.goalMinutes {
+                                    let saved = Int(timer.history.activity.byTask[todo.id, default: 0] / 60)
+                                    Text("\(saved)/\(goal)分").font(.caption2.monospacedDigit())
+                                        .foregroundColor(Garden.muted).fixedSize()
+                                } else if !todo.tags.isEmpty {
                                     Text(todo.tags.map { "#\($0)" }.joined(separator: " "))
                                         .font(.system(size: 10))
                                         .foregroundColor(Garden.color(todo.tags.first ?? "", styles: timer.state.categoryStyles))
@@ -1130,7 +1143,7 @@ struct TBPopoverView: View {
             .buttonStyle(.plain)
             KeyboardShortcuts.Recorder("开始 / 暂停 / 继续", name: .startStopTimer)
             Toggle("轻微像素动画", isOn: $animations)
-            Toggle("菜单栏显示倒计时", isOn: $timer.showTimerInMenuBar)
+            Toggle("菜单栏显示计时", isOn: $timer.showTimerInMenuBar)
                 .onChange(of: timer.showTimerInMenuBar) { _ in timer.updateStatus() }
             Toggle("桌面伴侣 · 番茄仔 Tomy", isOn: $showDesktopPet)
             if showDesktopPet {

@@ -2,7 +2,7 @@ import Foundation
 
 enum FocusPhase: String, Codable { case idle, work, rest, workFinished, restFinished }
 enum FocusRestKind: String, Codable, Equatable { case short, long }
-enum FocusTimingMode: String, Codable, Equatable, CaseIterable { case fixed, gentle }
+enum FocusTimingMode: String, Codable, Equatable, CaseIterable { case fixed, gentle, countUp }
 enum FocusRecordSource: String, Codable, Equatable {
     case liveTimer, manualLocal, museAssistedConfirmed, chatGPTAssistedConfirmed, geminiAssistedConfirmed
 
@@ -448,6 +448,7 @@ struct FocusTodo: Codable, Identifiable, Equatable {
     var externalID: String?
     var isArchivedBySync: Bool
     var archivedBySyncAt: Date?
+    var plan = TaskPlan()
 
     init(id: UUID = UUID(), title: String, isCompleted: Bool = false,
          createdAt: Date, completedAt: Date? = nil, tags: [String] = [], projectID: UUID? = nil,
@@ -469,7 +470,7 @@ struct FocusTodo: Codable, Identifiable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case id, title, isCompleted, createdAt, completedAt, tags, projectID,
-             source, externalScope, externalID, isArchivedBySync, archivedBySyncAt
+             source, externalScope, externalID, isArchivedBySync, archivedBySyncAt, plan
     }
 
     /// Todos written before tags or projects existed decode with empty list and nil.
@@ -487,6 +488,7 @@ struct FocusTodo: Codable, Identifiable, Equatable {
         externalID = try v.decodeIfPresent(String.self, forKey: .externalID)
         isArchivedBySync = try v.decodeIfPresent(Bool.self, forKey: .isArchivedBySync) ?? false
         archivedBySyncAt = try v.decodeIfPresent(Date.self, forKey: .archivedBySyncAt)
+        plan = try v.decodeIfPresent(TaskPlan.self, forKey: .plan) ?? TaskPlan()
     }
 
     /// Parses inline #tag expressions from quick user input (e.g. "阅读章节 #学习").
@@ -721,6 +723,7 @@ struct FocusState: Codable {
         guard let index = todos.firstIndex(where: { $0.id == id }) else { return }
         todos[index].isCompleted.toggle()
         todos[index].completedAt = todos[index].isCompleted ? now : nil
+        scheduleSuccessor(for: index, at: now, calendar: .current)
         // Completing a task means the NEXT round should not keep inheriting it. Preserve
         // activeTodoID so a currently running focus still records the task it started from.
         if todos[index].isCompleted, seriesTodoID == id { seriesTodoID = nil }
@@ -1085,10 +1088,15 @@ struct FocusState: Codable {
         startedAt = now
         segments = []
         begin(seconds: seconds, at: now)
+        if timingMode == .countUp {
+            planned = 0
+            remaining = 0
+            deadline = nil
+        }
     }
 
     mutating func setActiveTimingMode(_ mode: FocusTimingMode, at now: Date) {
-        guard phase == .work, !reachedTarget, activeAssistantFocusID == nil else { return }
+        guard phase == .work, !reachedTarget, timingMode != .countUp, mode != .countUp, activeAssistantFocusID == nil else { return }
         timingMode = mode
         if !paused {
             tick(at: now)
@@ -1099,6 +1107,15 @@ struct FocusState: Codable {
         guard phase == .work, timingMode == .gentle else { return }
         if !paused { tick(at: now) }
         guard reachedTarget else { return }
+        finishOpenWork(at: now)
+    }
+
+    mutating func finishCountUp(at now: Date) {
+        guard phase == .work, timingMode == .countUp, elapsedWorkSeconds(at: now) > 0 else { return }
+        finishOpenWork(at: now)
+    }
+
+    private mutating func finishOpenWork(at now: Date) {
         closeSegment(at: now)
         addRecord(completed: true, at: now)
         rounds += 1
@@ -1181,7 +1198,7 @@ struct FocusState: Codable {
 
     mutating func resume(at now: Date) {
         guard isTiming, paused else { return }
-        if phase == .work && timingMode == .gentle && reachedTarget {
+        if phase == .work && (timingMode == .countUp || (timingMode == .gentle && reachedTarget)) {
             deadline = nil
             remaining = 0
             segmentStart = now
@@ -1254,7 +1271,7 @@ struct FocusState: Codable {
         guard let start = startedAt else { return }
         let projectID = activeTodoID.flatMap { id in todos.first { $0.id == id }?.projectID }
         records.insert(FocusRecord(id: activeAssistantFocusID ?? UUID(), name: name, startedAt: start, endedAt: now,
-                                   plannedSeconds: planned, completed: completed, segments: segments,
+                                   plannedSeconds: timingMode == .countUp ? nil : planned, completed: completed, segments: segments,
                                    tags: activeTags, todoID: activeTodoID, projectID: projectID,
                                    createdAt: now, source: .liveTimer, precision: .timedSegments,
                                    excludeFromMuseExport: activeSessionExcludesMuse,

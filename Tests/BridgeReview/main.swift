@@ -2855,3 +2855,54 @@ do {
 }
 
 print("PASS: \(checks) total TBTimer bridge checks including opt-in ChatGPT focus")
+
+do {
+    let db = FocusStore(url: scratch.appendingPathComponent("planner/qa.json"))
+    let local = TBTimer(store: db)
+    let plan = TaskPlan(note: "Draft", priority: .medium, pinned: true, goalMinutes: 120)
+    check(local.saveTask(nil, title: "Example", tags: ["A"], plan: plan, select: true) == nil,
+          "create and select a planned task")
+    let item = local.state.currentTodo!
+    let persisted = try db.load()
+    check(persisted.currentTodo == item && item.plan == plan && local.eventName == "Example",
+          "selection and plan are durable")
+    check(local.saveTask(item, title: "New", tags: ["B"], plan: plan) == nil && local.eventName == "New",
+          "renaming selected task updates the next round")
+    check(local.saveTask(item, title: "Old", tags: [], plan: plan) != nil && local.state.currentTodo?.title == "New",
+          "stale editor cannot overwrite a newer name")
+    let duration = local.workIntervalLength
+    local.startWork(timingMode: .countUp)
+    check(local.state.activeTodoID == item.id && local.state.deadline == nil && local.timeLeft == "00:00",
+          "count-up begins from zero on selected task")
+    local.pause()
+    local.togglePause()
+    check(local.state.deadline == nil && local.state.phase == .work, "count-up resumes open ended")
+    local.endWork()
+    check(local.state.phase == .workFinished && local.state.records.first?.todoID == item.id &&
+          local.history.activity.byTask[item.id] != nil && local.workIntervalLength == duration,
+          "manual finish updates activity and preserves countdown preference")
+    let blockedURL = scratch.appendingPathComponent("blocked-planner")
+    let blocked = TBTimer(store: FocusStore(url: blockedURL.appendingPathComponent("test.json")))
+    try Data("file".utf8).write(to: blockedURL)
+    check(blocked.saveTask(nil, title: "Blocked", tags: [], plan: plan, select: true) != nil &&
+          blocked.state.todos.isEmpty && blocked.state.currentTodoID == nil,
+          "failed atomic task create leaves no in-memory selection")
+}
+print("PASS: \(checks) total TBTimer bridge checks including planned tasks and count-up")
+
+do {
+    let db = FocusStore(url: scratch.appendingPathComponent("automatic/qa.json"))
+    let local = TBTimer(store: db)
+    let old = local.automaticRest
+    defer { local.automaticRest = old }
+    local.automaticRest = true
+    var reminders = 0
+    local.onAttention = { reminders += 1 }
+    local.startWork(timingMode: .countUp)
+    local.endWork()
+    let saved = try db.load()
+    check(saved.phase == .rest && saved.records.count == 1 && reminders == 0, "opt-in rest only after a saved round")
+    local.skipRest()
+    check(local.state.phase == .restFinished && reminders == 1, "automatic break never auto-starts another round")
+}
+print("PASS: \(checks) total TBTimer bridge checks including automatic rest")

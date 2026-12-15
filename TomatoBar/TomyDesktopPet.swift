@@ -776,7 +776,7 @@ final class TomyPetController: NSObject, NSWindowDelegate {
 
     private func syncWithTimer() {
         guard let timer = timer else { return }
-        let rem = timer.state.isTiming ? timer.state.timeLeft(at: timer.now) : nil
+        let rem = timer.state.isTiming && timer.state.timingMode != .countUp ? timer.state.timeLeft(at: timer.now) : nil
         let nextSprint = (timer.state.phase == .work && !timer.state.paused && (rem ?? 9999) <= 180)
         let stateChanged = (engine.phase != timer.state.phase) ||
                            (engine.paused != timer.state.paused) ||
@@ -821,7 +821,7 @@ final class TomyPetController: NSObject, NSWindowDelegate {
     private func syncEngineAndRender() {
         guard let timer = timer else { return }
         let now = ProcessInfo.processInfo.systemUptime
-        let rem = timer.state.isTiming ? timer.state.timeLeft(at: timer.now) : nil
+        let rem = timer.state.isTiming && timer.state.timingMode != .countUp ? timer.state.timeLeft(at: timer.now) : nil
         engine.sync(
             phase: timer.state.phase,
             paused: timer.state.paused,

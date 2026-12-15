@@ -6,7 +6,7 @@ echo "1/4 正在生成纯净隔离的演示数据源 (demo/sessions.json)..."
 mkdir -p demo
 seed_bin=$(mktemp -t seed-showcase)
 trap 'rm -f "$seed_bin"' EXIT
-xcrun swiftc TomatoBar/State.swift TomatoBar/Log.swift TomatoBar/Analytics.swift scripts/seed-showcase.swift -o "$seed_bin"
+xcrun swiftc TomatoBar/State.swift TomatoBar/TaskPlanning.swift TomatoBar/Log.swift TomatoBar/Analytics.swift scripts/seed-showcase.swift -o "$seed_bin"
 "$seed_bin" demo/sessions.json
 
 echo "2/4 正在编译独立隔离的主窗口渲染器..."
@@ -22,9 +22,9 @@ trap 'rm -rf "$probe_dir" "$seed_bin"' EXIT
 sed '/^@main$/d' TomatoBar/App.swift > "$probe_dir/App.swift"
 
 xcrun swiftc -I "$products" \
-  TomatoBar/State.swift TomatoBar/Log.swift TomatoBar/Analytics.swift \
-  TomatoBar/TomyPetModel.swift TomatoBar/TomyDesktopPet.swift \
-  TomatoBar/Timer.swift TomatoBar/View.swift TomatoBar/MainWindow.swift \
+  TomatoBar/State.swift TomatoBar/TaskPlanning.swift TomatoBar/Log.swift TomatoBar/Analytics.swift \
+  TomatoBar/TomyPetModel.swift TomatoBar/BridgeContract.swift TomatoBar/FocusSheets.swift TomatoBar/BridgeCoordinator.swift TomatoBar/BridgeViews.swift TomatoBar/ChatGPTFocusBridge.swift TomatoBar/TomyDesktopPet.swift \
+  TomatoBar/Timer.swift TomatoBar/View.swift TomatoBar/MainWindow.swift TomatoBar/TaskWorkspace.swift \
   TomatoBar/FocusCharts.swift TomatoBar/Notifications.swift TomatoBar/LaunchContext.swift \
   "$probe_dir/App.swift" scripts/capture-window.swift \
   "$products/KeyboardShortcuts.o" "$products/LaunchAtLogin.o" -o "$probe_dir/capture-host"

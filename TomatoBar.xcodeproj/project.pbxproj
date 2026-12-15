@@ -19,6 +19,8 @@
 		8AEE49AF2AA75A5E00243D2F /* Log.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8AEE49AE2AA75A5E00243D2F /* Log.swift */; };
 		D12000000000000000000010 /* Analytics.swift in Sources */ = {isa = PBXBuildFile; fileRef = D12000000000000000000000 /* Analytics.swift */; };
 		D12000000000000000000011 /* MainWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = D12000000000000000000001 /* MainWindow.swift */; };
+		E91600000000000000000011 /* TaskWorkspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = E91600000000000000000001 /* TaskWorkspace.swift */; };
+		E91500000000000000000011 /* TaskPlanning.swift in Sources */ = {isa = PBXBuildFile; fileRef = E91500000000000000000001 /* TaskPlanning.swift */; };
 		D12000000000000000000012 /* FocusCharts.swift in Sources */ = {isa = PBXBuildFile; fileRef = D12000000000000000000002 /* FocusCharts.swift */; };
 		D13000000000000000000010 /* LaunchContext.swift in Sources */ = {isa = PBXBuildFile; fileRef = D13000000000000000000000 /* LaunchContext.swift */; };
 		D16000000000000000000010 /* TomyPetModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D16000000000000000000000 /* TomyPetModel.swift */; };
@@ -51,6 +53,8 @@
 		C4C8DE0E2930DBB4003B1110 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
 		D12000000000000000000000 /* Analytics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Analytics.swift; sourceTree = "<group>"; };
 		D12000000000000000000001 /* MainWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainWindow.swift; sourceTree = "<group>"; };
+		E91600000000000000000001 /* TaskWorkspace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaskWorkspace.swift; sourceTree = "<group>"; };
+		E91500000000000000000001 /* TaskPlanning.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaskPlanning.swift; sourceTree = "<group>"; };
 		D12000000000000000000002 /* FocusCharts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FocusCharts.swift; sourceTree = "<group>"; };
 		D13000000000000000000000 /* LaunchContext.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LaunchContext.swift; sourceTree = "<group>"; };
 		D16000000000000000000000 /* TomyPetModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TomyPetModel.swift; sourceTree = "<group>"; };
@@ -106,6 +110,8 @@
 				D13000000000000000000000 /* LaunchContext.swift */,
 				D12000000000000000000002 /* FocusCharts.swift */,
 				D12000000000000000000001 /* MainWindow.swift */,
+				E91600000000000000000001 /* TaskWorkspace.swift */,
+				E91500000000000000000001 /* TaskPlanning.swift */,
 				D12000000000000000000000 /* Analytics.swift */,
 				8AEE49AE2AA75A5E00243D2F /* Log.swift */,
 				8A21B78D27EE31A20009E5DB /* View.swift */,
@@ -236,6 +242,8 @@
 				D13000000000000000000010 /* LaunchContext.swift in Sources */,
 				D12000000000000000000012 /* FocusCharts.swift in Sources */,
 				D12000000000000000000011 /* MainWindow.swift in Sources */,
+				E91600000000000000000011 /* TaskWorkspace.swift in Sources */,
+				E91500000000000000000011 /* TaskPlanning.swift in Sources */,
 				D12000000000000000000010 /* Analytics.swift in Sources */,
 				8AA5B3F22812A74600BE1A6C /* Notifications.swift in Sources */,
 				8A9F700927EE396E0012A1EC /* State.swift in Sources */,

@@ -10,9 +10,11 @@ struct FocusReviewStats: Equatable {
 }
 
 final class FocusHistory: ObservableObject {
+    private(set) var activity = FocusActivity(records: [])
     @Published var records: [FocusRecord] = [] {
         didSet {
             if records != oldValue {
+                activity = FocusActivity(records: records, calendar: calendarContext.calendar)
                 summaries.removeAll(keepingCapacity: true)
                 todayCache = nil
             }
@@ -86,7 +88,10 @@ final class FocusHistory: ObservableObject {
     func updateCalendar(at date: Date, calendar: Calendar = .current) -> Bool {
         let next = CalendarContext(at: date, calendar: calendar)
         guard next != calendarContext else { return false }
-        if next.calendar != calendarContext.calendar { summaries.removeAll(keepingCapacity: true) }
+        if next.calendar != calendarContext.calendar {
+            summaries.removeAll(keepingCapacity: true)
+            activity = FocusActivity(records: records, calendar: calendar)
+        }
         todayCache = nil
         calendarContext = next
         return true
@@ -182,6 +187,7 @@ final class WindowActivity: ObservableObject {
 final class TBTimer: ObservableObject {
     let history = FocusHistory()
     let windowActivity = WindowActivity()
+    @AppStorage("automaticRestAfterFocus") var automaticRest = false
     @AppStorage("showTimerInMenuBar") var showTimerInMenuBar = true
     @AppStorage("smokeBreakEasterEgg") private var smokeBreakEasterEgg = false
     @AppStorage("workIntervalLength") var workIntervalLength = 25
@@ -266,6 +272,10 @@ final class TBTimer: ObservableObject {
     }
 
     var timeLeft: String {
+        if state.phase == .work && state.timingMode == .countUp {
+            let seconds = Int(state.elapsedWorkSeconds(at: now))
+            return String(format: "%02d:%02d", seconds / 60, seconds % 60)
+        }
         if state.phase == .work && state.timingMode == .gentle && state.reachedTarget {
             let over = Int(state.overtimeSeconds(at: now))
             return String(format: "+%02d:%02d", over / 60, over % 60)
@@ -274,6 +284,9 @@ final class TBTimer: ObservableObject {
         return String(format: "%02d:%02d", seconds / 60, seconds % 60)
     }
     var phaseLabel: String {
+        if state.phase == .work && state.timingMode == .countUp {
+            return state.paused ? "正计时已暂停" : "正计时"
+        }
         if state.phase == .work && state.timingMode == .gentle && state.reachedTarget {
             return state.paused ? "柔性顺延已暂停" : "已达目标 · 顺延中"
         }
@@ -345,6 +358,19 @@ final class TBTimer: ObservableObject {
                 self.clearEventNameIfMatching(previousDisplay)
             }
         }
+    }
+
+    func saveTask(_ original: FocusTodo?, title: String, tags: [String], plan: TaskPlan,
+                  select: Bool = false) -> String? {
+        let error = commitAtomicMutation { state, date in
+            let id = try state.saveTask(original, title: title, tags: tags, plan: plan, at: date)
+            if select && state.phase == .idle { state.selectCurrentTodo(id) }
+        }
+        if error == nil, let current = state.currentTodo,
+           current.id == original?.id || (select && state.phase == .idle) {
+            eventName = state.displayName(for: current)
+        }
+        return error
     }
 
     func addTodo(_ title: String, tags: [String] = [], projectID: UUID? = nil) {
@@ -584,6 +610,12 @@ final class TBTimer: ObservableObject {
         let kind: FocusRestKind = isLongRestNext ? .long : .short
         let seconds = Double(max(1, restMinutes) * 60)
         change { $0.startRest(seconds: seconds, kind: kind, at: $1) }
+    }
+    func endWork() {
+        if state.phase == .work && state.timingMode == .countUp {
+            guard storageError == nil else { return }
+            change { $0.finishCountUp(at: $1) }
+        } else { stop() }
     }
     func skipRest() {
         guard storageError == nil else { return }
@@ -980,9 +1012,9 @@ final class TBTimer: ObservableObject {
     /// within the same day; a running session ticks at once so its deadline check and
     /// countdown do not lag until the next 1Hz wakeup.
     func systemClockDidChange(at freshNow: Date = Date(), calendar: Calendar = .current) {
+        let jump = abs(freshNow.timeIntervalSince(now))
         refreshCalendarIfNeeded(at: freshNow, calendar: calendar)
-        if state.phase == .work && !state.paused && state.timingMode == .gentle &&
-            abs(freshNow.timeIntervalSince(now)) > 120 {
+        if state.phase == .work && !state.paused && state.timingMode != .fixed && jump > 120 {
             state.recover()
             now = freshNow
             persist()
@@ -999,14 +1031,28 @@ final class TBTimer: ObservableObject {
 
     private func change(_ mutation: (inout FocusState, Date) -> Void) {
         let previous = state.phase
+        let assistantRound = state.activeAssistantFocusID != nil
         now = Date()
         history.updateCalendar(at: now)
         mutation(&state, now)
         persist()
         syncTicker()
         updateStatus()
-        if state.needsAttention && previous != state.phase { onAttention?() }
+        handleCompletion(from: previous, assistantRound: assistantRound)
     }
+
+    private func handleCompletion(from previous: FocusPhase, assistantRound: Bool) {
+        guard state.needsAttention, previous != state.phase else { return }
+        // Automatic rest is opt-in. An assistant's one-shot authorization never
+        // includes another timer. A failed save must leave the reminder available.
+        if previous == .work, state.phase == .workFinished, automaticRest,
+           storageError == nil, !assistantRound {
+            startRest()
+        } else {
+            onAttention?()
+        }
+    }
+
     private func tick() {
         let freshNow = Date()
         let calendarChanged = history.updateCalendar(at: freshNow)
@@ -1018,6 +1064,7 @@ final class TBTimer: ObservableObject {
             return
         }
         let previous = state.phase
+        let assistantRound = state.activeAssistantFocusID != nil
         let wasReached = state.reachedTarget
         now = freshNow
         state.tick(at: now)
@@ -1031,7 +1078,7 @@ final class TBTimer: ObservableObject {
         }
         if previous != state.phase { syncTicker() }
         updateStatus()
-        if state.needsAttention && previous != state.phase { onAttention?() }
+        handleCompletion(from: previous, assistantRound: assistantRound)
     }
 
     private func persist() {
