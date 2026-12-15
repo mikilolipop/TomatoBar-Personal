@@ -8,11 +8,13 @@ func check(_ value: @autoclosure () -> Bool, _ message: String) {
 let base = Date(timeIntervalSince1970: 1_800_000_000)
 var s = FocusState()
 s.startWork(name: "  阅读  ", seconds: 60, at: base)
+check(s.timeLeft(at: base.addingTimeInterval(-300)) == 60, "wall rollback cannot exceed the segment budget")
 s.pause(at: base.addingTimeInterval(20))
 check(s.paused && s.timeLeft(at: base.addingTimeInterval(100)) == 40, "pause freezes countdown")
 s.tick(at: base.addingTimeInterval(100))
 check(s.records.isEmpty, "paused timer cannot complete")
 s.resume(at: base.addingTimeInterval(100))
+check(s.timeLeft(at: base) == 40, "rollback after resume cannot recover already earned time")
 s.tick(at: base.addingTimeInterval(140))
 check(s.phase == .workFinished && s.records.count == 1, "completion waits for confirmation")
 check(s.records[0].seconds == 60 && s.records[0].name == "阅读", "pause excluded; event retained")
@@ -174,7 +176,7 @@ do {
     var modernState = FocusState()
     modernState.records = [FocusRecord(id: UUID(), name: "空标签现代记录", startedAt: base, endedAt: base.addingTimeInterval(30), plannedSeconds: 30, completed: true, segments: [FocusSegment(start: base, end: base.addingTimeInterval(30))], tags: [])]
     let modernStore = FocusStore(url: modernDir.appendingPathComponent("sessions.json"))
-    try modernStore.save(modernState)
+    modernState = try modernStore.save(modernState)
     _ = try modernStore.load()
     check(!FileManager.default.fileExists(atPath: modernDir.appendingPathComponent("sessions.pre-v1.1.json").path),
           "modern records with empty tags array do not trigger pre-v1.1 backup")
@@ -259,38 +261,25 @@ check(focusDuration(60) == "1分钟" && focusDuration(3599) == "59分钟", "minu
 check(focusDuration(3600) == "1小时" && focusDuration(7200) == "2小时", "whole hours omit the minute part")
 check(focusDuration(5400) == "1小时30分" && focusDuration(3661) == "1小时1分", "hours keep a non-zero remainder")
 
-// Real-data regression: the four work segments below are taken verbatim from the
-// upstream TomatoBar transition log at
-// ~/Library/Containers/com.github.ivoronin.TomatoBar/Data/Library/Caches/TomatoBar.log
-// Upstream records no event names and no tags, and the app was retired on
-// 2026-09-28, so this log is frozen. Archived copy:
-// ~/Library/Application Support/TomatoBarBuildBackups/original-container-20260928/
-func legacyRecord(_ start: TimeInterval, _ end: TimeInterval, completed: Bool) -> FocusRecord {
-    let startDate = Date(timeIntervalSince1970: start), endDate = Date(timeIntervalSince1970: end)
-    return FocusRecord(id: UUID(), name: "未命名专注", startedAt: startDate, endedAt: endDate,
-                       plannedSeconds: 1800, completed: completed,
-                       segments: [FocusSegment(start: startDate, end: endDate)])
-}
-let legacy = [
-    legacyRecord(1790497863.589353, 1790499664.100515, completed: true),   // 16:31 timerFired, full 30 min
-    legacyRecord(1790499964.662455, 1790500090.604278, completed: false),  // 17:06 stopped after 2m06s
-    legacyRecord(1790500094.243954, 1790500095.716640, completed: false),  // 17:08 accidental 1.5s tap
-    legacyRecord(1790509417.222879, 1790509431.887085, completed: false)   // 19:43 stopped after 14.7s
+// Fixed fictional day. Include fractions that cross a minute only when added before truncation.
+let fixtureDay = day(2040, 2, 29)
+let fixtureRecords = [
+    statsRecord(day(2040, 2, 29, 8), day(2040, 2, 29, 8, 25)),
+    statsRecord(day(2040, 2, 29, 9), day(2040, 2, 29, 9, 7).addingTimeInterval(13.5), completed: false),
+    statsRecord(day(2040, 2, 29, 10), day(2040, 2, 29, 10).addingTimeInterval(1.75), completed: false),
+    statsRecord(day(2040, 2, 29, 11), day(2040, 2, 29, 11).addingTimeInterval(44.875), completed: false)
 ]
-check(focusDuration(legacy[0].seconds) == "30分钟", "real completed pomodoro formats as minutes")
-check(focusDuration(legacy[1].seconds) == "2分钟", "real partial record drops the odd seconds")
-check(focusDuration(legacy[2].seconds) == "1秒", "real 1.5s accidental tap stays in seconds")
-check(focusDuration(legacy[3].seconds) == "14秒", "real sub-minute record stays in seconds")
-var legacyCalendar = Calendar(identifier: .gregorian)
-legacyCalendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
-let legacyDay = FocusSummary(records: legacy, period: .day,
-                             date: Date(timeIntervalSince1970: 1790500000), calendar: legacyCalendar)
-check(abs(legacyDay.seconds - 1942.589877) < 0.001, "real day total sums all four segments")
-check(focusDuration(legacyDay.seconds) == "32分钟", "real day total formats as 32分钟")
-check(legacyDay.records.count == 4 && legacyDay.days.count == 1, "early-stopped records still count toward totals")
-check(legacyDay.categories.count == 1 && legacyDay.categories[0].name == "未分类",
-      "untagged legacy records collapse into a single 未分类 bucket")
-print("PASS: \(checks) total checks including duration formatting and real-data regression")
+check(focusDuration(fixtureRecords[0].seconds) == "25分钟", "completed round formats as minutes")
+check(focusDuration(fixtureRecords[1].seconds) == "7分钟", "partial round drops leftover seconds")
+check(focusDuration(fixtureRecords[2].seconds) == "1秒", "brief accidental tap truncates to seconds")
+check(focusDuration(fixtureRecords[3].seconds) == "44秒", "longer sub-minute round stays in seconds")
+let fixtureSummary = FocusSummary(records: fixtureRecords, period: .day, date: fixtureDay, calendar: cal)
+check(abs(fixtureSummary.seconds - 1980.125) < 0.001, "day total includes all four unrounded segments")
+check(focusDuration(fixtureSummary.seconds) == "33分钟", "combined fractions count before formatting")
+check(fixtureSummary.records.count == 4 && fixtureSummary.days.count == 1, "early stops count on the same day")
+check(fixtureSummary.categories.count == 1 && fixtureSummary.categories[0].name == "未分类",
+      "untagged rounds form a single category")
+print("PASS: \(checks) total checks including synthetic duration and day aggregation")
 
 // P9: the recovery path behind the "重新读取" button. TBTimer imports SwiftUI so it is not
 // in this compile set; this covers the FocusStore + FocusState half. A failed load must
@@ -303,11 +292,13 @@ repairState.startWork(name: "修复前", seconds: 60, at: base)
 repairState.tick(at: base.addingTimeInterval(60))
 check(repairState.records.count == 1 && repairState.phase == .workFinished, "repair fixture completes one record")
 try repairStore.save(repairState)
+let repairFixtureBytes = try Data(contentsOf: repairStore.url)
 try Data("{ truncated".utf8).write(to: repairStore.url)
 do { _ = try repairStore.load(); fatalError("corrupt file must not load") } catch { checks += 1 }
 check((try? String(contentsOf: repairStore.url, encoding: .utf8)) == "{ truncated",
       "failed load leaves the corrupt bytes untouched")
-try repairStore.save(repairState)   // stands in for the user repairing the file externally
+// Replacing synthetic fixture bytes stands in for an external user repair.
+try repairFixtureBytes.write(to: repairStore.url, options: .atomic)
 var repaired = try repairStore.load()
 repaired.recover()
 check(repaired.records.count == 1 && repaired.records[0].name == "修复前",
@@ -1870,6 +1861,65 @@ do {
     check(!FileManager.default.fileExists(atPath: v2Store.preV17BackupURL.path) && !v2Store.pendingPreV17Backup,
           "modern schemaVersion 2 files never create sessions.pre-v1.7.json")
 
+    // A downgrade must not re-encode fields from a newer schema.
+    let futureDir = FileManager.default.temporaryDirectory.appendingPathComponent("future-schema-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: futureDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: futureDir) }
+    let futureStore = FocusStore(url: futureDir.appendingPathComponent("sessions.json"))
+    try futureStore.save(FocusState())
+    let cachedOlderState = try futureStore.load()
+    let nextSchema = FocusState.currentSchemaVersion + 1
+    var newerEnvelope = try JSONSerialization.jsonObject(with: JSONEncoder().encode(FocusState())) as! [String: Any]
+    newerEnvelope["schemaVersion"] = nextSchema
+    newerEnvelope["futureSyntheticField"] = "preserve these bytes"
+    let futureBytes = try JSONSerialization.data(withJSONObject: newerEnvelope)
+    try futureBytes.write(to: futureStore.url)
+    var rejectedFutureRead = false
+    do { _ = try futureStore.load() }
+    catch FocusStoreError.unsupportedSchemaVersion(let version) { rejectedFutureRead = version == nextSchema }
+    check(rejectedFutureRead, "newer schema is refused before domain decoding or migration")
+    var rejectedFutureOverwrite = false
+    do { try futureStore.save(cachedOlderState) }
+    catch FocusStoreError.unsupportedSchemaVersion(let version) { rejectedFutureOverwrite = version == nextSchema }
+    let unchangedFuture = try Data(contentsOf: futureStore.url)
+    check(rejectedFutureOverwrite && unchangedFuture == futureBytes,
+          "an older in-memory state cannot overwrite a newly replaced future file")
+    var futureState = cachedOlderState
+    futureState.schemaVersion = nextSchema
+    var rejectedFutureState = false
+    do { try futureStore.save(futureState) }
+    catch FocusStoreError.unsupportedSchemaVersion(let version) { rejectedFutureState = version == nextSchema }
+    check(rejectedFutureState, "cannot emit a state claiming a schema this app does not support")
+
+    let opaqueFutureBackup = try JSONSerialization.data(withJSONObject: [
+        "schemaVersion": nextSchema, "futureShape": ["different": true]
+    ])
+    try opaqueFutureBackup.write(to: futureStore.preV17BackupURL)
+    try v16Bytes.write(to: futureStore.url)
+    let supportedOldState = try futureStore.load()
+    try futureStore.save(supportedOldState)
+    let preservedBackup = try Data(contentsOf: futureStore.preV17BackupURL)
+    let backupNames = try FileManager.default.contentsOfDirectory(atPath: futureDir.path)
+    check(preservedBackup == opaqueFutureBackup &&
+          backupNames.contains { $0.hasPrefix("sessions.pre-v1.7.") && $0 != "sessions.pre-v1.7.json" },
+          "migrating supported history preserves opaque newer backups and archives separately")
+
+    var duplicateTodoState = FocusState()
+    _ = duplicateTodoState.addTodo(title: "synthetic duplicated id", at: dec09Morning)
+    duplicateTodoState.todos.append(duplicateTodoState.todos[0])
+    let ambiguousBytes = try JSONEncoder().encode(duplicateTodoState)
+    try ambiguousBytes.write(to: futureStore.url)
+    var rejectedDuplicates = false
+    do { _ = try futureStore.load() }
+    catch FocusStoreError.duplicateTodoIdentifiers { rejectedDuplicates = true }
+    let unchangedAmbiguous = try Data(contentsOf: futureStore.url)
+    check(rejectedDuplicates && unchangedAmbiguous == ambiguousBytes,
+          "ambiguous stored todo IDs fail closed before export and preserve bytes")
+    var rejectedDuplicateSave = false
+    do { try futureStore.save(duplicateTodoState) }
+    catch FocusStoreError.duplicateTodoIdentifiers { rejectedDuplicateSave = true }
+    check(rejectedDuplicateSave, "duplicate task IDs cannot be written by the store")
+
     // 4. Reflections privacy defaults (REQ-E1 + B4)
     var refState = FocusState()
     check(refState.addReflection(dayKey: "2026-12-09", takeaway: "   ", at: dec09Morning) == nil,
@@ -2696,3 +2746,155 @@ do {
     check(s.records.isEmpty && s.phase == .idle, "cancel count-up records nothing")
 }
 print("PASS: \(checks) total checks including count-up")
+
+// W2.2: exact ticks supply an independent oracle for both reporting dimensions.
+do {
+    var utc = Calendar(identifier: .gregorian)
+    utc.timeZone = TimeZone(secondsFromGMT: 0)!
+    let start = Date(timeIntervalSinceReferenceDate: 0)
+    let foreign = FocusTodo(title: "QA", createdAt: start, source: .gemini)
+    func timed(_ seconds: Double, _ tags: [String] = ["QA"], _ source: FocusRecordSource = .liveTimer,
+               offset: Double = 0, hidden: Bool = false, linked: Bool = false) -> FocusRecord {
+        let begin = start.addingTimeInterval(offset), end = begin.addingTimeInterval(seconds)
+        return FocusRecord(id: UUID(), name: "QA", startedAt: begin, endedAt: end, plannedSeconds: nil,
+                           completed: false, segments: [.init(start: begin, end: end)], tags: tags,
+                           todoID: linked ? foreign.id : nil, source: source,
+                           excludeFromMuseExport: hidden, isEstimated: hidden)
+    }
+    func export(_ records: [FocusRecord], day: Date? = nil) -> BridgeSummaryExport {
+        var state = FocusState()
+        state.records = records
+        state.todos = [foreign]
+        return BridgeContract.buildSummaryExport(state: state, day: day ?? start, authorizedScopes: [],
+                                                 exportedAt: start, calendar: utc)
+    }
+    let small = [timed(0.49), timed(0.49, offset: 1), timed(0.49, offset: 2)]
+    let g04 = export(small)
+    check(g04.live_seconds == 1 && g04.by_category_seconds == ["QA": 1], "G04: three 0.49s earn one second")
+    check(export([timed(0.50)]).live_seconds == 1 && export([timed(0.49)]).live_seconds == 0,
+          "round the final nonnegative half up")
+    check(export([timed(0.49), timed(0.50), timed(0.51)]).live_seconds == 2, "exact 1.5 rounds to two")
+    let below = export([timed(0.49), timed(0.50, offset: 2), timed(0.51, offset: 4)])
+    check(below.live_seconds == 1 && below.by_category_seconds == ["QA": 1],
+          "actual segment differences just below 1.5 do not get an epsilon bonus")
+    let empty = export([])
+    check(empty.live_seconds == 0 && empty.confirmed_backfill_seconds == 0 &&
+          empty.by_category_seconds.isEmpty && !empty.has_estimated_entries, "empty summary")
+    let tied = [timed(0.375, ["B"], .manualLocal), timed(0.375, ["B"]), timed(0.375, ["A"], .manualLocal),
+                timed(0.375, ["A", "ignored"])]
+    let tie = export(tied)
+    check(tie.by_category_seconds == ["A": 2, "B": 0] && tie.live_seconds == 1 && tie.confirmed_backfill_seconds == 1,
+          "equal remainders use category identity then source; a secondary tag earns nothing")
+    let same = export([timed(0.5, [], .manualLocal), timed(0.5, [])])
+    check(same.by_category_seconds == ["未分类": 1] && same.live_seconds == 1 && same.confirmed_backfill_seconds == 0,
+          "live precedes backfill for equal fractions within the same empty category")
+    let ranked = export([timed(0.49, ["A"]), timed(0.49, ["A"]), timed(0.6, ["B"], .manualLocal),
+                         timed(0.6, ["C"], .museAssistedConfirmed)])
+    check(ranked.by_category_seconds == ["A": 1, "B": 1, "C": 0] && ranked.live_seconds == 1 &&
+          ranked.confirmed_backfill_seconds == 1, "aggregate each cell before comparing remainders")
+    let excluded = [timed(0.49, ["A"]), timed(0.9, ["B"], .chatGPTAssistedConfirmed),
+                    timed(0.9, ["C"], .geminiAssistedConfirmed), timed(0.9, ["D"], hidden: true),
+                    timed(0.9, ["E"], linked: true)]
+    let allowed = export(excluded)
+    check(allowed.live_seconds == 0 && allowed.confirmed_backfill_seconds == 0 &&
+          allowed.by_category_seconds == ["A": 0] && !allowed.has_estimated_entries,
+          "filtered sources, sticky privacy and foreign tasks cannot affect allocation or estimate flag")
+    let local = FocusSummary(records: excluded, period: .day, date: start, calendar: utc)
+    check(local.totals.reportedSeconds == 4 && local.totals.hasEstimated && local.categories.count == 5,
+          "local analysis includes private records without expanding the export")
+    let midnight = timed(1.25, ["night"], offset: -0.5)
+    let note = FocusRecord(id: UUID(), name: "QA", startedAt: nil, endedAt: nil, plannedSeconds: nil,
+                           completed: false, segments: [], recordedSeconds: 120, source: .manualLocal,
+                           precision: .durationOnly, isEstimated: true,
+                           occurredDayKey: FocusRecord.dayKey(for: start, calendar: utc))
+    let prior = export([midnight, note], day: start.addingTimeInterval(-1)), current = export([midnight, note])
+    check(prior.live_seconds == 1 && prior.confirmed_backfill_seconds == 0 && !prior.has_estimated_entries &&
+          current.live_seconds == 1 && current.confirmed_backfill_seconds == 120 && current.has_estimated_entries &&
+          note.startedAt == nil && note.segments.isEmpty, "clip timed segments before rounding and preserve duration-only day")
+    let monthWindow = FocusSummary(records: [midnight, note], period: .month, date: start, calendar: utc)
+    check(monthWindow.seconds == 120.75 && monthWindow.totals.reportedSeconds == 121 &&
+          monthWindow.days.first?.reportedSeconds == 121,
+          "chart raw fractions stay intact, daily labels use the allocated value")
+    struct Generator: RandomNumberGenerator {
+        var seed: UInt64 = 0x247104
+        mutating func next() -> UInt64 {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return seed
+        }
+    }
+    var random = Generator()
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+    let tags = [[], ["A"], ["a"], ["B", "A"], ["É"], ["e\u{301}"], ["Straße"], ["STRASSE"], ["数学"]]
+    let sources: [FocusRecordSource] = [.liveTimer, .manualLocal, .museAssistedConfirmed, .chatGPTAssistedConfirmed]
+    var batches = 0, generated = 0
+    for batch in 0..<160 {
+        var rows: [FocusRecord] = [], visible: [FocusRecord] = []
+        var ticks = 0
+        for index in 0..<80 {
+            let units = Int.random(in: 0...2048, using: &random)
+            let source = sources.randomElement(using: &random)!
+            let hidden = Int.random(in: 0...7, using: &random) == 0
+            let row = timed(Double(units) / 128, tags.randomElement(using: &random)!, source,
+                            offset: Double(20 * index), hidden: hidden)
+            rows.append(row)
+            if !hidden && source != .chatGPTAssistedConfirmed {
+                visible.append(row)
+                ticks += units
+            }
+        }
+        let expected = (ticks + 64) / 128
+        let packet = export(rows)
+        let local = FocusSummary(records: visible, period: .day, date: start, calendar: utc)
+        check(packet.live_seconds + packet.confirmed_backfill_seconds == expected &&
+              packet.by_category_seconds.values.reduce(0, +) == expected, "both margins match integer oracle \(batch)")
+        check(packet.live_seconds >= 0 && packet.confirmed_backfill_seconds >= 0 &&
+              packet.by_category_seconds.values.allSatisfy { $0 >= 0 }, "nonnegative allocations \(batch)")
+        check(local.totals.reportedSeconds == expected && local.totals.liveSeconds == packet.live_seconds &&
+              local.totals.backfillSeconds == packet.confirmed_backfill_seconds &&
+              Dictionary(uniqueKeysWithValues: local.categories.map { ($0.name, $0.reportedSeconds) }) == packet.by_category_seconds,
+              "local and export use identical seconds for identical scope \(batch)")
+        let bytes = try encoder.encode(packet)
+        let repeated = try encoder.encode(export(rows))
+        rows.shuffle(using: &random)
+        let shuffled = try encoder.encode(export(rows))
+        check(bytes == repeated && repeated == shuffled, "byte-stable JSON across repeats and permutations \(batch)")
+        batches += 1
+        generated += rows.count
+    }
+    print("PASS: \(batches) fixed-seed permutations, \(generated) records, integer ticks and byte-identical JSON")
+}
+print("PASS: \(checks) total domain checks including W2 clock and reconciled summaries")
+
+// A local duration edit changes the target, never the elapsed work or another timer.
+do {
+    let t = Date(timeIntervalSinceReferenceDate: 40000)
+    var s = FocusState()
+    s.startWork(name: "QA", seconds: 600, at: t)
+    s.adjustWork(byMinutes: 5, at: t.addingTimeInterval(30))
+    check(s.planned == 900 && s.remaining == 870 && s.deadline == t.addingTimeInterval(900),
+          "adding time moves only this deadline")
+    s.pause(at: t.addingTimeInterval(60))
+    s.adjustWork(byMinutes: -5, at: t.addingTimeInterval(150))
+    check(s.paused && s.deadline == nil && s.remaining == 540 && s.planned == 600,
+          "a paused duration edit does not reopen work")
+    s.resume(at: t.addingTimeInterval(180))
+    s.adjustWork(byMinutes: -5, at: t.addingTimeInterval(420))
+    check(s.planned == 600 && s.deadline == t.addingTimeInterval(720),
+          "cannot shorten to zero remaining seconds")
+    s.adjustWork(byMinutes: 5, at: t.addingTimeInterval(721))
+    check(s.phase == .workFinished && s.records.first?.seconds == 600 && s.records.first?.segments.count == 2,
+          "a late edit cannot revive an expired round or bill paused time")
+    for mode in FocusTimingMode.allCases {
+        var protected = FocusState()
+        protected.startWork(name: "QA", seconds: 600, timingMode: mode,
+                            assistantFocusID: mode == .fixed ? UUID() : nil, at: t)
+        if mode == .gentle { protected.tick(at: t.addingTimeInterval(601)) }
+        check(!protected.canAdjustWork(byMinutes: 5, at: t.addingTimeInterval(60)),
+              "exclude one-shot authorizations, overtime and count-up")
+    }
+    var maxed = FocusState()
+    maxed.startWork(name: "QA", seconds: 10800, at: t)
+    check(!maxed.canAdjustWork(byMinutes: 5, at: t), "keep the 180 minute limit")
+}
+print("PASS: \(checks) total domain checks including active duration changes")

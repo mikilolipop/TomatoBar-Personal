@@ -124,6 +124,32 @@ class MCPAdapterTests(unittest.TestCase):
         self.assertTrue(replies[2]["result"]["isError"])
         self.assertTrue(replies[3]["result"]["isError"])
 
+    def test_focus_text_limit_is_utf8_bytes_after_trimming(self):
+        # With no pairing, valid arguments reach "unavailable"; over-limit
+        # arguments are rejected before any filesystem exchange.
+        round_id = str(uuid.UUID(int=1))
+        cases = (
+            ("start_focus", "label", {"minutes": 1}, "学" * 80, 240),
+            ("record_progress", "note", {"round_id": round_id}, "学" * 266 + "ab", 800),
+        )
+        for name, field, base, exact, limit in cases:
+            with self.subTest(tool=name):
+                too_long = exact + "a"
+                self.assertEqual(len(exact.encode("utf-8")), limit)
+                self.assertEqual(len(too_long.encode("utf-8")), limit + 1)
+                replies = self.probe("chatgpt", [
+                    rpc(1, "tools/list"),
+                    rpc(2, "tools/call", {"name": name, "arguments": {**base, field: f" {exact} "}}),
+                    rpc(3, "tools/call", {"name": name, "arguments": {**base, field: too_long}}),
+                ])
+                schema = next(t for t in replies[1]["result"]["tools"] if t["name"] == name)
+                prop = schema["inputSchema"]["properties"][field]
+                self.assertLessEqual(len(too_long), prop["maxLength"])
+                self.assertIn(f"{limit} UTF-8 bytes", prop["description"])
+                accepted = json.loads(replies[2]["result"]["content"][0]["text"])
+                self.assertEqual(accepted["status"], "unavailable")
+                self.assertTrue(replies[3]["result"]["isError"])
+
     @unittest.skipUnless(sys.platform == "darwin", "Native focus pairing is macOS-only")
     def test_focus_stdio_returns_only_authenticated_app_result(self):
         with tempfile.TemporaryDirectory() as workdir:

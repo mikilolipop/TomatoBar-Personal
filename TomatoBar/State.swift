@@ -558,6 +558,8 @@ struct FocusState: Codable {
     /// stable across pause, recovery, and mid-break setting edits. Nil outside `.rest` and
     /// for pre-existing `.rest` saves (which treat nil as `.short`).
     var restKind: FocusRestKind?
+    /// Process-local source version used by FocusStore; intentionally not a CodingKey.
+    var storageSnapshot: FocusStore.Snapshot?
     static let currentSchemaVersion = 2
     var schemaVersion: Int = FocusState.currentSchemaVersion
     /// Monotonically incremented whenever local tasks, projects, records, or reflections change.
@@ -1032,7 +1034,7 @@ struct FocusState: Codable {
     var isTiming: Bool { phase == .work || phase == .rest }
     var needsAttention: Bool { phase == .workFinished || phase == .restFinished }
     func timeLeft(at now: Date) -> TimeInterval {
-        max(0, deadline?.timeIntervalSince(now) ?? remaining)
+        max(0, min(planned, remaining, deadline?.timeIntervalSince(now) ?? remaining))
     }
 
     func elapsedWorkSeconds(at now: Date) -> TimeInterval {
@@ -1093,6 +1095,26 @@ struct FocusState: Codable {
             remaining = 0
             deadline = nil
         }
+    }
+
+    // Adjust this round only. Neither the active segment nor saved seconds move.
+    func canAdjustWork(byMinutes minutes: Int, at now: Date) -> Bool {
+        guard phase == .work, timingMode != .countUp, !reachedTarget,
+              activeAssistantFocusID == nil, minutes == 5 || minutes == -5 else { return false }
+        let delta = Double(minutes * 60)
+        let left = timeLeft(at: now)
+        return left > 0 && left + delta > 0 && (60...10800).contains(planned + delta)
+    }
+
+    mutating func adjustWork(byMinutes minutes: Int, at now: Date) {
+        guard phase == .work, activeAssistantFocusID == nil else { return }
+        tick(at: now)
+        guard canAdjustWork(byMinutes: minutes, at: now) else { return }
+        let delta = Double(minutes * 60)
+        remaining = timeLeft(at: now) + delta
+        planned += delta
+        if !paused { deadline = now.addingTimeInterval(remaining) }
+        checkpoint = now
     }
 
     mutating func setActiveTimingMode(_ mode: FocusTimingMode, at now: Date) {

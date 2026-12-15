@@ -526,7 +526,7 @@ struct FocusChart: View {
                 ForEach(summary.days) { day in
                     Button { onDay(day.date) } label: {
                         VStack(spacing: 7) {
-                            Text(day.seconds > 0 ? "\(Int(day.seconds / 60))分" : "—")
+                            Text(day.seconds > 0 ? "\(day.reportedSeconds / 60)分" : "—")
                                 .font(.system(size: 11)).foregroundColor(Garden.muted)
                             VStack(spacing: 0) {
                                 ForEach(day.categories.reversed()) { category in
@@ -538,7 +538,7 @@ struct FocusChart: View {
                             Text(day.date, format: .dateTime.day()).font(.system(size: 10)).foregroundColor(Garden.muted)
                         }.frame(maxWidth: .infinity).contentShape(Rectangle())
                     }.buttonStyle(.plain).disabled(day.date > Date())
-                        .help("\(day.date.formatted(date: .abbreviated, time: .omitted)) · \(focusDuration(day.seconds))")
+                        .help("\(day.date.formatted(date: .abbreviated, time: .omitted)) · \(focusDuration(TimeInterval(day.reportedSeconds)))")
                 }
             }
         }
@@ -565,8 +565,8 @@ struct FocusChart: View {
                             .background(RoundedRectangle(cornerRadius: 3).fill(day.seconds > 0 ? (isDark ? Garden.redFill.opacity(0.20 + 0.60 * day.seconds / maxSeconds) : Garden.red.opacity(0.12 + 0.56 * day.seconds / maxSeconds)) : Garden.heatmapEmpty))
                             .overlay(RoundedRectangle(cornerRadius: 3).stroke(calendar.isDateInToday(day.date) ? Garden.red : .clear, lineWidth: 1))
                     }.buttonStyle(.plain).disabled(day.date > Date()).opacity(day.date > Date() ? 0.35 : 1)
-                        .help("\(day.date.formatted(date: .abbreviated, time: .omitted)) · \(focusDuration(day.seconds))")
-                        .accessibilityLabel("\(day.date.formatted(date: .abbreviated, time: .omitted))，专注\(focusDuration(day.seconds))")
+                        .help("\(day.date.formatted(date: .abbreviated, time: .omitted)) · \(focusDuration(TimeInterval(day.reportedSeconds)))")
+                        .accessibilityLabel("\(day.date.formatted(date: .abbreviated, time: .omitted))，专注\(focusDuration(TimeInterval(day.reportedSeconds)))")
                 }
             }
             HStack(spacing: 4) {

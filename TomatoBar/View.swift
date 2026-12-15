@@ -215,6 +215,7 @@ struct TBPopoverView: View {
     @State private var showCancelConfirm = false
     @State private var isAddingQuickTodo = false
     @State private var quickTodoTitle = ""
+    @State private var quickTodoError: String?
     @SwiftUI.FocusState private var isQuickTodoFocused: Bool
     @State private var showingCustomTagAlert = false
     @State private var customTagTargetTodoID: UUID?
@@ -641,7 +642,7 @@ struct TBPopoverView: View {
                                         .lineLimit(1)
                                 }
                                 if secs > 0 {
-                                    Text(focusDuration(secs))
+                                    Text(focusDuration(secs.rounded()))
                                         .font(.caption2.monospacedDigit())
                                         .foregroundColor(Garden.muted)
                                 }
@@ -949,6 +950,13 @@ struct TBPopoverView: View {
                     .disabled(quickTodoTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     .accessibilityLabel("添加待办")
                 }
+                if let quickTodoError {
+                    Text(quickTodoError).font(.caption).foregroundColor(Garden.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if timer.storageError != nil {
+                        Button(timer.storageRetryTitle) { timer.retryStorage() }.font(.caption)
+                    }
+                }
             }
         }
         .padding(9)
@@ -961,8 +969,8 @@ struct TBPopoverView: View {
     private func addQuickTodo() {
         let (title, tags) = FocusTodo.parseInput(quickTodoTitle)
         guard !title.isEmpty else { return }
-        timer.addTodo(title, tags: tags)
-        quickTodoTitle = ""
+        quickTodoError = timer.addTodo(title, tags: tags)
+        if quickTodoError == nil { quickTodoTitle = "" }
     }
 
     private var recordsRouteView: some View {
@@ -1034,7 +1042,7 @@ struct TBPopoverView: View {
                                             .font(.system(size: 13, weight: .medium))
                                             .lineLimit(1)
                                         Spacer(minLength: 6)
-                                        Text(focusDuration(record.seconds))
+                                        Text(focusDuration(record.seconds.rounded()))
                                             .font(.system(size: 12).monospacedDigit())
                                             .foregroundColor(Garden.muted)
                                         Button { editingRecord = record } label: {
@@ -1195,12 +1203,12 @@ enum DeleteConfirmation {
         let isActiveTiming = state.activeTodoID == todo.id && state.isTiming
         let seconds = state.focusSeconds(forTodo: todo.id)
         if isActiveTiming && seconds > 0 {
-            return "「\(todo.title)」正在进行专注，且已累计 \(focusDuration(seconds))。删除后当前专注将解除关联，已有的专注历史记录会保留。"
+            return "「\(todo.title)」正在进行专注，且已累计 \(focusDuration(seconds.rounded()))。删除后当前专注将解除关联，已有的专注历史记录会保留。"
         }
         if isActiveTiming {
             return "「\(todo.title)」正在进行专注。删除后当前专注将解除关联，已有的专注历史记录会保留。"
         }
-        return "「\(todo.title)」已累计专注 \(focusDuration(seconds))。删除待办后，已有的专注历史记录会保留。"
+        return "「\(todo.title)」已累计专注 \(focusDuration(seconds.rounded()))。删除待办后，已有的专注历史记录会保留。"
     }
 
     static func projectMessage(_ project: FocusProject, subtaskCount: Int) -> String {
@@ -1459,7 +1467,7 @@ struct RecordEditor: View {
         let timeLabel = record.startedAt?.formatted(date: .abbreviated, time: .shortened)
             ?? (record.occurredDayKey.map { "\($0)（仅时长）" } ?? "仅时长补录")
         return "「\(record.name)」\n\(timeLabel)"
-            + " · 专注 \(focusDuration(record.seconds))\n\n删除后，这段专注时长将从统计中移除。"
+            + " · 专注 \(focusDuration(record.seconds.rounded()))\n\n删除后，这段专注时长将从统计中移除。"
     }
 
     private var category: String { tags.first ?? "未分类" }

@@ -37,6 +37,17 @@ var checks = 0
 func check(_ value: @autoclosure () -> Bool, _ name: String) {
     precondition(value(), name); checks += 1
 }
+// Obstruct a synthetic store temporarily without deleting its last known snapshot.
+func blockSyntheticStore(_ directory: URL, message: String) throws {
+    try FileManager.default.moveItem(at: directory, to: directory.appendingPathExtension("unavailable-fixture"))
+    try Data(message.utf8).write(to: directory)
+}
+
+func restoreSyntheticStore(_ directory: URL) throws {
+    try FileManager.default.removeItem(at: directory)
+    try FileManager.default.moveItem(at: directory.appendingPathExtension("unavailable-fixture"), to: directory)
+}
+
 let a = record("Swift"), b = record("阅读")
 var initial = FocusState()
 initial.records = [a, b]
@@ -93,13 +104,12 @@ gate.rounds = 1
 gate.records = [record("复习")]
 try gateStore.save(gate)
 let gated = TBTimer(store: gateStore)
-try FileManager.default.removeItem(at: gateDir)
-try Data("QA13 rest gate".utf8).write(to: gateDir)
+try blockSyntheticStore(gateDir, message: "QA13 rest gate")
 gated.pause()
 check(gated.storageError != nil, "rest-gate probe reached the failed-save state")
 gated.startRest()
 check(gated.state.phase == .workFinished, "startRest blocked while the completion is unsaved")
-try FileManager.default.removeItem(at: gateDir)
+try restoreSyntheticStore(gateDir)
 gated.retryStorage()
 check(gated.storageError == nil, "retryStorage recovers once the disk is writable again")
 gated.startRest()
@@ -118,18 +128,16 @@ try backoffStore.save(backoffSeed)
 let recovering = TBTimer(store: backoffStore)
 recovering.startWork()
 check(recovering.state.phase == .work, "backoff probe started a work session")
-try FileManager.default.removeItem(at: backoffDir)
-try Data("QA13 backoff".utf8).write(to: backoffDir)
+try blockSyntheticStore(backoffDir, message: "QA13 backoff")
 recovering.pause()
 check(recovering.storageError != nil && recovering.lastFailedSave != .distantPast, "failed persist armed the 30s backoff")
-try FileManager.default.removeItem(at: backoffDir)
+try restoreSyntheticStore(backoffDir)
 recovering.retryStorage()
 check(recovering.storageError == nil && recovering.lastFailedSave == .distantPast, "manual retry success clears the backoff")
-try FileManager.default.removeItem(at: backoffDir)
-try Data("QA13 backoff".utf8).write(to: backoffDir)
+try blockSyntheticStore(backoffDir, message: "QA13 backoff")
 recovering.cancel()
 check(recovering.storageError != nil && recovering.lastFailedSave != .distantPast, "second failure re-armed the backoff")
-try FileManager.default.removeItem(at: backoffDir)
+try restoreSyntheticStore(backoffDir)
 let backoffRecord = recovering.state.records[0]
 check(recovering.editRecord(id: backoffRecord.id, name: "重命名", tags: backoffRecord.tags, expected: backoffRecord) == nil,
       "direct edit write succeeds once the disk is writable again")
@@ -137,12 +145,11 @@ check(recovering.lastFailedSave == .distantPast &&
       recovering.storageError == nil &&
       recovering.history.session.storageError == nil,
       "editRecord success clears the backoff, timer storageError, and history session storageError")
-try FileManager.default.removeItem(at: backoffDir)
-try Data("QA13 backoff".utf8).write(to: backoffDir)
+try blockSyntheticStore(backoffDir, message: "QA13 backoff")
 recovering.startWork()
 check(recovering.storageError != nil && recovering.history.session.storageError != nil,
       "failed write before deleteRecord surfaces storageError on both timer and history session")
-try FileManager.default.removeItem(at: backoffDir)
+try restoreSyntheticStore(backoffDir)
 check(recovering.deleteRecord(id: backoffRecord.id) == nil,
       "deleteRecord succeeds once the disk is writable again")
 check(recovering.lastFailedSave == .distantPast &&
@@ -416,7 +423,8 @@ check(reloadTimer.storageError != nil, "reload probe starts from an unreadable f
 reloadTimer.setEventName("临时名字")
 check(reloadTimer.eventName != "临时名字",
       "setEventName is gated while storageError is active on failed load")
-try reloadStore.save(reloadSeed)
+// Model the user repairing a corrupt synthetic source outside the app's write path.
+try JSONEncoder().encode(reloadSeed).write(to: reloadURL, options: .atomic)
 reloadTimer.retryStorage()
 check(reloadTimer.storageError == nil && reloadTimer.state.currentTodoID == reloadTodo,
       "retryStorage recovers the selection")
@@ -426,15 +434,14 @@ check(reloadTimer.eventName == "恢复任务", "a successful reload re-mirrors t
 // or attempts persist() while storageError is active.
 reloadTimer.selectCurrentTodo(reloadTodo)
 let reloadEventBeforeError = reloadTimer.eventName
-try FileManager.default.removeItem(at: reloadDir)
-try Data("blocker".utf8).write(to: reloadDir)
+try blockSyntheticStore(reloadDir, message: "blocker")
 reloadTimer.startWork()
 check(reloadTimer.storageError != nil && reloadTimer.state.currentTodoID == reloadTodo,
       "write failure surfaces storageError while preserving currentTodoID")
 reloadTimer.setEventName("磁盘错误期间修改")
 check(reloadTimer.eventName == reloadEventBeforeError && reloadTimer.state.currentTodoID == reloadTodo,
       "setEventName does not mutate eventName or currentTodoID under write storageError")
-try FileManager.default.removeItem(at: reloadDir)
+try restoreSyntheticStore(reloadDir)
 reloadTimer.retryStorage()
 reloadTimer.cancel()
 
@@ -543,8 +550,9 @@ statusTimer.stop()
 
 var attentionSeed = FocusState()
 attentionSeed.phase = .workFinished
-try statusStore.save(attentionSeed)
-let attentionTimer = TBTimer(store: statusStore)
+let attentionStore = FocusStore(url: scratch.appendingPathComponent("status-attention/sessions.json"))
+try attentionStore.save(attentionSeed)
+let attentionTimer = TBTimer(store: attentionStore)
 attentionTimer.showTimerInMenuBar = false
 check(attentionTimer.statusTitle == "请确认" && !attentionTimer.isStatusPaused,
       "attention state always shows 请确认 even when timer text is hidden")
@@ -663,8 +671,9 @@ do {
     var shortSeed = FocusState()
     shortSeed.phase = .workFinished
     shortSeed.rounds = 1
-    try restIconStore.save(shortSeed)
-    let shortTimer = TBTimer(store: restIconStore)
+    let shortRestStore = FocusStore(url: scratch.appendingPathComponent("short-rest-icon/sessions.json"))
+    try shortRestStore.save(shortSeed)
+    let shortTimer = TBTimer(store: shortRestStore)
     shortTimer.workIntervalsInSet = 4
     check(!shortTimer.isLongRestNext, "rounds % groupSize != 0 signals short rest next")
     shortTimer.startRest()
@@ -676,8 +685,9 @@ do {
     var legacyRestSeed = FocusState()
     legacyRestSeed.phase = .rest
     legacyRestSeed.restKind = nil
-    try restIconStore.save(legacyRestSeed)
-    let legacyRestTimer = TBTimer(store: restIconStore)
+    let legacyRestStore = FocusStore(url: scratch.appendingPathComponent("legacy-rest-icon/sessions.json"))
+    try legacyRestStore.save(legacyRestSeed)
+    let legacyRestTimer = TBTimer(store: legacyRestStore)
     check(legacyRestTimer.statusIcon == .asset(.shortRest),
           "legacy .rest state with nil restKind falls back to .shortRest icon")
 }
@@ -818,8 +828,7 @@ do {
     check(resizeReminder.isVisible && baseHeight > 0, "TBReminder shows visible panel with initial height")
 
     // Trigger write failure on stop(): panel must remain visible and grow to fit the error banner
-    try FileManager.default.removeItem(at: resizeDir)
-    try Data("blocker".utf8).write(to: resizeDir)
+    try blockSyntheticStore(resizeDir, message: "blocker")
     resizeTimer.stop()
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
     let errorHeight = reminderPanel?.contentView?.frame.height ?? 0
@@ -827,7 +836,7 @@ do {
           "TBReminder stays open and grows vertically when storageError banner appears")
 
     // Recover disk and retry: panel automatically dismisses because phase is now .idle
-    try FileManager.default.removeItem(at: resizeDir)
+    try restoreSyntheticStore(resizeDir)
     resizeTimer.retryStorage()
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
     check(!resizeReminder.isVisible && resizeTimer.storageError == nil,
@@ -841,13 +850,12 @@ do {
     shrinkSeed.name = "收缩测试"
     try shrinkStore.save(shrinkSeed)
     let shrinkTimer = TBTimer(store: shrinkStore)
-    try FileManager.default.removeItem(at: shrinkDir)
-    try Data("blocker".utf8).write(to: shrinkDir)
+    try blockSyntheticStore(shrinkDir, message: "blocker")
     shrinkTimer.pause() // Triggers persist() failure while keeping .workFinished
     resizeReminder.show(timer: shrinkTimer)
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
     let shrinkErrorHeight = reminderPanel?.contentView?.frame.height ?? 0
-    try FileManager.default.removeItem(at: shrinkDir)
+    try restoreSyntheticStore(shrinkDir)
     shrinkTimer.retryStorage()
     RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
     let shrinkCleanHeight = reminderPanel?.contentView?.frame.height ?? 0
@@ -988,8 +996,9 @@ do {
 
     ghostSeed.phase = .restFinished
     ghostSeed.seriesTodoID = validTodo
-    try ghostStore.save(ghostSeed)
-    let emptyNameTimer = TBTimer(store: ghostStore)
+    let emptyNameStore = FocusStore(url: scratch.appendingPathComponent("b1-1-ghost-empty/sessions.json"))
+    try emptyNameStore.save(ghostSeed)
+    let emptyNameTimer = TBTimer(store: emptyNameStore)
     emptyNameTimer.setEventName("")
     emptyNameTimer.startWork()
     check(emptyNameTimer.state.name == "未命名专注" &&
@@ -998,8 +1007,9 @@ do {
           "bridge empty eventName never inherits a ghost todo")
     emptyNameTimer.cancel()
 
-    try ghostStore.save(ghostSeed)
-    let continueTimer = TBTimer(store: ghostStore)
+    let continueStore = FocusStore(url: scratch.appendingPathComponent("b1-1-ghost-continue/sessions.json"))
+    try continueStore.save(ghostSeed)
+    let continueTimer = TBTimer(store: continueStore)
     continueTimer.setEventName("有效任务")
     continueTimer.startWork()
     check(continueTimer.state.activeTodoID == validTodo &&
@@ -1160,8 +1170,9 @@ do {
 
     var finishedSeed = FocusState()
     finishedSeed.phase = .workFinished
-    try tickerStore.save(finishedSeed)
-    let finishedTimer = TBTimer(store: tickerStore)
+    let finishedStore = FocusStore(url: scratch.appendingPathComponent("b3-ticker-finished/sessions.json"))
+    try finishedStore.save(finishedSeed)
+    let finishedTimer = TBTimer(store: finishedStore)
     check(!finishedTimer.isTickerRunning, "attention phase keeps 1Hz wakeup timer stopped")
     finishedTimer.startRest()
     check(finishedTimer.isTickerRunning, "active rest schedules 1Hz wakeup timer")
@@ -1774,6 +1785,142 @@ do {
 }
 print("PASS: \(checks) actual TBTimer bridge checks including Phase 0.5C dark mode & WCAG AA tests")
 
+// Synthetic clocks; no wall-clock waits, real preference changes or real-user store.
+do {
+    var utc = Calendar(identifier: .gregorian)
+    utc.timeZone = TimeZone(secondsFromGMT: 0)!
+    for seconds: TimeInterval in [172_800, -172_800] {
+        let store = FocusStore(url: scratch.appendingPathComponent("gentle-clock-\(Int(seconds))/sessions.json"))
+        let clockTimer = TBTimer(store: store)
+        clockTimer.startWork(timingMode: .gentle)
+        let checkpoint = clockTimer.state.checkpoint
+        let newWallTime = checkpoint.addingTimeInterval(seconds)
+        let elapsedAtCheckpoint = clockTimer.state.elapsedWorkSeconds(at: checkpoint)
+        clockTimer.systemClockDidChange(at: newWallTime, calendar: utc)
+        check(clockTimer.now == newWallTime && clockTimer.state.phase == .work &&
+              clockTimer.state.paused && !clockTimer.isTickerRunning &&
+              clockTimer.history.calendarDay == utc.startOfDay(for: newWallTime),
+              "large clock jump across a day pauses active gentle work and updates the calendar")
+        let persisted = try store.load()
+        check(persisted.paused && persisted.checkpoint == newWallTime && persisted.records.isEmpty &&
+              persisted.elapsedWorkSeconds(at: newWallTime) == elapsedAtCheckpoint && !persisted.reachedTarget,
+              "forward/backward clock jump never earns focus time or a completed round")
+    }
+    // Synchronized progress is a late callback, not a wall-clock discontinuity.
+    var sample: TBTimer.ClockSample = (Date(timeIntervalSince1970: 1_799_971_199), 0)
+    let fixed = TBTimer(store: FocusStore(url: scratch.appendingPathComponent("fixed-clock/sessions.json")),
+                        clock: { sample })
+    fixed.workIntervalLength = 25
+    fixed.startWork(timingMode: .fixed)
+    let originalDeadline = fixed.state.deadline!
+    let jumped = originalDeadline.addingTimeInterval(172_800)
+    sample.uptime += jumped.timeIntervalSince(sample.wall)
+    sample.wall = jumped
+    fixed.systemClockDidChange(at: jumped, calendar: utc)
+    check(fixed.now == jumped && fixed.state.phase == .workFinished &&
+          fixed.state.records.first?.endedAt == originalDeadline,
+          "fixed timer receives the exact injected clock and caps completion at its existing deadline")
+
+    let midnight = utc.startOfDay(for: sample.wall).addingTimeInterval(86400)
+    func advance(_ seconds: Double, offset: Double = 0) {
+        sample.wall.addTimeInterval(seconds + offset)
+        sample.uptime += seconds
+    }
+    func makeTimer() -> TBTimer {
+        TBTimer(store: FocusStore(url: scratch.appendingPathComponent("dual-\(UUID()).json")), clock: { sample })
+    }
+    for jump in [-300.0, 300.0, -2.0, 2.0] {
+        let timer = makeTimer()
+        let id = UUID()
+        let minutes = jump < 0 ? 120 : 1
+        check(timer.startAssistantFocus(id: id, minutes: minutes, label: "QA") == .started, "start synthetic G03")
+        advance(0, offset: jump)
+        timer.systemClockDidChange()
+        let status = timer.assistantFocusStatus(id: id)
+        check(status.0 == .paused && status.1 == minutes * 60 && timer.state.records.isEmpty &&
+              timer.timeLeft == (minutes == 120 ? "120:00" : "01:00"), "G03 freezes both directions")
+        check(!timer.isTickerRunning && timer.pausedForClock && timer.phaseLabel.contains("系统时间变化"),
+              "clock freeze is visible and requires human resume")
+        advance(400)
+        timer.systemClockDidChange()
+        check(timer.state.paused && timer.state.remaining == Double(minutes * 60), "no auto resume")
+        timer.togglePause()
+        advance(17)
+        timer.stop()
+        check(timer.state.records.count == 1 && timer.state.records[0].seconds == 17 &&
+              timer.assistantFocusStatus(id: id).0 == .endedWithoutCompletion && !timer.pausedForClock,
+              "early stop excludes untrusted and paused time")
+    }
+    let cancelClock = makeTimer()
+    cancelClock.startWork()
+    advance(1, offset: 300)
+    check(!cancelClock.freezeForCancel() && cancelClock.pausedForClock && cancelClock.state.paused,
+          "a new anomaly cannot open a cancel dialog whose dismissal would resume")
+    check(cancelClock.freezeForCancel(), "a second explicit cancel still works while paused")
+    cancelClock.cancel()
+    sample.wall = midnight.addingTimeInterval(-4)
+    let delayed = makeTimer()
+    delayed.startWork()
+    advance(6, offset: 0.75)
+    delayed.systemClockDidChange(calendar: utc)
+    check(delayed.history.calendarDay == midnight && !delayed.state.paused && delayed.timeLeft == "24:54",
+          "midnight and a small correction use monotonic elapsed time")
+    var tokyo = utc
+    tokyo.timeZone = TimeZone(identifier: "Asia/Tokyo")!
+    delayed.refreshCalendarIfNeeded(calendar: tokyo)
+    check(!delayed.state.paused && delayed.history.calendarTimeZone == tokyo.timeZone,
+          "a zone change updates the calendar, not the countdown")
+    advance(3594, offset: -1.25)
+    delayed.systemClockDidChange()
+    delayed.systemClockDidChange()
+    check(delayed.state.records.count == 1 && delayed.state.records[0].seconds == 1500 &&
+          delayed.state.records[0].completed, "one hour late still credits only 25 minutes once")
+    delayed.startRest()
+    advance(0, offset: 300)
+    delayed.systemClockDidChange()
+    check(delayed.state.phase == .rest && delayed.state.paused && delayed.state.records.count == 1,
+          "a rest jump cannot finish rest or create work")
+
+    let crashStore = FocusStore(url: scratch.appendingPathComponent("clock-crash.json"))
+    let active = TBTimer(store: crashStore, clock: { sample })
+    active.startWork()
+    advance(7)
+    active.systemClockDidChange()
+    let checkpoint = active.state.checkpoint
+    advance(0, offset: 3000)
+    check(active.addTodo("QA") == nil && active.state.checkpoint == checkpoint,
+          "an unrelated transaction cannot advance a running checkpoint with an unverified wall time")
+    let restored = TBTimer(store: crashStore, clock: { sample })
+    check(restored.state.paused && restored.state.remaining == 1493 && restored.state.records.isEmpty &&
+          restored.state.elapsedWorkSeconds(at: sample.wall) == 7, "restart recovers the trusted checkpoint only")
+    active.togglePause()
+    check(active.pausedForClock && active.state.remaining == 1493, "first button event cannot implicitly resume")
+    active.togglePause()
+    advance(3)
+    active.pauseForLifecycle()
+    advance(0, offset: 86400)
+    active.refreshCalendarIfNeeded()
+    check(active.state.paused && active.state.remaining == 1490 && !active.isTickerRunning, "sleep excludes offline time")
+    active.togglePause()
+    advance(2)
+    active.stop()
+    check(active.state.records.first?.seconds == 12 && active.state.records.first?.segments.count == 3,
+          "resume starts a fresh segment; sleep and jump gaps are not credited")
+
+    let gentle = makeTimer()
+    gentle.startWork(timingMode: .gentle)
+    advance(1505)
+    gentle.systemClockDidChange()
+    check(gentle.state.reachedTarget && !gentle.state.paused && gentle.timeLeft == "+00:05", "gentle overtime continues")
+    advance(0, offset: -86400)
+    gentle.systemClockDidChange()
+    check(gentle.state.paused && gentle.timeLeft == "+00:05", "gentle jump preserves earned overtime")
+    gentle.togglePause()
+    advance(3)
+    gentle.finishGentleWork()
+    check(gentle.state.records.first?.seconds == 1508, "gentle overtime completes only on explicit finish")
+}
+
 // MARK: - Phase 4.2 Path B Local UX & TBTimer Bridge Tests
 
 do {
@@ -1802,8 +1949,9 @@ do {
     gSeed.startWork(name: "柔性桥梁测试", seconds: 1500, tags: ["数学"], timingMode: .gentle, at: gStart)
     gSeed.tick(at: gStart.addingTimeInterval(1500))
     check(gSeed.reachedTarget && gSeed.phase == .work && gSeed.deadline == nil, "pre-condition: gentle overtime active")
-    try p42Store.save(gSeed)
-    let gTimer = TBTimer(store: p42Store)
+    let gStore = FocusStore(url: scratch.appendingPathComponent("phase4-2-gentle/sessions.json"))
+    try gStore.save(gSeed)
+    let gTimer = TBTimer(store: gStore)
     // Loaded running session recovers to paused at checkpoint while preserving reachedTarget
     check(gTimer.state.timingMode == .gentle && gTimer.state.reachedTarget && gTimer.state.paused,
           "TBTimer reload preserves gentle reachedTarget paused cleanly at checkpoint")
@@ -1877,8 +2025,8 @@ do {
         seededWithArchive.todos[idx].isArchivedBySync = true
         seededWithArchive.todos[idx].archivedBySyncAt = todayDate
     }
-    try p42Store.save(seededWithArchive)
-    let archTimer = TBTimer(store: p42Store)
+    try gStore.save(seededWithArchive)
+    let archTimer = TBTimer(store: gStore)
     check(archTimer.history.reviewStats(period: .day, date: todayDate, calendar: cal).completedTodosCount >= 1,
           "reviewStats keeps archived completed todos in today's completedTodosCount")
 
@@ -1938,13 +2086,15 @@ do {
     check(!offCoord.config.bridgeEnabled && !offCoord.config.exportRecentSessions && syncContentsInitial.isEmpty,
           "fresh BridgeCoordinator defaults to disabled and writes zero files")
 
-    // 2. Corrupt bridge-state.json fails closed without clearing FocusState ledger
-    var seedLedgerState = p43Timer.state
+    // 2. Corrupt bridge-state.json fails closed without clearing its own FocusState
+    // ledger. Use a separate fixture rather than making the later test's writer stale.
+    let ledgerStore = FocusStore(url: p43AppSupport.appendingPathComponent("corrupt-fixture/sessions.json"))
+    var seedLedgerState = FocusState()
     seedLedgerState.appliedRequestLedger["muse|keep-ledger"] = AppliedRequestRecord(
         localPayloadSHA256: "abc", status: .applied, appliedAt: now, requestCreatedAt: now, targetID: nil
     )
-    try p43Store.save(seedLedgerState)
-    let ledgerTimer = TBTimer(store: p43Store)
+    try ledgerStore.save(seedLedgerState)
+    let ledgerTimer = TBTimer(store: ledgerStore)
     let corruptMetaURL = scratch.appendingPathComponent("corrupt-bridge-state.json")
     try Data("{bad-meta".utf8).write(to: corruptMetaURL)
     let corruptCoord = BridgeCoordinator(timer: ledgerTimer, metadataURL: corruptMetaURL, testDirectoryOverrideURL: p43SyncDir)
@@ -2719,7 +2869,8 @@ do {
     try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: false,
                                             attributes: [.posixPermissions: 0o700])
     let focusStore = FocusStore(url: scratch.appendingPathComponent("chatgpt-live/sessions.json"))
-    let localTimer = TBTimer(store: focusStore)
+    var focusClock: TBTimer.ClockSample = (base, 0)
+    let localTimer = TBTimer(store: focusStore, clock: { focusClock })
     localTimer.addTodo("Synthetic current task", tags: ["Private local tag"])
     let todo = localTimer.state.todos.first!
     localTimer.selectCurrentTodo(todo.id)
@@ -2744,6 +2895,7 @@ do {
         )
         return try ChatGPTFocusWire.pack(request, for: .request, key: key)
     }
+    var lastResponse = Data()
     func deliver(_ id: UUID, _ request: Data, at when: Date = base) throws -> ChatGPTFocusWire.Receipt? {
         let stem = id.uuidString.lowercased()
         let receiptName = "receipt-\(stem).json"
@@ -2751,11 +2903,34 @@ do {
         bridge.poll(at: when)
         guard let result = folder.read(receiptName) else { return nil }
         folder.remove(receiptName)
+        lastResponse = result
         guard let body = ChatGPTFocusWire.unpack(result, for: .response, key: key) else {
             fatalError("focus receipt must authenticate")
         }
         return try JSONDecoder().decode(ChatGPTFocusWire.Receipt.self, from: body)
     }
+
+    // Simulate a second native instance committing through a separate store object.
+    let nativePeer = TBTimer(store: FocusStore(url: focusStore.url))
+    nativePeer.addTodo("Synthetic native edit")
+    let peerTodo = nativePeer.state.todos.last!
+    let nativeBytes = try Data(contentsOf: focusStore.url)
+    let conflictedID = UUID()
+    let conflictedStart = try packet(conflictedID, "start_focus", minutes: 1, label: "Stale synthetic start")
+    let refusedStart = try deliver(conflictedID, conflictedStart)
+    let afterRefusal = try Data(contentsOf: focusStore.url)
+    check(refusedStart?.status == .storageUnavailable && afterRefusal == nativeBytes &&
+          localTimer.state.phase == .idle && !localTimer.hasUnsavedChanges &&
+          localTimer.storageRetryTitle == "重新读取",
+          "stale signed start cannot overwrite the native edit or create a dirty countdown")
+    localTimer.retryStorage()
+    check(localTimer.storageError == nil && localTimer.state.todos.contains(where: { $0.id == peerTodo.id }),
+          "clean conflict reloads the current native snapshot")
+    let repeatedRefusal = try deliver(conflictedID, conflictedStart)
+    let afterRefusedRetry = try Data(contentsOf: focusStore.url)
+    check(repeatedRefusal?.status == .storageUnavailable && afterRefusedRetry == nativeBytes &&
+          localTimer.state.phase == .idle,
+          "same signed request ID returns its original refusal, without starting or rewriting")
 
     let id = UUID()
     let start = try packet(id, "start_focus", minutes: 1, label: todo.title)
@@ -2764,8 +2939,16 @@ do {
     check(started?.status == .started && started?.remaining_seconds == 60 &&
           onDisk.phase == .work && onDisk.activeAssistantFocusID == id &&
           onDisk.activeTodoID == nil && onDisk.currentTodoID == todo.id &&
+          onDisk.todos.contains(where: { $0.id == peerTodo.id }) &&
           onDisk.planned == 60 && onDisk.activeTags.isEmpty && onDisk.timingMode == .fixed,
-          "started means atomically persisted real timing without attaching or modifying a task")
+          "fresh signed start uses the current native snapshot without attaching or modifying tasks")
+
+    let activeBytes = try Data(contentsOf: focusStore.url)
+    nativePeer.pauseForLifecycle()
+    let afterStaleIdlePause = try Data(contentsOf: focusStore.url)
+    check(nativePeer.state.phase == .idle && nativePeer.storageError == nil &&
+          activeBytes == afterStaleIdlePause,
+          "stale idle instance lifecycle pause neither writes over signed start nor invents a storage error")
 
     let replay = try deliver(id, start)
     check(replay?.status == .started && localTimer.state.activeAssistantFocusID == id &&
@@ -2796,6 +2979,43 @@ do {
     check(absent?.status == .outcomeUnavailable && localTimer.state.records.isEmpty &&
           localTimer.state.todos.first?.isCompleted == false,
           "cancel leaves no progress or completion to invent")
+
+    // Query arrives before the clock-change notification. Use the existing private
+    // pairing and real signed response, keeping the lease clock independent.
+    let longID = UUID()
+    let longStart = try deliver(longID, packet(longID, "start_focus", minutes: 120, label: "QA max"))
+    check(longStart?.remaining_seconds == 7200, "maximum duration fits the signed wire")
+    focusClock.wall.addTimeInterval(-300)
+    let queryID = UUID()
+    let statusPacket = try packet(queryID, "focus_status", round: longID)
+    let frozen = try deliver(queryID, statusPacket)
+    check(frozen?.status == .paused && frozen?.remaining_seconds == 7200 &&
+          localTimer.timeLeft == "120:00" && localTimer.state.records.isEmpty, "signed query detects rollback first")
+    let frozenReplay = try deliver(queryID, statusPacket)
+    check(frozenReplay?.status == .paused && frozenReplay?.remaining_seconds == 7200,
+          "replay returns the same frozen receipt")
+    let freshID = UUID()
+    let frozenAgain = try deliver(freshID, packet(freshID, "focus_status", round: longID))
+    check(frozenAgain?.status == .paused && frozenAgain?.remaining_seconds == 7200 &&
+          !localTimer.isTickerRunning, "new status requests never resume")
+    let parser = Process()
+    parser.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+    parser.arguments = ["-B", "Tests/MCPReview/check_clock_receipt.py",
+                        freshID.uuidString.lowercased(), longID.uuidString.lowercased()]
+    let input = Pipe()
+    parser.standardInput = input
+    try parser.run()
+    input.fileHandleForWriting.write(try JSONEncoder().encode([pair.key, lastResponse]))
+    input.fileHandleForWriting.closeFile()
+    parser.waitUntilExit()
+    check(parser.terminationStatus == 0, "Python validates Swift response, rejects tampering and overflow")
+    localTimer.togglePause()
+    focusClock.uptime += 7200
+    focusClock.wall.addTimeInterval(7200)
+    localTimer.systemClockDidChange()
+    check(localTimer.assistantFocusStatus(id: longID).0 == .completed && localTimer.state.records.count == 1 &&
+          localTimer.state.records.first?.seconds == 7200, "maximum countdown completes once after explicit resume")
+    localTimer.stop()
 
     let delayed = UUID()
     let expired = try deliver(delayed, packet(delayed, "start_focus", minutes: 1, label: "Expired",
@@ -2854,6 +3074,227 @@ do {
           "deleted progress history does not become a claim the countdown failed")
 }
 
+// A running native instance may have a completion that another instance has not seen.
+// Preserve the completion separately; never save its stale history over the primary.
+do {
+    let recoveryDirectory = scratch.appendingPathComponent("native-writer-conflict", isDirectory: true)
+    let url = recoveryDirectory.appendingPathComponent("sessions.json")
+    var elapsed: TimeInterval = 0
+    let active = TBTimer(store: FocusStore(url: url), clock: { (now.addingTimeInterval(elapsed), elapsed) })
+    active.startWork()
+    guard let deadline = active.state.deadline else { fatalError("synthetic native timer did not start") }
+    let peer = TBTimer(store: FocusStore(url: url))
+    peer.addTodo("Synthetic newer native task")
+    let newerTask = peer.state.todos.last!.id
+    let newerBytes = try Data(contentsOf: url)
+
+    elapsed = deadline.timeIntervalSince(now)
+    active.systemClockDidChange(at: deadline)
+    guard let pending = active.state.records.first else { fatalError("synthetic completion was not retained") }
+    let bytesAfterConflict = try Data(contentsOf: url)
+    check(pending.completed && active.state.phase == .workFinished && active.hasUnsavedChanges &&
+          active.storageError != nil && bytesAfterConflict == newerBytes,
+          "dirty completion is retained in memory while the competing native snapshot stays byte-identical")
+
+    active.retryStorage()
+    let copies = try FileManager.default.contentsOfDirectory(at: recoveryDirectory,
+        includingPropertiesForKeys: nil).filter { $0.lastPathComponent.hasPrefix("storage-recovery-") }
+    guard copies.count == 1, let recoveryCopy = copies.first else {
+        fatalError("dirty completion must be saved to one separate recovery directory")
+    }
+    let directoryMode = try FileManager.default.attributesOfItem(atPath: recoveryCopy.path)[.posixPermissions] as? NSNumber
+    let recoveryData = try Data(contentsOf: recoveryCopy.appendingPathComponent("sessions.json"))
+    let recoveredState = try JSONDecoder().decode(FocusState.self, from: recoveryData)
+    let bytesAfterBackup = try Data(contentsOf: url)
+    check(directoryMode?.intValue == 0o700 && recoveredState.records.map(\.id) == [pending.id] &&
+          recoveredState.records.first?.completed == true && bytesAfterBackup == newerBytes,
+          "dirty retry saves the completion in a private recovery snapshot without overwriting newer data")
+
+    active.retryStorage()
+    let bytesAfterReload = try Data(contentsOf: url)
+    check(active.storageError == nil && !active.hasUnsavedChanges &&
+          active.state.todos.contains(where: { $0.id == newerTask }) &&
+          !active.state.records.contains(where: { $0.id == pending.id }) &&
+          FileManager.default.fileExists(atPath: recoveryCopy.path) && bytesAfterReload == newerBytes,
+          "explicit reload adopts newer primary state only after the local completion is recoverable")
+}
+
+// Regular task forms must preserve their input on a rejected write, without
+// prematurely publishing it to the model or mistaking a reload for a resubmission.
+do {
+    typealias ApplyForm = (TBTimer, UUID, UUID, String) -> String?
+    typealias IsCommitted = (FocusState, UUID, UUID, String) -> Bool
+    let cases: [(String, ApplyForm, IsCommitted)] = [
+        ("add-todo", { $0.addTodo($3, projectID: $2) }, { state, _, projectID, name in
+            state.todos.contains { $0.title == name && $0.projectID == projectID }
+        }),
+        ("rename-todo", { $0.renameTodo(id: $1, title: $3) }, { state, todoID, _, name in
+            state.todos.contains { $0.id == todoID && $0.title == name }
+        }),
+        ("add-project", { timer, _, _, name in timer.addProject(name: name) }, { state, _, _, name in
+            state.projects.contains { $0.name == name }
+        }),
+        ("update-project", { $0.updateProject(id: $2, name: $3) }, { state, _, projectID, name in
+            state.projects.contains { $0.id == projectID && $0.name == name }
+        })
+    ]
+
+    for (name, submit, isCommitted) in cases {
+        let url = scratch.appendingPathComponent("atomic-form-\(name)/sessions.json")
+        let store = FocusStore(url: url)
+        let stale = TBTimer(store: store)
+        guard stale.addProject(name: "Original synthetic project") == nil, let project = stale.state.projects.first,
+              stale.addTodo("Original synthetic todo", projectID: project.id) == nil, let todo = stale.state.todos.first else {
+            fatalError("failed to seed synthetic regular form: \(name)")
+        }
+        stale.selectCurrentTodo(todo.id)
+        let displayedName = stale.eventName
+        let original = stale.state
+
+        let peer = TBTimer(store: FocusStore(url: url))
+        guard peer.renameTodo(id: todo.id, title: "Canonical synthetic todo") == nil,
+              peer.updateProject(id: project.id, name: "Canonical synthetic project") == nil else {
+            fatalError("failed to advance synthetic regular form: \(name)")
+        }
+        let canonical = try store.load()
+        let canonicalBytes = try Data(contentsOf: url)
+        let rejectedDraft = "Rejected \(name)"
+        let rejection = submit(stale, todo.id, project.id, rejectedDraft)
+        let bytesAfterRejection = try Data(contentsOf: url)
+        check(rejection != nil && stale.storageError != nil && !stale.hasUnsavedChanges &&
+              stale.storageRetryTitle == "重新读取" && bytesAfterRejection == canonicalBytes &&
+              stale.state.todos == original.todos && stale.state.projects == original.projects &&
+              stale.eventName == displayedName && !isCommitted(stale.state, todo.id, project.id, rejectedDraft),
+              "\(name) storage conflict preserves the canonical file and does not publish draft")
+
+        stale.retryStorage()
+        let bytesAfterReload = try Data(contentsOf: url)
+        check(stale.storageError == nil && stale.state.todos == canonical.todos &&
+              stale.state.projects == canonical.projects && bytesAfterReload == canonicalBytes &&
+              !isCommitted(stale.state, todo.id, project.id, rejectedDraft),
+              "\(name) explicit read adopts peer edits and never applies rejected draft")
+
+        let newDraft = "Explicit new \(name)"
+        let success = submit(stale, todo.id, project.id, newDraft)
+        let disk = try store.load()
+        check(success == nil && stale.storageError == nil && stale.state.todos == disk.todos &&
+              stale.state.projects == disk.projects && isCommitted(disk, todo.id, project.id, newDraft) &&
+              !isCommitted(disk, todo.id, project.id, rejectedDraft),
+              "\(name) only explicit post-read resubmission reaches memory and disk")
+    }
+}
+
+// Consent settings are written to a synthetic file. A directory occupying its exact
+// destination makes the atomic write fail deterministically without relying on privileges.
+do {
+    let fm = FileManager.default
+
+    func bridgeFixture(_ name: String) throws -> (BridgeCoordinator, URL, URL) {
+        let root = scratch.appendingPathComponent("consent-" + name, isDirectory: true)
+        let sync = root.appendingPathComponent("synthetic-sync", isDirectory: true)
+        try fm.createDirectory(at: sync, withIntermediateDirectories: true)
+        let store = FocusStore(url: root.appendingPathComponent("synthetic-focus.json"))
+        let metadata = root.appendingPathComponent("bridge-state.json")
+        return (BridgeCoordinator(timer: TBTimer(store: store), metadataURL: metadata,
+                                  testDirectoryOverrideURL: sync),
+                metadata, sync.appendingPathComponent("exports", isDirectory: true))
+    }
+
+    func blockMetadataWrite(_ url: URL) throws -> URL {
+        let backup = url.appendingPathExtension("fixture")
+        if fm.fileExists(atPath: url.path) { try fm.moveItem(at: url, to: backup) }
+        try fm.createDirectory(at: url, withIntermediateDirectories: false)
+        return backup
+    }
+
+    func restoreMetadata(_ url: URL, from backup: URL) throws {
+        try fm.removeItem(at: url)
+        if fm.fileExists(atPath: backup.path) { try fm.moveItem(at: backup, to: url) }
+    }
+
+    let (start, startMeta, startExports) = try bridgeFixture("initial")
+    let startBackup = try blockMetadataWrite(startMeta)
+    start.setBridgeEnabled(true, acknowledgeDisclosure: true)
+    start.refreshExportsIfEnabled()
+    check(!start.config.bridgeEnabled && !start.config.privacyDisclosureAcknowledged &&
+          !fm.fileExists(atPath: startExports.path),
+          "failed initial enable neither records consent nor exports")
+    try restoreMetadata(startMeta, from: startBackup)
+    start.setBridgeEnabled(true)
+    check(!start.config.bridgeEnabled, "retry still requires acknowledgment after failed write")
+    start.setBridgeEnabled(true, acknowledgeDisclosure: true)
+    check(start.config.bridgeEnabled && fm.fileExists(atPath: startExports.path),
+          "durably saved initial consent permits publishing")
+
+    let (expand, expandMeta, expandExports) = try bridgeFixture("expansion")
+    expand.setBridgeEnabled(true, acknowledgeDisclosure: true)
+    let expandBackup = try blockMetadataWrite(expandMeta)
+    expand.setAuthorizedScopes(["daily_study_plan", "unpersisted_scope"])
+    expand.setExportRecentSessions(true)
+    expand.refreshExportsIfEnabled()
+    expand.scanInboxIfEnabled()
+    check(expand.config.bridgeEnabled && expand.config.authorizedScopes == ["daily_study_plan"] &&
+          !expand.config.exportRecentSessions &&
+          !fm.fileExists(atPath: expandExports.appendingPathComponent("recent_sessions.json").path),
+          "failed expansion retains last persisted scope and recent-session permissions during automatic refresh")
+    try restoreMetadata(expandMeta, from: expandBackup)
+    expand.setAuthorizedScopes(["daily_study_plan", "permitted_scope"])
+    expand.setExportRecentSessions(true)
+    let recentFile = expandExports.appendingPathComponent("recent_sessions.json")
+    check(expand.config.authorizedScopes == ["daily_study_plan", "permitted_scope"] &&
+          expand.config.exportRecentSessions && fm.fileExists(atPath: recentFile.path),
+          "successfully persisted expansion makes new authorization effective")
+
+    let narrowBackup = try blockMetadataWrite(expandMeta)
+    let oldSummaryURL = expandExports.appendingPathComponent("summary.json")
+    let oldSummary = try Data(contentsOf: oldSummaryURL)
+    let oldRecent = try Data(contentsOf: recentFile)
+    let previousScan = expand.config.lastScannedAt
+    expand.setAuthorizedScopes(["daily_study_plan", "unpersisted_replacement"])
+    expand.setExportRecentSessions(false)
+    expand.refreshExports(now: Date().addingTimeInterval(60))
+    expand.scanInbox(now: Date().addingTimeInterval(60))
+    let afterSummary = try Data(contentsOf: oldSummaryURL)
+    let afterRecent = try Data(contentsOf: recentFile)
+    check(!expand.config.bridgeEnabled && !expand.config.exportRecentSessions &&
+          expand.config.authorizedScopes == ["daily_study_plan"] &&
+          expand.pendingProposals.isEmpty && expand.config.lastScannedAt == previousScan &&
+          afterSummary == oldSummary && afterRecent == oldRecent,
+          "failed mixed restriction never adopts new scopes and pauses export and inbox without changing existing snapshots")
+    check(expand.bridgeError?.contains("重启后可能恢复旧授权") == true &&
+          expand.bridgeError?.contains("旧快照仍可能残留") == true,
+          "failed restriction reports restart risk and residual snapshots")
+    expand.setBridgeEnabled(true)
+    check(!expand.config.bridgeEnabled && expand.bridgeError?.contains("重启后可能恢复旧授权") == true,
+          "failed resume cannot overwrite prior restriction failure warning")
+    try restoreMetadata(expandMeta, from: narrowBackup)
+    let prior = try JSONDecoder().decode(BridgeTransportConfig.self, from: Data(contentsOf: expandMeta))
+    check(prior.bridgeEnabled && prior.exportRecentSessions && prior.authorizedScopes.contains("permitted_scope"),
+          "failed writes left prior durable consent unchanged")
+    let stopped = expand.stopAndClearLocalExports()
+    let durableStop = try JSONDecoder().decode(BridgeTransportConfig.self, from: Data(contentsOf: expandMeta))
+    check(stopped.isFullyClean && !durableStop.bridgeEnabled && !durableStop.exportRecentSessions &&
+          durableStop.authorizedScopes == ["daily_study_plan"] &&
+          expand.bridgeError?.contains("重启后可能恢复旧授权") != true,
+          "retry persists the narrowed permissions and clears only owned local files and stale warning")
+
+    let (pause, pauseMeta, pauseExports) = try bridgeFixture("manual-pause")
+    pause.setBridgeEnabled(true, acknowledgeDisclosure: true)
+    let pauseBackup = try blockMetadataWrite(pauseMeta)
+    let lastExport = pause.config.lastExportedAt
+    pause.setBridgeEnabled(false)
+    pause.refreshExportsIfEnabled()
+    check(!pause.config.bridgeEnabled && pause.config.lastExportedAt == lastExport &&
+          fm.fileExists(atPath: pauseExports.appendingPathComponent("summary.json").path) &&
+          pause.bridgeError?.contains("重启后可能恢复旧授权") == true,
+          "failed manual pause stops current process publishing but reports the remaining old files and restart risk")
+    try restoreMetadata(pauseMeta, from: pauseBackup)
+    pause.setBridgeEnabled(false)
+    let durablePause = try JSONDecoder().decode(BridgeTransportConfig.self, from: Data(contentsOf: pauseMeta))
+    check(!durablePause.bridgeEnabled && pause.bridgeError?.contains("重启后可能恢复旧授权") != true,
+          "successful pause retry prevents old publishing from returning after restart")
+}
+
 print("PASS: \(checks) total TBTimer bridge checks including opt-in ChatGPT focus")
 
 do {
@@ -2906,3 +3347,65 @@ do {
     check(local.state.phase == .restFinished && reminders == 1, "automatic break never auto-starts another round")
 }
 print("PASS: \(checks) total TBTimer bridge checks including automatic rest")
+
+// Reconcile the integer labels in cached history without rounding the raw chart.
+do {
+    let start = Date(timeIntervalSinceReferenceDate: 0)
+    var utc = Calendar(identifier: .gregorian)
+    utc.timeZone = TimeZone(secondsFromGMT: 0)!
+    let history = FocusHistory()
+    history.records = [FocusRecordSource.liveTimer, .manualLocal].map { source in
+        let end = start.addingTimeInterval(0.5)
+        return FocusRecord(id: UUID(), name: "QA", startedAt: start, endedAt: end, plannedSeconds: nil,
+                           completed: false, segments: [.init(start: start, end: end)],
+                           tags: [source == .liveTimer ? "B" : "A"], source: source)
+    }
+    let summary = history.summary(period: .day, date: start, calendar: utc)
+    let stats = history.reviewStats(period: .day, date: start, calendar: utc)
+    let today = history.todayTotals(at: start, calendar: utc)
+    check(stats.liveSeconds == 0 && stats.backfillSeconds == 1 && today.seconds == 1 && today.count == 0,
+          "local sources and today count use a common second without inventing completed rounds")
+    check(summary.categories.map(\.seconds) == [0.5, 0.5] &&
+          summary.categories.map(\.reportedSeconds) == [1, 0] && history.summaryBuildCount == 1,
+          "review reuses the cached total; chart geometry remains unrounded")
+    history.records.removeFirst()
+    check(history.todayTotals(at: start, calendar: utc).seconds == 1 &&
+          history.summary(period: .day, date: start, calendar: utc).seconds == 0.5,
+          "half-up labels survive a cache invalidation without discarding raw precision")
+}
+print("PASS: \(checks) total TBTimer bridge checks including W2 reporting")
+
+// Exercise the same monotonic validation for the new UI controls and open-ended timing.
+do {
+    let t = Date(timeIntervalSinceReferenceDate: 100000)
+    var sample = (wall: t, uptime: 100.0)
+    let store = FocusStore(url: scratch.appendingPathComponent("active-controls/qa.json"))
+    let local = TBTimer(store: store, clock: { sample })
+    let preset = local.workIntervalLength
+    local.startWork()
+    let old = local.state.planned
+    let delta = old <= 10500 ? 5 : -5
+    sample = (t.addingTimeInterval(10), 110)
+    local.adjustWork(byMinutes: delta)
+    let persisted = try store.load()
+    check(persisted.planned == old + Double(delta * 60) && local.workIntervalLength == preset,
+          "active changes persist without changing the default")
+    sample = (t.addingTimeInterval(-290), 111)
+    local.adjustWork(byMinutes: -delta)
+    check(local.pausedForClock && local.state.paused && local.state.planned == persisted.planned &&
+          local.state.elapsedWorkSeconds(at: sample.wall) == 10,
+          "time adjustment cannot bypass a rollback freeze")
+    local.cancel()
+    sample = (t, 200)
+    local.startWork(timingMode: .countUp)
+    sample = (t.addingTimeInterval(12), 212)
+    local.systemClockDidChange()
+    sample = (t.addingTimeInterval(3612), 213)
+    local.endWork()
+    check(local.pausedForClock && local.state.paused && local.state.records.isEmpty,
+          "a count-up finish cannot save a wall clock jump")
+    local.endWork()
+    check(local.state.records.first?.seconds == 12 && local.state.records.first?.plannedSeconds == nil,
+          "confirming after a jump only saves validated count-up seconds")
+}
+print("PASS: \(checks) total TBTimer bridge checks including clock-safe controls")

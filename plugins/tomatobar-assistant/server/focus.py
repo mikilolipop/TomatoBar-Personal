@@ -19,12 +19,24 @@ import uuid
 DIRECTORY_NAME = "TomatoBar-ChatGPT-Focus"
 MAX_FILE = 4096
 START_WAIT_SECONDS = 10
+LABEL_MAX_BYTES = 240
+NOTE_MAX_BYTES = 800
 ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z")
 STATUSES = {
     "started", "running", "paused", "completed", "busy", "invalid", "recorded",
     "storage_unavailable", "ended_without_completion", "unknown_round",
     "not_completed", "already_recorded", "expired", "capacity_reached", "outcome_unavailable",
 }
+
+
+def text_schema(byte_limit):
+    # JSON Schema maxLength counts characters; describe the actual byte limit.
+    return {
+        "type": "string", "minLength": 1, "maxLength": byte_limit,
+        "description": f"Non-empty after trimming; maximum {byte_limit} UTF-8 bytes, not characters."
+    }
+
+
 OPERATIONS = {
     "start_focus": {
         "description": (
@@ -35,7 +47,7 @@ OPERATIONS = {
         "required": ["minutes"],
         "properties": {
             "minutes": {"type": "integer", "minimum": 1, "maximum": 120},
-            "label": {"type": "string", "minLength": 1, "maxLength": 240}
+            "label": text_schema(LABEL_MAX_BYTES)
         },
     },
     "focus_status": {
@@ -54,7 +66,7 @@ OPERATIONS = {
         "required": ["round_id", "note"],
         "properties": {
             "round_id": {"type": "string", "pattern": ID.pattern.replace(r"\Z", "$")},
-            "note": {"type": "string", "minLength": 1, "maxLength": 800}
+            "note": text_schema(NOTE_MAX_BYTES)
         },
     },
 }
@@ -88,13 +100,13 @@ def fields_for(name, args):
         minutes = args["minutes"]
         if type(minutes) is not int or not 1 <= minutes <= 120:
             raise ValueError("invalid minutes")
-        return {"minutes": minutes, "label": clean_text(args.get("label", "助手专注"), 240)}
+        return {"minutes": minutes, "label": clean_text(args.get("label", "助手专注"), LABEL_MAX_BYTES)}
     round_id = args["round_id"]
     if not isinstance(round_id, str) or not ID.fullmatch(round_id):
         raise ValueError("invalid round ID")
     fields = {"round_id": round_id}
     if name == "record_progress":
-        fields["note"] = clean_text(args["note"], 800)
+        fields["note"] = clean_text(args["note"], NOTE_MAX_BYTES)
     return fields
 
 

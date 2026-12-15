@@ -520,7 +520,7 @@ struct BridgeSettingsSection: View {
             Text("Muse 受控目录桥接（可选 · 默认关闭）")
                 .font(.system(size: 14, weight: .semibold))
 
-            Text("TomatoBar 仅使用您选定的同步目录；Meta Muse 持有的完全磁盘访问权限（FDA）是独立的系统级宽授权。关闭或清理本地导出可停止后续披露并删除本地文件，但无法收回此前已被 Muse 读入云端的数据。")
+            Text("TomatoBar 仅使用您选定的同步目录；Meta Muse 持有的完全磁盘访问权限（FDA）是独立的系统级宽授权。停用只停止本版后续发布，清理仅删除当前目录的应用导出。请先退出所有旧版并核查旧目录残留；无法收回已被 Muse 读入云端的数据。")
                 .font(.caption)
                 .foregroundColor(Garden.muted)
 

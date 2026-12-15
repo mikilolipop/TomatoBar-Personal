@@ -225,7 +225,7 @@ struct PlanRow: View {
                         Text(todo.title).font(.system(size: 16, weight: .semibold)).strikethrough(todo.isCompleted).lineLimit(1)
                         if !todo.plan.note.isEmpty { Image(systemName: "note.text").font(.caption).help(todo.plan.note) }
                         Spacer(minLength: 2)
-                        Text(focusDuration(seconds) + " / " + (todo.plan.goalMinutes.map { focusDuration(Double($0) * 60) } ?? "∞"))
+                        Text(focusDuration(seconds.rounded()) + " / " + (todo.plan.goalMinutes.map { focusDuration(Double($0) * 60) } ?? "∞"))
                             .font(.caption.monospacedDigit()).foregroundColor(Garden.red).fixedSize()
                     }
                     if !detail.isEmpty { Text(detail).font(.caption).foregroundColor(Garden.muted).lineLimit(1) }
@@ -307,7 +307,7 @@ struct PixelActivity: View {
     private func square(_ day: Date) -> some View {
         let seconds = activity.days[day, default: 0]
         let color = seconds > 0 ? Garden.redFill.opacity(min(1, 0.27 + seconds / 14400)) : Garden.heatmapEmpty
-        let title = day.formatted(.dateTime.year().month().day()) + " · " + focusDuration(seconds)
+        let title = day.formatted(.dateTime.year().month().day()) + " · " + focusDuration(seconds.rounded())
         return Button { pick(day) } label: {
             Rectangle().fill(day > today ? Color.clear : color)
                 .aspectRatio(1, contentMode: .fit)

@@ -1158,32 +1158,11 @@ enum BridgeContract {
         freshnessHint: String = "snapshot_only"
     ) -> BridgeSummaryExport {
         let dayKey = FocusRecord.dayKey(for: day, calendar: calendar)
-        var liveSeconds = 0
-        var confirmedBackfillSeconds = 0
-        var hasEstimatedEntries = false
-        var categoryBuckets: [String: (display: String, seconds: TimeInterval)] = [:]
         let otherProviderTaskIDs = Set(state.todos.filter { $0.source.isManualAssistantOnly }.map(\.id))
-
-        for record in state.records
-        where !record.excludeFromMuseExport && record.todoID.map({ !otherProviderTaskIDs.contains($0) }) != false {
-            let secs = record.seconds(on: day, calendar: calendar)
-            guard secs > 0 else { continue }
-            if record.source == .liveTimer {
-                liveSeconds += Int(secs.rounded())
-            } else {
-                confirmedBackfillSeconds += Int(secs.rounded())
-            }
-            if record.isEstimated {
-                hasEstimatedEntries = true
-            }
-            let catKey = FocusRecord.tagIdentity(record.category)
-            let existing = categoryBuckets[catKey] ?? (record.category, 0)
-            categoryBuckets[catKey] = (existing.display, existing.seconds + secs)
-        }
-
-        var byCategorySeconds: [String: Int] = [:]
-        for entry in categoryBuckets.values {
-            byCategorySeconds[entry.display] = Int(entry.seconds.rounded())
+        let totals = FocusTotals(records: state.records) { record in
+            guard !record.excludeFromMuseExport,
+                  record.todoID.map({ !otherProviderTaskIDs.contains($0) }) != false else { return 0 }
+            return record.seconds(on: day, calendar: calendar)
         }
 
         let authorizedTodos = state.todos.filter { isTodoAuthorizedForExport($0, authorizedScopes: authorizedScopes) }
@@ -1202,10 +1181,10 @@ enum BridgeContract {
             exported_at: formatISO8601UTC(exportedAt),
             freshness_hint: freshnessHint,
             day_key: dayKey,
-            live_seconds: liveSeconds,
-            confirmed_backfill_seconds: confirmedBackfillSeconds,
-            has_estimated_entries: hasEstimatedEntries,
-            by_category_seconds: byCategorySeconds,
+            live_seconds: totals.liveSeconds,
+            confirmed_backfill_seconds: totals.backfillSeconds,
+            has_estimated_entries: totals.hasEstimated,
+            by_category_seconds: Dictionary(uniqueKeysWithValues: totals.categories.map { ($0.name, $0.reportedSeconds) }),
             completed_tasks_count: completedAuthorizedCount,
             authorized_scope_tasks_count: authorizedTodos.count,
             shared_reflections_count: sharedReflectionsCount

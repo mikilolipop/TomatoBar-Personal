@@ -72,8 +72,11 @@ struct ShowcaseSeeder {
             "体验": "sparkles"
         ]
 
-        let targetPath = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "demo/sessions.json"
-        let url = URL(fileURLWithPath: targetPath)
+        guard CommandLine.arguments.count == 2 else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
+        // Explicit, new synthetic target. FocusStore refuses to replace existing files.
+        let url = URL(fileURLWithPath: CommandLine.arguments[1])
         let store = FocusStore(url: url)
         try store.save(state)
         print("Successfully generated showcase data at: \(url.path)")

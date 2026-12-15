@@ -37,6 +37,7 @@ struct MainWindowView: View {
     @State private var justCompletedTodo: FocusTodo?
     @AppStorage("mainArchivedSyncTodosCollapsed") private var isArchivedSyncTodosCollapsed = true
     @State private var newTodoTitle = ""
+    @State private var todoDraftError: String?
     @State private var editingTodoID: UUID?
     @State private var editingTodoTitle = ""
     @State private var showingCustomTagAlert = false
@@ -133,9 +134,10 @@ struct MainWindowView: View {
             }
             .sheet(isPresented: $showingNewProjectSheet) {
                 NewProjectSheet(suggestedTags: timer.state.knownTags.isEmpty ? Garden.suggestedCategories : timer.state.knownTags,
-                                onSave: { name, tags in
-                    timer.addProject(name: name, tags: tags)
+                                timer: timer, onSave: { name, tags in
+                    if let error = timer.addProject(name: name, tags: tags) { return error }
                     showingNewProjectSheet = false
+                    return nil
                 }, onCancel: {
                     showingNewProjectSheet = false
                 })
@@ -143,9 +145,10 @@ struct MainWindowView: View {
             .sheet(item: $editingProject) { project in
                 EditProjectSheet(project: project,
                                  suggestedTags: timer.state.knownTags.isEmpty ? Garden.suggestedCategories : timer.state.knownTags,
-                                 onSave: { name, tags in
-                    timer.updateProject(id: project.id, name: name, tags: tags)
+                                 timer: timer, onSave: { name, tags in
+                    if let error = timer.updateProject(id: project.id, name: name, tags: tags) { return error }
                     editingProject = nil
+                    return nil
                 }, onCancel: {
                     editingProject = nil
                 })
@@ -315,7 +318,7 @@ struct MainWindowView: View {
                 Spacer()
                 VStack(spacing: 5) {
                     Button(dateTitle) { date = Date() }.font(.caption).foregroundColor(Garden.muted).help("回到今天")
-                    Text(focusDuration(summary.seconds)).font(.system(size: 25, weight: .semibold, design: .rounded))
+                    Text(focusDuration(TimeInterval(summary.totals.reportedSeconds))).font(.system(size: 25, weight: .semibold, design: .rounded))
                 }
                 Spacer()
                 Button { step(1) } label: { Image(systemName: "chevron.right.circle.fill") }
@@ -537,7 +540,7 @@ struct MainWindowView: View {
             Text(period == .day ? (Calendar.current.isDateInToday(date) ? "今日专注" : "当日专注") : period == .week ? "本周专注" : "本月专注")
                 .font(.system(size: 12))
                 .foregroundColor(Garden.muted)
-            Text(focusDuration(summary.seconds))
+            Text(focusDuration(TimeInterval(summary.totals.reportedSeconds)))
                 .font(.system(size: 36, weight: .semibold, design: .rounded))
                 .foregroundColor(Garden.red)
                 .minimumScaleFactor(0.72)
@@ -565,11 +568,11 @@ struct MainWindowView: View {
                                 Rectangle().fill(Garden.color(category.name, styles: timer.state.categoryStyles)).frame(width: 10, height: 10)
                                 Text(category.name).lineLimit(1)
                                 Spacer()
-                                Text(focusDuration(category.seconds)).foregroundColor(Garden.muted)
+                                Text(focusDuration(TimeInterval(category.reportedSeconds))).foregroundColor(Garden.muted)
                             }.font(.system(size: 13)).padding(.vertical, 2)
                                 .background(isSelected(category.name) ? Garden.chipMutedBackground : .clear)
                         }.buttonStyle(.plain)
-                            .accessibilityLabel("筛选主分类：\(category.name)，\(focusDuration(category.seconds))")
+                            .accessibilityLabel("筛选主分类：\(category.name)，\(focusDuration(TimeInterval(category.reportedSeconds)))")
                             .accessibilityValue(isSelected(category.name) ? "已选中" : "未选中")
                     }
                     if summary.categories.count > 5 {
@@ -639,6 +642,11 @@ struct MainWindowView: View {
                 .buttonStyle(.plain)
                 .disabled(newTodoTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .accessibilityLabel("添加待办")
+            }
+
+            if let todoDraftError {
+                Text(todoDraftError).font(.caption).foregroundColor(Garden.red)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if timer.state.todos.isEmpty && timer.state.projects.isEmpty {
@@ -770,7 +778,7 @@ struct MainWindowView: View {
                 }
 
                 if projSecs > 0 {
-                    Text("🎯 \(focusDuration(projSecs))")
+                    Text("🎯 \(focusDuration(projSecs.rounded()))")
                         .font(.caption2.monospacedDigit())
                         .foregroundColor(Garden.red)
                         .padding(.horizontal, 5)
@@ -896,8 +904,8 @@ struct MainWindowView: View {
         guard let text = inlineSubtaskTitles[projectID], !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let (title, tags) = FocusTodo.parseInput(text)
         guard !title.isEmpty else { return }
-        timer.addTodo(title, tags: tags, projectID: projectID)
-        inlineSubtaskTitles[projectID] = ""
+        todoDraftError = timer.addTodo(title, tags: tags, projectID: projectID)
+        if todoDraftError == nil { inlineSubtaskTitles[projectID] = "" }
     }
 
     @ViewBuilder
@@ -1083,7 +1091,7 @@ struct MainWindowView: View {
                                 .foregroundColor(Garden.muted)
                         }
                         if projSecs > 0 {
-                            Text(focusDuration(projSecs))
+                            Text(focusDuration(projSecs.rounded()))
                                 .font(.caption2.monospacedDigit())
                                 .foregroundColor(Garden.muted)
                         }
@@ -1185,7 +1193,7 @@ struct MainWindowView: View {
                             .lineLimit(1)
                         Spacer()
                         if todoSecs > 0 {
-                            Text(focusDuration(todoSecs))
+                            Text(focusDuration(todoSecs.rounded()))
                                 .font(.caption2.monospacedDigit())
                                 .foregroundColor(Garden.muted)
                         }
@@ -1264,8 +1272,8 @@ struct MainWindowView: View {
     private func addTodo() {
         let (title, tags) = FocusTodo.parseInput(newTodoTitle)
         guard !title.isEmpty else { return }
-        timer.addTodo(title, tags: tags, projectID: nil)
-        newTodoTitle = ""
+        todoDraftError = timer.addTodo(title, tags: tags, projectID: nil)
+        if todoDraftError == nil { newTodoTitle = "" }
     }
 
     private func recordHeader(count: Int) -> some View {
@@ -1334,7 +1342,7 @@ struct MainWindowView: View {
                                 HStack {
                                     Text(group.id).font(.headline)
                                     Spacer()
-                                    Text("共 " + focusDuration(group.records.reduce(0) { $0 + $1.seconds }))
+                                    Text("共 " + focusDuration(TimeInterval(FocusTotals(records: group.records) { $0.seconds }.reportedSeconds)))
                                         .font(.caption.monospacedDigit()).foregroundColor(Garden.muted)
                                 }.padding(.vertical, 10).help("按开始日期分组，显示组内记录的完整时长")
                             }
@@ -1372,7 +1380,7 @@ private struct RecordRowView: View {
         HStack(spacing: 10) {
             Circle().fill(Garden.color(record.category, styles: categoryStyles)).frame(width: 8, height: 8)
             recordInformation.frame(maxWidth: .infinity, alignment: .leading)
-            Text(focusDuration(historyTab ? record.seconds : record.seconds(in: summaryInterval)))
+            Text(focusDuration((historyTab ? record.seconds : record.seconds(in: summaryInterval)).rounded()))
                 .font(.system(size: 13).monospacedDigit()).frame(width: 72, alignment: .trailing)
             Button(action: onDelete) {
                 GardenActionIcon(name: "trash", color: Garden.red)
@@ -1547,6 +1555,26 @@ struct ExpandedTimer: View {
     // Opening the cancel dialog freezes the clock (see the popover): a completion behind
     // the modal would turn 「放弃这段」 into a silent no-op that keeps the record anyway.
     @State private var cancelWasPaused = false
+    @State private var hideControls = false
+
+    private var quiet: Bool {
+        hideControls && timer.state.isTiming && !timer.state.paused && timer.storageError == nil
+    }
+
+    private var adjustable: Bool {
+        timer.state.phase == .work && timer.state.timingMode != .countUp &&
+        !timer.state.reachedTarget && timer.state.activeAssistantFocusID == nil
+    }
+
+    private func adjustment(_ minutes: Int) -> some View {
+        let title = minutes > 0 ? "本轮增加 5 分钟" : "本轮减少 5 分钟"
+        return Button { timer.adjustWork(byMinutes: minutes) } label: {
+            Image(systemName: minutes > 0 ? "plus.circle.fill" : "minus.circle.fill")
+                .font(.system(size: 25)).foregroundColor(Garden.red)
+        }.buttonStyle(.plain).help(title).accessibilityLabel(title)
+            .disabled(timer.storageError != nil || !timer.state.canAdjustWork(byMinutes: minutes, at: timer.now))
+    }
+
     var body: some View {
         VStack(spacing: 12) {
             HStack {
@@ -1563,10 +1591,28 @@ struct ExpandedTimer: View {
             } else {
                 Text(timer.state.name).font(.title3).lineLimit(1)
             }
-            PixelDial(timer: timer)
-            Text(timer.phaseLabel).foregroundColor(Garden.muted)
-            Text(timer.state.isTiming ? timer.timeLeft : timer.state.needsAttention ? "完成" : timer.nextSessionTimingMode == .countUp ? "00:00" : "\(timer.workIntervalLength):00")
-                .font(.system(size: 58, weight: .medium, design: .rounded).monospacedDigit()).foregroundColor(Garden.red)
+            if timer.state.isTiming && !timer.state.paused {
+                Button { hideControls.toggle() } label: {
+                    PixelDial(timer: timer).contentShape(Circle())
+                }.buttonStyle(.plain)
+                    .accessibilityLabel(quiet ? "显示操作栏" : "隐藏操作栏")
+                    .help(quiet ? "点按表盘显示操作栏" : "点按表盘隐藏操作栏")
+            } else {
+                PixelDial(timer: timer)
+            }
+            HStack(spacing: 10) {
+                Text(timer.phaseLabel)
+                if let deadline = timer.state.deadline, timer.state.isTiming {
+                    Label(deadline.formatted(date: .omitted, time: .shortened), systemImage: "flag")
+                        .monospacedDigit().help("预计到点时间")
+                }
+            }.foregroundColor(Garden.muted)
+            HStack(spacing: 26) {
+                if adjustable && !quiet { adjustment(-5) }
+                Text(timer.state.isTiming ? timer.timeLeft : timer.state.needsAttention ? "完成" : timer.nextSessionTimingMode == .countUp ? "00:00" : "\(timer.workIntervalLength):00")
+                    .font(.system(size: 58, weight: .medium, design: .rounded).monospacedDigit()).foregroundColor(Garden.red)
+                if adjustable && !quiet { adjustment(5) }
+            }
             if !timer.state.isTiming && !timer.state.needsAttention {
                 if timer.nextSessionTimingMode != .countUp { FocusDurationRail(timer: timer).frame(maxWidth: 388) }
                 Picker("本段模式", selection: $timer.nextSessionTimingMode) {
@@ -1623,6 +1669,8 @@ struct ExpandedTimer: View {
                     }
                 }
             }.frame(maxWidth: 340)
+                .opacity(quiet ? 0 : 1).allowsHitTesting(!quiet).accessibilityHidden(quiet)
+                .disabled(quiet)
             if let error = timer.storageError {
                 VStack(spacing: 8) {
                     Text(error)
@@ -1641,6 +1689,9 @@ struct ExpandedTimer: View {
         // clipped the caption against the sheet edge on both earlier attempts.
         }.padding(28).frame(width: 540)
             .background(Garden.paper).foregroundColor(Garden.ink).accentColor(Garden.redFill)
+            .onChange(of: timer.state.phase) { _ in hideControls = false }
+            .onChange(of: timer.state.paused) { _ in hideControls = false }
+            .onChange(of: timer.state.reachedTarget) { _ in hideControls = false }
             .alert("取消这段专注？", isPresented: $showCancelConfirm) {
                 Button("继续专注", role: .cancel) { if !cancelWasPaused { timer.togglePause() } }.keyboardShortcut(.cancelAction)
                 Button("放弃这段", role: .destructive) { timer.cancel() }
@@ -1783,6 +1834,7 @@ struct TodoRowView: View {
     let onToggleTodo: (FocusTodo) -> Void
 
     @State private var isHovered = false
+    @State private var renameError: String?
 
     var body: some View {
         HStack(spacing: 8) {
@@ -1806,7 +1858,10 @@ struct TodoRowView: View {
                 Button { commitTodoRename() } label: {
                     GardenActionIcon(name: "checkmark", pointSize: 12)
                 }.buttonStyle(.plain).accessibilityLabel("保存待办名称")
-                Button { editingTodoID = nil } label: {
+                Button {
+                    editingTodoID = nil
+                    renameError = nil
+                } label: {
                     GardenActionIcon(name: "xmark", pointSize: 12)
                 }.buttonStyle(.plain).accessibilityLabel("取消重命名")
             } else {
@@ -1825,7 +1880,7 @@ struct TodoRowView: View {
 
                 let seconds = timer.state.focusSeconds(forTodo: todo.id)
                 if seconds > 0 {
-                    Text(focusDuration(seconds))
+                    Text(focusDuration(seconds.rounded()))
                         .font(.caption2.monospacedDigit())
                         .foregroundColor(Garden.muted)
                 }
@@ -1881,6 +1936,7 @@ struct TodoRowView: View {
                         }
                     }
                     Button("重命名") {
+                        renameError = nil
                         editingTodoID = todo.id
                         editingTodoTitle = todo.title
                     }
@@ -1914,6 +1970,14 @@ struct TodoRowView: View {
             }
         }
         .opacity(todo.isCompleted ? 0.68 : 1)
+        .alert("待办名称未保存", isPresented: Binding(
+            get: { renameError != nil },
+            set: { if !$0 { renameError = nil } }
+        )) {
+            Button("保留草稿", role: .cancel) { renameError = nil }
+        } message: {
+            Text(renameError ?? "")
+        }
     }
 
     private var todoLabelContent: some View {
@@ -1940,7 +2004,10 @@ struct TodoRowView: View {
     private func commitTodoRename() {
         let title = editingTodoTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !title.isEmpty else { return }
-        timer.renameTodo(id: todo.id, title: title)
+        if let error = timer.renameTodo(id: todo.id, title: title) {
+            renameError = error
+            return
+        }
         editingTodoID = nil
         editingTodoTitle = ""
     }
@@ -1950,19 +2017,22 @@ struct ProjectFormSheet: View {
     let title: String
     let submitTitle: String
     let suggestedTags: [String]
-    let onSave: (String, [String]) -> Void
+    @ObservedObject var timer: TBTimer
+    let onSave: (String, [String]) -> String?
     let onCancel: () -> Void
 
     @State private var name: String
     @State private var tags: [String]
     @State private var tagInput: String = ""
+    @State private var saveError: String?
     @SwiftUI.FocusState private var isFocused: Bool
 
     init(title: String, submitTitle: String, initialName: String = "", initialTags: [String] = [],
-         suggestedTags: [String] = [], onSave: @escaping (String, [String]) -> Void, onCancel: @escaping () -> Void) {
+         suggestedTags: [String] = [], timer: TBTimer, onSave: @escaping (String, [String]) -> String?, onCancel: @escaping () -> Void) {
         self.title = title
         self.submitTitle = submitTitle
         self.suggestedTags = suggestedTags
+        self.timer = timer
         self.onSave = onSave
         self.onCancel = onCancel
         _name = State(initialValue: initialName)
@@ -2095,6 +2165,15 @@ struct ProjectFormSheet: View {
                 }
             }
 
+            if let saveError {
+                Text(saveError).font(.caption).foregroundColor(Garden.red)
+                    .fixedSize(horizontal: false, vertical: true)
+                if timer.storageError != nil {
+                    Button(timer.storageRetryTitle) { timer.retryStorage() }
+                        .font(.caption)
+                }
+            }
+
             HStack {
                 Spacer()
                 Button("取消", action: onCancel)
@@ -2125,13 +2204,14 @@ struct ProjectFormSheet: View {
     private func commit() {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        onSave(trimmed, Self.mergedTags(tags, pendingInput: tagInput))
+        saveError = onSave(trimmed, Self.mergedTags(tags, pendingInput: tagInput))
     }
 }
 
 struct NewProjectSheet: View {
     let suggestedTags: [String]
-    let onSave: (String, [String]) -> Void
+    @ObservedObject var timer: TBTimer
+    let onSave: (String, [String]) -> String?
     let onCancel: () -> Void
 
     var body: some View {
@@ -2139,6 +2219,7 @@ struct NewProjectSheet: View {
             title: "新建大任务",
             submitTitle: "创建大任务",
             suggestedTags: suggestedTags,
+            timer: timer,
             onSave: onSave,
             onCancel: onCancel
         )
@@ -2148,12 +2229,14 @@ struct NewProjectSheet: View {
 struct EditProjectSheet: View {
     let project: FocusProject
     let suggestedTags: [String]
-    let onSave: (String, [String]) -> Void
+    @ObservedObject var timer: TBTimer
+    let onSave: (String, [String]) -> String?
     let onCancel: () -> Void
 
-    init(project: FocusProject, suggestedTags: [String] = [], onSave: @escaping (String, [String]) -> Void, onCancel: @escaping () -> Void) {
+    init(project: FocusProject, suggestedTags: [String] = [], timer: TBTimer, onSave: @escaping (String, [String]) -> String?, onCancel: @escaping () -> Void) {
         self.project = project
         self.suggestedTags = suggestedTags
+        self.timer = timer
         self.onSave = onSave
         self.onCancel = onCancel
     }
@@ -2165,6 +2248,7 @@ struct EditProjectSheet: View {
             initialName: project.name,
             initialTags: project.tags,
             suggestedTags: suggestedTags,
+            timer: timer,
             onSave: onSave,
             onCancel: onCancel
         )

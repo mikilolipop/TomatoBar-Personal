@@ -4,7 +4,43 @@ import Darwin
 import Foundation
 import SwiftUI
 
+struct BridgeDirectoryIdentity: Codable, Equatable {
+    let device: dev_t
+    let inode: ino_t
+
+    init(_ info: stat) {
+        device = info.st_dev
+        inode = info.st_ino
+    }
+
+    init(selected url: URL) throws {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else {
+            throw POSIXError(.ENOTDIR)
+        }
+        self.init(info)
+    }
+}
+
 struct BridgeTransportConfig: Codable, Equatable {
+    // A new schema deliberately omits the old decoder's required bridgeEnabled
+    // key. Neither binary may silently import an active grant from the other.
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion, authorizationID, generation, directoryIdentity, cleanupPending
+        case bridgeEnabled = "enabledInCurrentGeneration"
+        case exportRecentSessions, bookmarkData, displayFolderPath
+        case authorizedScopes, privacyDisclosureAcknowledged
+        // Scan/export times are process-local telemetry, never an authorization write.
+    }
+    // The first generation-aware build had no version field. Its required
+    // authorization keys still distinguish it from pre-generation clients.
+    static let currentSchema = 1
+    var schemaVersion: Int?
+    var cleanupPending: Bool?
+    var authorizationID = UUID()
+    var generation = UUID()
+    var directoryIdentity: BridgeDirectoryIdentity?
+
     var bridgeEnabled: Bool = false
     var exportRecentSessions: Bool = false
     var bookmarkData: Data?
@@ -26,6 +62,7 @@ struct PendingBridgeItem: Identifiable, Equatable {
     var proposal: BridgePendingProposal
     let sourceFileURL: URL
     let fileName: String
+    let generation: UUID
     let authorizedDirectoryPath: String
     let fileIdentity: BridgeFileIdentity
     var staleRefreshNotice: String?
@@ -180,6 +217,8 @@ final class BridgeCoordinator: ObservableObject {
 
     // Channel-separated errors so unrelated export/scan successes cannot silently wipe outbox/quarantine/residual notices.
     @Published private(set) var metadataError: String?
+    @Published private var restrictionPersistenceError: String?
+    @Published private var authorizationError: String?
     @Published private(set) var exportError: String?
     @Published private(set) var receiptError: String?
     @Published private(set) var quarantineError: String?
@@ -188,7 +227,9 @@ final class BridgeCoordinator: ObservableObject {
     @Published var statusNotice: String?
 
     var bridgeError: String? {
-        let parts = [metadataError, stopClearError, receiptError, quarantineError, exportError, scanError]
+        let cleanup = stopClearError ?? (config.cleanupPending == true
+            ? "发布已停用，但上次清理未确认完成，可能仍有残留。请核查目录并重试“停止发布并清理本地 exports/”。" : nil)
+        let parts = [authorizationError, metadataError, restrictionPersistenceError, cleanup, receiptError, quarantineError, exportError, scanError]
             .compactMap { $0 }
             .filter { !$0.isEmpty }
         return parts.isEmpty ? nil : parts.joined(separator: "；")
@@ -219,6 +260,7 @@ final class BridgeCoordinator: ObservableObject {
 
     private enum BridgeFileBoundaryError: Error {
         case missingAuthorization
+        case unconfirmedWrite
         case securityScopeDenied
         case unsafeDirectoryBoundary(String)
         case unsafeFileType(String)
@@ -330,34 +372,162 @@ final class BridgeCoordinator: ObservableObject {
         loadMetadata()
     }
 
-    private func loadMetadata() {
-        guard FileManager.default.fileExists(atPath: metadataURL.path) else {
-            config = BridgeTransportConfig()
-            isMetadataCorrupt = false
-            metadataError = nil
-            return
+    // Cooperative process boundary, separate from the main store. Only the
+    // synchronous proposal commit takes a nested lock: authorization -> store.
+    // FocusStore.save returns (and releases its lock) before any export callback.
+    private var observedDigest: SHA256Digest?
+    private var inTransaction = false
+    private var queuedExport: Date?
+
+    private func withConsentLock<T>(_ body: () throws -> T) throws -> T {
+        guard !inTransaction else { throw POSIXError(.EBUSY) }
+        try FileManager.default.createDirectory(at: metadataURL.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        // Never lock the replaceable JSON inode or unlink a live sidecar.
+        let path = metadataURL.appendingPathExtension("lock").path
+        let fd = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(.EACCES) }
+        defer { close(fd) }
+        var held = stat()
+        var named = stat()
+        guard fstat(fd, &held) == 0, (held.st_mode & S_IFMT) == S_IFREG,
+              held.st_uid == geteuid(), held.st_nlink == 1, held.st_mode & 0o077 == 0,
+              flock(fd, LOCK_EX | LOCK_NB) == 0,
+              lstat(path, &named) == 0, held.st_dev == named.st_dev, held.st_ino == named.st_ino else {
+            throw POSIXError(.EBUSY)
         }
+        inTransaction = true
+        defer { inTransaction = false }
+        return try body()
+    }
+
+    private func readMetadata() throws -> Data? {
+        let fd = open(metadataURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
+            if errno == ENOENT { return nil }
+            throw POSIXError(.EACCES)
+        }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_size > 0, info.st_size <= 1_048_576,
+              let data = try file.read(upToCount: 1_048_577), data.count == info.st_size else {
+            throw POSIXError(.EINVAL)
+        }
+        return data
+    }
+
+    private func loadMetadata() {
         do {
-            let data = try Data(contentsOf: metadataURL)
+            guard let data = try readMetadata() else { return }
+            observedDigest = SHA256.hash(data: data)
             let decoded = try JSONDecoder().decode(BridgeTransportConfig.self, from: data)
+            guard decoded.schemaVersion == nil || decoded.schemaVersion == BridgeTransportConfig.currentSchema,
+                  !decoded.bridgeEnabled || (decoded.cleanupPending != true && decoded.directoryIdentity != nil &&
+                  decoded.privacyDisclosureAcknowledged && decoded.displayFolderPath != nil) else {
+                throw POSIXError(.EINVAL)
+            }
             config = decoded
-            isMetadataCorrupt = false
-            metadataError = nil
         } catch {
-            // B2/§5.1 fail-closed: keep corrupt metadata untouched and pause automation without clearing FocusState ledger.
-            config = BridgeTransportConfig()
-            config.bridgeEnabled = false
-            pendingProposals = []
+            // Retain the original bytes. Only explicit directory selection may
+            // replace a readable legacy/corrupt file, always starting disabled.
             isMetadataCorrupt = true
-            metadataError = "桥接配置文件已损坏，已暂停自动消费与导出。主库防重账本未受影响，请重新选择同步目录恢复。"
+            metadataError = "桥接配置不可读、损坏或版本不兼容，已暂停共享。请退出所有旧实例，核查旧目录的残留快照后重新选择目录并确认授权。主库防重账本未受影响。"
         }
     }
 
-    private func saveMetadata() throws {
-        try FileManager.default.createDirectory(at: metadataURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    /// Compare the complete authorization snapshot, including generation, folder
+    /// identity, bookmark and scopes. Even an off/on cycle gets a new generation.
+    private func verifySnapshot() throws {
+        guard inTransaction else { throw POSIXError(.EBUSY) }
+        let digest = try readMetadata().map { SHA256.hash(data: $0) }
+        guard digest == observedDigest else {
+            authorizationError = "同步授权或目录已变更，本实例已暂停。请退出所有旧实例，重新打开应用核对授权后再操作。"
+            config.bridgeEnabled = false
+            pendingProposals = []
+            statusNotice = nil
+            throw POSIXError(.ESTALE)
+        }
+    }
+
+    private func withActiveConsent<T>(otherwise fallback: T, _ operation: () -> T) -> T {
+        guard config.bridgeEnabled, !isMetadataCorrupt, timer.storageError == nil else { return fallback }
+        defer {
+            // A synchronous onStateCommitted during confirm/reject is deferred
+            // until after unlock; the refresh must obtain a fresh grant.
+            if !inTransaction, let time = queuedExport {
+                queuedExport = nil
+                refreshExports(now: time)
+            }
+        }
+        do {
+            return try withConsentLock {
+                try verifySnapshot()
+                guard observedDigest != nil, config.directoryIdentity != nil,
+                      config.privacyDisclosureAcknowledged else { throw POSIXError(.EINVAL) }
+                authorizationError = nil
+                return operation()
+            }
+        } catch {
+            pendingProposals = []
+            statusNotice = nil
+            if authorizationError == nil {
+                authorizationError = "无法核实当前桥接授权，本次未操作。请检查配置或稍后重试。"
+            }
+            return fallback
+        }
+    }
+
+    private func saveConsentLocked(_ candidate: BridgeTransportConfig) throws {
+        var next = candidate
+        if next.directoryIdentity == nil, let directory = testDirectoryOverrideURL {
+            next.displayFolderPath = directory.path
+            next.directoryIdentity = try BridgeDirectoryIdentity(selected: directory)
+        }
+        next.schemaVersion = BridgeTransportConfig.currentSchema
+        if next.bridgeEnabled || next.directoryIdentity != config.directoryIdentity {
+            next.cleanupPending = nil
+        }
+        next.generation = UUID()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(config).write(to: metadataURL, options: .atomic)
+        let data = try encoder.encode(next)
+        guard data.count <= 1_048_576 else { throw POSIXError(.EFBIG) }
+        try data.write(to: metadataURL, options: .atomic)
+        guard (try? readMetadata()) == data else {
+            // Never pair an unconfirmed new digest with the old live grant.
+            config.bridgeEnabled = false
+            pendingProposals = []
+            statusNotice = nil
+            metadataError = nil
+            authorizationError = "授权配置写入后无法核实，本实例已暂停。新状态未确认，请退出所有实例，重新打开后核对授权和本地残留快照。"
+            throw BridgeFileBoundaryError.unconfirmedWrite
+        }
+        observedDigest = SHA256.hash(data: data)
+        config = next
+        pendingProposals = []
+        restrictionPersistenceError = nil
+        authorizationError = nil
+    }
+
+    private func commitMetadata(_ candidate: BridgeTransportConfig, afterSave: () -> Void = {}) throws {
+        try withConsentLock {
+            try verifySnapshot()
+            try saveConsentLocked(candidate)
+            afterSave()
+        }
+    }
+
+    /// Do not restore wider live permissions when persisting a restriction fails.
+    /// Existing exports are not affected by a failed config write.
+    private func suspendAfterFailedRestriction(_ restricted: BridgeTransportConfig, reason: String) {
+        var paused = restricted
+        paused.bridgeEnabled = false
+        config = paused
+        pendingProposals = []
+        statusNotice = nil
+        restrictionPersistenceError = "\(reason)；当前进程已暂停导出与接收。重启后可能恢复旧授权，本机旧快照仍可能残留，已同步的副本也不会被收回。请重试保存停用或使用「停止发布并清理本地 exports/」。"
     }
 
     var hasDirectoryConfigured: Bool {
@@ -379,34 +549,61 @@ final class BridgeCoordinator: ObservableObject {
         panel.directoryURL = Self.recommendedSyncDirectoryURL.deletingLastPathComponent()
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
             let bookmark = try url.bookmarkData(
                 options: .withSecurityScope,
                 includingResourceValuesForKeys: nil,
                 relativeTo: nil
             )
-            config.bookmarkData = bookmark
-            config.displayFolderPath = url.path
+            var candidate = config
+            candidate.directoryIdentity = try BridgeDirectoryIdentity(selected: url)
+            candidate.bookmarkData = bookmark
+            candidate.displayFolderPath = url.path
+            try commitMetadata(candidate)
             pendingProposals = []
             isMetadataCorrupt = false
             metadataError = nil
             stopClearError = nil
             scanError = nil
-            try saveMetadata()
-            statusNotice = "已授权同步目录：\(url.lastPathComponent)"
+            statusNotice = "已授权同步目录：\(url.lastPathComponent)。旧目录的快照可能仍在，请自行核查。"
+        } catch BridgeFileBoundaryError.unconfirmedWrite {
+            return
         } catch {
-            metadataError = "无法创建目录持久化授权，请重试选择目录。"
+            if config.bridgeEnabled {
+                // A failed directory switch never exports to the new destination, nor keeps
+                // publishing to the old one after the user has tried to replace it.
+                metadataError = nil
+                suspendAfterFailedRestriction(config, reason: "无法保存新目录授权")
+            } else {
+                metadataError = "无法创建目录持久化授权，请重试选择目录。"
+                statusNotice = nil
+            }
         }
     }
 
     func configureDirectoryForTesting(_ url: URL) {
-        testDirectoryOverrideURL = url
-        config.displayFolderPath = url.path
-        pendingProposals = []
-        isMetadataCorrupt = false
-        metadataError = nil
-        stopClearError = nil
-        scanError = nil
-        try? saveMetadata()
+        var candidate = config
+        candidate.displayFolderPath = url.path
+        do {
+            candidate.directoryIdentity = try BridgeDirectoryIdentity(selected: url)
+            try commitMetadata(candidate)
+            testDirectoryOverrideURL = url
+            pendingProposals = []
+            isMetadataCorrupt = false
+            metadataError = nil
+            stopClearError = nil
+            scanError = nil
+        } catch BridgeFileBoundaryError.unconfirmedWrite {
+            return
+        } catch {
+            if config.bridgeEnabled {
+                metadataError = nil
+                suspendAfterFailedRestriction(config, reason: "无法保存新目录授权")
+            } else {
+                metadataError = "无法保存测试同步目录。"
+            }
+        }
     }
 
     func setBridgeEnabled(_ enabled: Bool, acknowledgeDisclosure: Bool = false) {
@@ -415,21 +612,22 @@ final class BridgeCoordinator: ObservableObject {
             metadataError = "桥接配置已损坏，请先重新选择同步目录恢复。"
             return
         }
+        var candidate = config
         if enabled {
             guard hasDirectoryConfigured else {
                 metadataError = "请先选择专属同步目录后再启用桥接。"
                 return
             }
             if acknowledgeDisclosure {
-                config.privacyDisclosureAcknowledged = true
+                candidate.privacyDisclosureAcknowledged = true
             }
-            guard config.privacyDisclosureAcknowledged else {
+            guard candidate.privacyDisclosureAcknowledged else {
                 metadataError = "启用前请确认已知悉云端数据披露边界。"
                 return
             }
-            config.bridgeEnabled = true
+            candidate.bridgeEnabled = true
             do {
-                try saveMetadata()
+                try commitMetadata(candidate)
                 metadataError = nil
                 stopClearError = nil
                 statusNotice = "Muse 受控目录桥接已启用（所有写入仍需应用内确认）"
@@ -437,74 +635,94 @@ final class BridgeCoordinator: ObservableObject {
                 if exportError == nil {
                     scanInbox(now: Date())
                 }
+            } catch BridgeFileBoundaryError.unconfirmedWrite {
+                return
             } catch {
-                config.bridgeEnabled = false
-                pendingProposals = []
-                metadataError = "无法保存桥接配置，启用未生效。"
+                metadataError = "无法保存桥接配置，启用请求未生效。"
+                statusNotice = nil
             }
         } else {
-            config.bridgeEnabled = false
-            pendingProposals = []
+            candidate.bridgeEnabled = false
             do {
-                try saveMetadata()
+                try commitMetadata(candidate)
+                pendingProposals = []
                 metadataError = nil
                 statusNotice = "已暂停 Muse 桥接发布，本机已有快照保留。"
+            } catch BridgeFileBoundaryError.unconfirmedWrite {
+                return
             } catch {
-                metadataError = "无法保存停用状态。"
-                statusNotice = nil
+                metadataError = nil
+                suspendAfterFailedRestriction(candidate, reason: "无法保存停用状态")
             }
         }
     }
 
     func setExportRecentSessions(_ enabled: Bool) {
         guard !isMetadataCorrupt else { return }
-        config.exportRecentSessions = enabled
+        var candidate = config
+        candidate.exportRecentSessions = enabled
+        var cleanupFailed = false
         do {
-            try saveMetadata()
-            metadataError = nil
-        } catch {
-            metadataError = "无法保存近期会话导出设置。"
-            statusNotice = nil
-            return
-        }
-
-        if !enabled {
-            if hasDirectoryConfigured {
+            try commitMetadata(candidate) {
+                metadataError = nil
+                guard !enabled, hasDirectoryConfigured else { return }
                 do {
-                    let removedResult = try withAuthorizedDirectory(createSubdirs: false) { handle in
+                    let removed = try withAuthorizedDirectory(createSubdirs: false) { handle in
                         try removeRecentSessionsExport(in: handle)
                     }
                     exportError = nil
-                    if removedResult == .deleted {
+                    if removed == .deleted {
                         statusNotice = "已关闭近期会话导出并删除本机 exports/recent_sessions.json。"
                     }
                 } catch {
+                    cleanupFailed = true
                     exportError = "已关闭近期会话导出选项，但无法删除本机 exports/recent_sessions.json（文件可能仍残留于磁盘，请检查权限或手动清理）。"
                     statusNotice = nil
-                    return
                 }
             }
-            if config.bridgeEnabled {
-                refreshExports(now: Date())
+        } catch BridgeFileBoundaryError.unconfirmedWrite {
+            return
+        } catch {
+            if !enabled {
+                metadataError = nil
+                suspendAfterFailedRestriction(candidate, reason: "无法保存近期会话导出停用设置")
+            } else {
+                metadataError = "无法保存近期会话导出设置，未扩大导出范围。"
+                statusNotice = nil
             }
-        } else if config.bridgeEnabled {
-            refreshExports(now: Date())
+            return
         }
+        if !cleanupFailed && config.bridgeEnabled { refreshExports(now: Date()) }
     }
 
     func setAuthorizedScopes(_ scopes: [String]) {
         guard !isMetadataCorrupt else { return }
         let clean = Array(Set(scopes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })).sorted()
-        config.authorizedScopes = clean.isEmpty ? ["daily_study_plan"] : clean
-        pendingProposals = []
+        var candidate = config
+        candidate.authorizedScopes = clean.isEmpty ? ["daily_study_plan"] : clean
         do {
-            try saveMetadata()
+            try commitMetadata(candidate)
+            pendingProposals = []
             metadataError = nil
             if config.bridgeEnabled {
                 refreshExports(now: Date())
             }
+        } catch BridgeFileBoundaryError.unconfirmedWrite {
+            return
         } catch {
-            metadataError = "无法保存授权计划范围。"
+            let previous = Set(config.authorizedScopes)
+            let requested = Set(candidate.authorizedScopes)
+            if !previous.isSubset(of: requested) {
+                // Mixed narrowing/expansion may retain only the intersection, never the
+                // unsaved additions. The bridge stays paused until the user retries.
+                var restricted = config
+                restricted.authorizedScopes = previous.intersection(requested).sorted()
+                metadataError = nil
+                suspendAfterFailedRestriction(restricted, reason: "无法保存缩小后的授权计划范围")
+            } else {
+                metadataError = "无法保存授权计划范围，未扩大导出范围。"
+                statusNotice = nil
+            }
         }
     }
 
@@ -551,10 +769,9 @@ final class BridgeCoordinator: ObservableObject {
                 throw BridgeFileBoundaryError.securityScopeDenied
             }
             needsStop = true
-            if isStale,
-               let refreshed = try? resolved.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil) {
-                config.bookmarkData = refreshed
-                try? saveMetadata()
+            guard !isStale else {
+                resolved.stopAccessingSecurityScopedResource()
+                throw BridgeFileBoundaryError.missingAuthorization
             }
             rawDirURL = resolved
         }
@@ -568,7 +785,8 @@ final class BridgeCoordinator: ObservableObject {
             throw BridgeFileBoundaryError.unsafeDirectoryBoundary("(root)")
         }
         var rootStat = stat()
-        guard fstat(rootFD, &rootStat) == 0, (rootStat.st_mode & S_IFMT) == S_IFDIR else {
+        guard fstat(rootFD, &rootStat) == 0, (rootStat.st_mode & S_IFMT) == S_IFDIR,
+              config.directoryIdentity == BridgeDirectoryIdentity(rootStat) else {
             close(rootFD)
             throw BridgeFileBoundaryError.unsafeDirectoryBoundary("(root)")
         }
@@ -931,7 +1149,7 @@ final class BridgeCoordinator: ObservableObject {
     // MARK: - Shared Identity & Authorization Precheck (R2)
 
     private func precheckPendingItem(_ item: PendingBridgeItem, now: Date) -> PendingPrecheckOutcome {
-        guard config.bridgeEnabled, !isMetadataCorrupt else {
+        guard config.bridgeEnabled, !isMetadataCorrupt, item.generation == config.generation else {
             return .authorizationInvalidated("桥接未启用或配置已损坏，待确认提案已作废。")
         }
         let scopes = Set(config.authorizedScopes)
@@ -967,6 +1185,10 @@ final class BridgeCoordinator: ObservableObject {
     }
 
     func scanInbox(now: Date = Date()) {
+        withActiveConsent(otherwise: ()) { scanInboxLocked(now: now) }
+    }
+
+    private func scanInboxLocked(now: Date) {
         guard config.bridgeEnabled else { return }
         guard !isMetadataCorrupt else {
             pendingProposals = []
@@ -1124,6 +1346,7 @@ final class BridgeCoordinator: ObservableObject {
                                 proposal: proposal,
                                 sourceFileURL: inboxURL.appendingPathComponent(fileName),
                                 fileName: fileName,
+                                generation: config.generation,
                                 authorizedDirectoryPath: handle.canonicalRootPath,
                                 fileIdentity: validated.identity,
                                 staleRefreshNotice: nil
@@ -1209,7 +1432,6 @@ final class BridgeCoordinator: ObservableObject {
                     }
                 }
                 config.lastScannedAt = now
-                try? saveMetadata()
                 receiptError = receiptErrs.isEmpty ? nil : receiptErrs.joined(separator: "；")
                 quarantineError = quarantineErrs.isEmpty ? nil : quarantineErrs.joined(separator: "；")
                 scanError = scanErrs.isEmpty ? nil : scanErrs.joined(separator: "；")
@@ -1232,6 +1454,14 @@ final class BridgeCoordinator: ObservableObject {
             return .missingItem
         }
 
+        return withActiveConsent(otherwise: .authorizationInvalidated) {
+            confirmLocked(item, userChoices: userChoices, now: now)
+        }
+    }
+
+    private func confirmLocked(_ item: PendingBridgeItem, userChoices: [String: BridgeConflictChoice]?,
+                               now: Date) -> BridgeConfirmOutcome {
+        let id = item.id
         switch precheckPendingItem(item, now: now) {
         case .ok:
             break
@@ -1333,6 +1563,7 @@ final class BridgeCoordinator: ObservableObject {
                                     proposal: refreshed,
                                     sourceFileURL: inboxURL.appendingPathComponent(item.fileName),
                                     fileName: item.fileName,
+                                    generation: config.generation,
                                     authorizedDirectoryPath: handle.canonicalRootPath,
                                     fileIdentity: validated.identity,
                                     staleRefreshNotice: "预览期间本地任务或状态发生了变化，已为您刷新最新差异并重置冲突选项，请复核后再确认。"
@@ -1439,6 +1670,11 @@ final class BridgeCoordinator: ObservableObject {
         guard timer.storageError == nil else { return false }
         guard let item = pendingProposals.first(where: { $0.id == id }) else { return false }
 
+        return withActiveConsent(otherwise: false) { rejectLocked(item, now: now) }
+    }
+
+    private func rejectLocked(_ item: PendingBridgeItem, now: Date) -> Bool {
+        let id = item.id
         // R2: Reject MUST share the exact same authorization, scope & object-identity precheck as confirm;
         // stale/invalidated previews NEVER mutate appliedRequestLedger or emit outbox receipts.
         switch precheckPendingItem(item, now: now) {
@@ -1536,7 +1772,14 @@ final class BridgeCoordinator: ObservableObject {
     }
 
     func refreshExports(now: Date = Date()) {
-        guard config.bridgeEnabled, !isMetadataCorrupt, timer.storageError == nil else { return }
+        if inTransaction {
+            queuedExport = now
+            return
+        }
+        withActiveConsent(otherwise: ()) { refreshExportsLocked(now: now) }
+    }
+
+    private func refreshExportsLocked(now: Date) {
         do {
             try withAuthorizedDirectory { handle in
                 let exportsFD = try handle.openRoleFD(.exports, createIfMissing: true)
@@ -1582,7 +1825,6 @@ final class BridgeCoordinator: ObservableObject {
                 }
 
                 config.lastExportedAt = now
-                try? saveMetadata()
                 exportError = nil
             }
         } catch BridgeFileBoundaryError.deleteFailed(let file) {
@@ -1600,20 +1842,47 @@ final class BridgeCoordinator: ObservableObject {
         config.bridgeEnabled = false
         pendingProposals = []
 
+        do {
+            return try withConsentLock {
+                try verifySnapshot()
+                guard !isMetadataCorrupt else { throw POSIXError(.EINVAL) }
+                return stopAndClearLocked()
+            }
+        } catch {
+            let notice = "本实例已暂停，但无法锁定或核实授权。未持久化停用，未清理本地快照；请核对其他实例后重试。"
+            stopClearError = notice
+            statusNotice = nil
+            return BridgeStopAndClearResult(inMemoryStopped: true, persistedDisabled: false,
+                                            deletedFiles: [], failedFiles: [], directoryError: notice)
+        }
+    }
+
+    private func stopAndClearLocked() -> BridgeStopAndClearResult {
         var persistedDisabled = true
         var persistError: String? = nil
         do {
-            try saveMetadata()
+            // Distinguish an interrupted cleanup from a deliberate pause.
+            // Restart only warns. It never deletes files without a new user action.
+            var stopping = config
+            stopping.cleanupPending = true
+            try saveConsentLocked(stopping)
+            metadataError = nil
+        } catch BridgeFileBoundaryError.unconfirmedWrite {
+            persistedDisabled = false
+            persistError = "写入后未能确认停用，重启后可能恢复旧配置"
         } catch {
             persistedDisabled = false
             persistError = "无法将停用状态持久化到 bridge-state.json（重启后可能恢复旧配置）"
         }
 
+        // On write failure retain R4 best-effort cleanup ONLY under the same
+        // lock, for the same verified destination. Never call it durable.
         var deletedFiles: [String] = []
         var failedFiles: [String] = []
         var directoryError: String? = nil
 
         do {
+            try verifySnapshot()
             try withAuthorizedDirectory(createSubdirs: false) { handle in
                 guard let exportsFD = try handle.openRoleFDIfExists(.exports) else {
                     return
@@ -1641,6 +1910,25 @@ final class BridgeCoordinator: ObservableObject {
             directoryError = "无法访问同步目录清理 exports/（文件可能仍残留）"
         }
 
+        if persistedDisabled {
+            // A legacy writer can ignore the lock, even during partial cleanup.
+            do {
+                try verifySnapshot()
+                if failedFiles.isEmpty && directoryError == nil {
+                    var finished = config
+                    finished.cleanupPending = nil
+                    try saveConsentLocked(finished)
+                }
+            } catch {
+                persistedDisabled = (try? verifySnapshot()) != nil
+                if persistedDisabled {
+                    directoryError = "已停用，但无法记录清理完成状态。请核查目录并重试清理。"
+                } else {
+                    persistError = "清理期间配置被更改或无法读取，无法确认停用。请退出所有旧版并重新核对授权。"
+                }
+            }
+        }
+
         let result = BridgeStopAndClearResult(
             inMemoryStopped: true,
             persistedDisabled: persistedDisabled,
@@ -1653,7 +1941,7 @@ final class BridgeCoordinator: ObservableObject {
             stopClearError = nil
             exportError = nil
             scanError = nil
-            statusNotice = "当前进程已停止发布并已持久化停用；已删除 \(deletedFiles.count) 个应用导出文件（其它自建文件保留）。仅停止后续本机披露，无法收回此前已被 Muse 读入 Meta 云端的数据。"
+            statusNotice = "当前进程已停止发布并已持久化停用；已删除 \(deletedFiles.count) 个应用导出文件（其它自建文件保留）。请退出不支持跨进程撤权的旧版本；无法收回此前已被 Muse 读入 Meta 云端的数据。"
         } else {
             var issues: [String] = ["当前进程已停止发布（注意：本机清理无法收回此前已被 Muse 读入 Meta 云端的数据）"]
             if let persistError { issues.append(persistError) }
