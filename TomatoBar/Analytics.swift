@@ -1,10 +1,10 @@
 import Foundation
 
 enum FocusPeriod: String, CaseIterable, Identifiable {
-    case day = "日", week = "周", month = "月"
+    case day = "日", week = "周", month = "月", year = "年"
     var id: String { rawValue }
     var component: Calendar.Component {
-        switch self { case .day: return .day; case .week: return .weekOfYear; case .month: return .month }
+        switch self { case .day: return .day; case .week: return .weekOfYear; case .month: return .month; case .year: return .year }
     }
     func interval(containing date: Date, calendar: Calendar = .current) -> DateInterval {
         var calendar = calendar
@@ -129,12 +129,35 @@ struct FocusSummary {
             && (categoryIdentity == nil || FocusRecord.tagIdentity($0.category) == categoryIdentity)
         }.sorted { $0.sortTimestamp < $1.sortTimestamp }
         totals = FocusTotals(records: self.records) { $0.seconds(in: interval, calendar: calendar) }
+        // Bucket once for long periods, retaining the same per-day attribution and rounding.
+        var buckets: [Date: [FocusRecord]] = [:]
+        if period == .year {
+            for record in self.records {
+                if record.precision == .durationOnly {
+                    if let key = record.resolvedOccurredDayKey(calendar: calendar), let parts = FocusRecord.parseDayKey(key),
+                       let stamp = calendar.date(from: DateComponents(year: parts.year, month: parts.month, day: parts.day, hour: 12)) {
+                        buckets[calendar.startOfDay(for: stamp), default: []].append(record)
+                    }
+                    continue
+                }
+                var seen = Set<Date>()
+                for segment in record.segments {
+                    var day = calendar.startOfDay(for: max(interval.start, segment.start))
+                    while day < min(interval.end, segment.end) {
+                        if seen.insert(day).inserted { buckets[day, default: []].append(record) }
+                        guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { break }
+                        day = next
+                    }
+                }
+            }
+        }
         var days: [FocusDay] = []
         var cursor = interval.start
         while cursor < interval.end {
             let next = calendar.date(byAdding: .day, value: 1, to: cursor)!
             let range = DateInterval(start: cursor, end: min(next, interval.end))
-            let daily = range == interval ? totals : FocusTotals(records: self.records) {
+            let candidates = period == .year ? (buckets[cursor] ?? []) : self.records
+            let daily = range == interval ? totals : FocusTotals(records: candidates) {
                 $0.seconds(in: range, calendar: calendar)
             }
             days.append(FocusDay(date: cursor, categories: daily.categories))

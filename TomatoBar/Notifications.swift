@@ -23,6 +23,7 @@ final class TBReminder {
             window.isReleasedWhenClosed = false
             panel = window
         }
+        panel?.level = (UserDefaults.standard.object(forKey: "raiseReminder") as? Bool ?? true) ? .floating : .normal
         let content = NSHostingView(rootView: ReminderView(timer: timer) { [weak self] in self?.dismiss() })
         panel?.contentView = content
         content.layoutSubtreeIfNeeded()

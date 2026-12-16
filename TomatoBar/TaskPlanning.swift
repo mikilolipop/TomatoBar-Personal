@@ -17,6 +17,9 @@ struct TaskPlan: Codable, Equatable {
     var due: Date?
     var rule = RepeatRule.never
     var successorID: UUID?
+    // Legacy tasks used day precision. Retain it even after a time-zone change.
+    var startHasTime: Bool?
+    var dueHasTime: Bool?
 
     func upcoming(at date: Date, calendar: Calendar) -> Bool {
         guard let start else { return false }
@@ -55,8 +58,11 @@ extension FocusState {
     mutating func saveTask(_ original: FocusTodo?, title: String, tags: [String],
                            plan: TaskPlan, at now: Date) throws -> UUID {
         let title = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let start = plan.start ?? .distantPast
+        let due = plan.due ?? .distantFuture
+        let sameDay = plan.dueHasTime != true && Calendar.current.isDate(start, inSameDayAs: due)
         guard !title.isEmpty, (1...525600).contains(plan.goalMinutes ?? 1),
-              (plan.start ?? .distantPast) <= (plan.due ?? .distantFuture) else {
+              start <= due || sameDay else {
             throw TaskPlanError.invalid
         }
         let index: Int
@@ -83,11 +89,19 @@ extension FocusState {
         guard todo.isCompleted, todo.source == .local, next.rule != .never,
               next.successorID == nil else { return }
         let from = calendar.startOfDay(for: max(now, next.start ?? now))
-        guard let start = calendar.date(byAdding: .day, value: next.rule == .daily ? 1 : 7, to: from) else { return }
+        guard let nextDay = calendar.date(byAdding: .day, value: next.rule == .daily ? 1 : 7, to: from) else { return }
+        func carryingTime(_ source: Date?, to date: Date) -> Date {
+            guard let source else { return date }
+            let parts = calendar.dateComponents([.hour, .minute], from: source)
+            return calendar.date(bySettingHour: parts.hour ?? 0, minute: parts.minute ?? 0, second: 0, of: date) ?? date
+        }
+        let start = carryingTime(next.startHasTime == true ? next.start : nil, to: nextDay)
         if let due = next.due {
             let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: next.start ?? from),
                                                to: calendar.startOfDay(for: due)).day ?? 0
-            next.due = calendar.date(byAdding: .day, value: max(0, days), to: start)
+            if let dueDay = calendar.date(byAdding: .day, value: max(0, days), to: nextDay) {
+                next.due = max(start, carryingTime(next.dueHasTime == true ? due : nil, to: dueDay))
+            }
         }
         next.start = start
         var item = FocusTodo(title: todo.title, createdAt: now, tags: todo.tags, projectID: todo.projectID)
@@ -154,5 +168,20 @@ enum FocusRuler {
         if minutes < 60 { return "\(minutes) 分钟" }
         let remainder = minutes % 60
         return "\(minutes / 60) 小时" + (remainder == 0 ? "" : " \(remainder) 分钟")
+    }
+}
+
+/// Unwrap an angle across noon using the previous minute, including multi-hour rounds.
+enum RoundDial {
+    static func minutes(turn: Double, near previous: Int) -> Int {
+        guard turn.isFinite else { return previous }
+        let point = turn.truncatingRemainder(dividingBy: 1) * 60
+        let lap = ((Double(previous) - point) / 60).rounded()
+        return min(FocusRuler.maximum, max(1, Int((lap * 60 + point).rounded())))
+    }
+
+    static func clock(_ value: Int) -> String {
+        let t = max(value, 0)
+        return (t >= 3600 ? "\(t / 3600):" : "") + String(format: "%02d:%02d", t / 60 % 60, t % 60)
     }
 }

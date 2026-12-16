@@ -3437,3 +3437,45 @@ do {
     local.cancel()
 }
 print("PASS: \(checks) total TBTimer bridge checks including launch card")
+
+do {
+    var sample: TBTimer.ClockSample = (Date(), 120)
+    let timer = TBTimer(store: FocusStore(url: scratch.appendingPathComponent("orbit/session.json")), clock: { sample })
+    let preference = timer.workIntervalLength
+    timer.draftMinutes = 65
+    check(timer.displayClock == "1:05:00", "window preview shows hours")
+    timer.nextSessionTimingMode = .gentle
+    timer.takeBreak()
+    timer.resumeAfterBreak = true
+    timer.skipRest()
+    check(timer.state.phase == .idle && timer.draftMinutes == 65 && timer.nextSessionTimingMode == .gentle,
+          "back from independent break restores draft")
+    check(!timer.resumeAfterBreak && timer.state.records.isEmpty, "skipping cannot auto-start")
+    timer.primaryAction()
+    check(timer.state.planned == 3900 && timer.state.timingMode == .gentle, "shortcut reads draft")
+    check(timer.displayClock == "1:05:00", "launch retains the window clock format")
+    timer.cancel()
+    check(timer.draftMinutes == preference, "draft consumed once")
+    timer.draftMinutes = 20
+    timer.takeBreak()
+    timer.resumeAfterBreak = true
+    let step = timer.state.planned + 1
+    sample = (sample.wall.addingTimeInterval(step), sample.uptime + step)
+    timer.systemClockDidChange()
+    check(timer.state.phase == .work && timer.state.planned == 1200 && !timer.resumeAfterBreak,
+          "natural rest completion consumes one opt-in")
+    timer.cancel()
+}
+print("PASS: \(checks) total TBTimer bridge checks including shared draft")
+
+do {
+    check(FocusShield.host(" Example.org ") == "example.org", "normalise shield domains")
+    check(["*.org", "localhost", "https://test.invalid", "a..b", "-a.org", "a.org/path"].allSatisfy { FocusShield.host($0) == nil },
+          "avoid wildcard or unrelated host access")
+    let dir = scratch.appendingPathComponent("shield")
+    try FocusShield.generate(sites: ["example.org"], in: dir)
+    let manifest = try JSONSerialization.jsonObject(with: Data(contentsOf: dir.appendingPathComponent("manifest.json"))) as? [String:Any]
+    let entries = manifest?["content_scripts"] as? [[String:Any]]
+    check(entries?.first?["matches"] as? [String] == ["*://*.example.org/*"], "only configured origins")
+}
+print("PASS: \(checks) total TBTimer bridge checks including local shield")

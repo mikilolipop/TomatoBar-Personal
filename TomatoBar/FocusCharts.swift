@@ -579,3 +579,89 @@ struct FocusChart: View {
         }
     }
 }
+
+struct ActivityPlot: View {
+    let summary: FocusSummary
+    let period: FocusPeriod
+    let select: (Date) -> Void
+
+    private var values: [Double] {
+        switch period {
+        case .day:
+            var hours = Array(repeating: 0.0, count: 24)
+            // Walk absolute hours to keep both occurrences on a fall-back day.
+            var start = summary.interval.start
+            while start < summary.interval.end {
+                let end = min(summary.interval.end, start.addingTimeInterval(3600))
+                let range = DateInterval(start: start, end: end)
+                let index = Calendar.current.component(.hour, from: start)
+                hours[index] += summary.records.reduce(0) {
+                    $0 + ($1.precision == .durationOnly ? 0 : $1.seconds(in: range))
+                }
+                start = end
+            }
+            return hours
+        case .year:
+            var months = Array(repeating: 0.0, count: 12)
+            for day in summary.days {
+                let index = Calendar.current.component(.month, from: day.date) - 1
+                if months.indices.contains(index) { months[index] += day.seconds }
+            }
+            return months
+        case .week, .month: return summary.days.map(\.seconds)
+        }
+    }
+
+    private func label(_ i: Int) -> String {
+        switch period {
+        case .day: return i % 6 == 0 ? String(format: "%02d:00", i) : ""
+        case .week: return ["一","二","三","四","五","六","日"][i % 7]
+        case .month: return i == 0 || (i + 1) % 5 == 0 ? String(i + 1) : ""
+        case .year: return String(i + 1)
+        }
+    }
+
+    var body: some View {
+        let data = values
+        let peak = max(1, ceil((data.max() ?? 0) / 3600))
+        VStack(spacing: 4) {
+            GeometryReader { geo in
+                let height = max(1, geo.size.height - 24)
+                let width = max(1, (geo.size.width - 32) / CGFloat(data.count))
+                ZStack(alignment: .topLeading) {
+                    ForEach(0...4, id: \.self) { i in
+                        Rectangle().fill(Garden.line).frame(width: geo.size.width - 30, height: 1)
+                            .offset(y: height * Double(i) / 4)
+                    }
+                    Text("\(Int(peak))h").position(x: geo.size.width - 12, y: 4)
+                    Text("0").position(x: geo.size.width - 12, y: height)
+                    HStack(alignment: .bottom, spacing: 0) {
+                        ForEach(data.indices, id: \.self) { i in
+                            let amount = data[i]
+                            let title = label(i)
+                            Button {
+                                let unit: Calendar.Component = period == .year ? .month : .day
+                                if period != .day, let d = Calendar.current.date(byAdding: unit, value: i, to: summary.interval.start), d <= Date() {
+                                    select(d)
+                                }
+                            } label: {
+                                Rectangle().fill(Garden.redFill.opacity(0.82))
+                                    .frame(width: max(1, width * 0.68), height: amount == 0 ? 0 : max(2,height * amount / (peak * 3600)))
+                                    .frame(width: width, height: height, alignment: .bottom)
+                                    .contentShape(Rectangle())
+                                    .overlay(alignment: .bottom) {
+                                        Text(title).fixedSize().offset(x: period == .day ? 9 : 0, y: 19)
+                                    }
+                            }.buttonStyle(.plain)
+                                .help(focusDuration(amount.rounded()))
+                                .accessibilityLabel("\(i + (period == .day ? 0 : 1)) · " + focusDuration(amount.rounded()))
+                        }
+                    }
+                }.font(.system(size: 10).monospacedDigit()).foregroundColor(Garden.muted)
+            }
+            if period == .day && summary.records.contains(where: { $0.precision == .durationOnly }) {
+                Text("仅时长补录已计入总计，无具体时段").font(.caption2).foregroundColor(Garden.muted)
+            }
+        }.padding(14).background(Garden.surfaceMuted.opacity(0.55)).cornerRadius(12)
+    }
+}

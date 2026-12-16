@@ -1152,6 +1152,32 @@ struct FocusState: Codable {
         checkpoint = now
     }
 
+    mutating func takeBreak(seconds: TimeInterval, at now: Date) {
+        guard phase == .idle else { return }
+        phase = .rest
+        timingMode = .fixed
+        reachedTarget = false
+        restKind = .short
+        begin(seconds: min(3600, max(60, seconds)), at: now)
+    }
+
+    func canAdjustBreak(byMinutes minutes: Int, at now: Date) -> Bool {
+        let delta = Double(minutes) * 60
+        return phase == .rest && (60...3600).contains(planned + delta)
+            && timeLeft(at: now) > 0 && timeLeft(at: now) + delta > 0
+    }
+
+    mutating func adjustBreak(byMinutes minutes: Int, at now: Date) {
+        guard phase == .rest else { return }
+        tick(at: now)
+        guard canAdjustBreak(byMinutes: minutes, at: now) else { return }
+        let delta = Double(minutes) * 60
+        remaining = timeLeft(at: now) + delta
+        planned += delta
+        if !paused { deadline = now.addingTimeInterval(remaining) }
+        checkpoint = now
+    }
+
     mutating func startRest(seconds: TimeInterval, kind: FocusRestKind = .short, at now: Date) {
         guard phase == .workFinished else { return }
         phase = .rest

@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 import LaunchAtLogin
 import KeyboardShortcuts
 import UniformTypeIdentifiers
@@ -20,14 +21,24 @@ struct MainWindowView: View {
     @State private var editingTask: FocusTodo?
     @State private var taskForm = false
     @State private var taskTag: String?
-    @State private var quickTitle = ""
-    private var historyTab: Bool { page == .records }
+    @State private var doneQuery = ""
+    @State private var editingTags = false
+    @AppStorage("savedTaskTags") private var savedTags = ""
+    @State private var newTagName = ""
+    @AppStorage("workspaceSidebarCompact") private var compact = false
+    @State private var details = false
+    private var historyTab: Bool { page == .records || page == .stats }
     @State private var search = ""
     @State private var editing: FocusRecord?
     @State private var pendingDelete: FocusRecord?
     @State private var deleteError: String?
     @State private var settings = false
     @State private var expandedTimer = false
+    @State private var pickingTask = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("gentleAnimations") private var animations = true
+    private var motion: Animation? { reduceMotion || !animations ? nil : .easeInOut(duration: 0.24) }
+
     @State private var showingBridgeReview = false
     @State private var showingManualAssistantBridge = false
     @State private var showingBackfillSheet = false
@@ -57,23 +68,40 @@ struct MainWindowView: View {
     @State private var dropTargetProjectID: UUID?
     @State private var isDropTargetLoose = false
     private var summary: FocusSummary { history.summary(period: period, date: date) }
-    private var filtered: FocusSummary { history.summary(period: period, date: date, category: selectedCategory) }
     private var visibleRecords: [FocusRecord] {
-        let records = historyTab ? history.records.sorted { $0.sortTimestamp > $1.sortTimestamp } : filtered.records
+        let records = history.records.sorted { $0.sortTimestamp > $1.sortTimestamp }
         return records.filter { record in
             (search.isEmpty || record.name.localizedCaseInsensitiveContains(search) || record.tags.contains { $0.localizedCaseInsensitiveContains(search) })
                 && (!historyTab || selectedCategory == nil || record.hasTag(selectedCategory!))
         }
     }
     var body: some View {
-        workspace.background(Garden.paper).foregroundColor(Garden.ink).accentColor(Garden.redFill)
+        ZStack {
+            workspace.disabled(expandedTimer || pickingTask).accessibilityHidden(expandedTimer || pickingTask)
+            if expandedTimer {
+                ExpandedTimer(timer: timer, pick: { pickingTask = true }, close: { expandedTimer = false })
+                    .disabled(pickingTask).accessibilityHidden(pickingTask).transition(.move(edge: .bottom)).zIndex(1)
+            }
+            if pickingTask {
+                Color.black.opacity(0.24).onTapGesture { pickingTask = false }.zIndex(2)
+                CardTaskPicker(timer: timer, dismiss: { pickingTask = false }, create: {
+                    pickingTask = false
+                    editTask(nil)
+                }).clipShape(RoundedRectangle(cornerRadius: 16))
+                    .shadow(color: .black.opacity(0.2), radius: 24, y: 10)
+                    .transition(.move(edge: .bottom).combined(with: .opacity)).zIndex(3)
+            }
+        }.clipped().animation(motion, value: expandedTimer).animation(motion, value: pickingTask)
+            .background(Garden.paper).foregroundColor(Garden.ink).accentColor(Garden.redFill)
+            .onReceive(NotificationCenter.default.publisher(for: .openFocusPreferences)) { _ in
+                settings = true
+            }
             .onChange(of: history.calendarDay) { newDay in
                 if page != .stats { date = newDay }
             }
             .sheet(isPresented: $taskForm) {
-                TaskEditor(timer: timer, original: editingTask, initialTitle: editingTask == nil ? quickTitle : "",
+                TaskEditor(timer: timer, original: editingTask, initialTitle: "", initialTag: editingTask == nil ? taskTag : nil,
                            upcoming: page == .upcoming) { saved in
-                    if saved && editingTask == nil { quickTitle = "" }
                     taskForm = false
                 }
             }
@@ -93,7 +121,6 @@ struct MainWindowView: View {
                     }).padding(24).frame(width: 440, height: 430).background(Garden.paper)
             }
             .sheet(isPresented: $settings) { MainSettings(timer: timer, bridge: bridge, chatGPTFocus: chatGPTFocus) { settings = false } }
-            .sheet(isPresented: $expandedTimer) { ExpandedTimer(timer: timer) { expandedTimer = false } }
             .sheet(isPresented: $showingBridgeReview) {
                 if let bridge {
                     BridgeProposalReviewSheet(bridge: bridge, timer: timer) {
@@ -215,49 +242,73 @@ struct MainWindowView: View {
     private var workspace: some View {
         GeometryReader { geometry in
             HStack(spacing: 0) {
-                WorkspaceSidebar(timer: timer, page: page, open: navigate,
-                                 settings: { settings = true },
-                                 assistant: { showingManualAssistantBridge = true })
-                Divider()
-                VStack(alignment: .leading, spacing: 12) {
-                    if let message = deleteError {
-                        HStack {
-                            Text(message).foregroundColor(Garden.red)
-                            Spacer()
-                            Button("知道了") { deleteError = nil }
-                        }.font(.caption)
-                    }
-                    if let bridge {
-                        BridgePendingBanner(bridge: bridge, isStorageLocked: history.session.storageError != nil,
-                                            onOpenReview: { showingBridgeReview = true },
-                                            onOpenSettings: { settings = true })
-                    }
-                    VStack(alignment: .leading, spacing: 12) { centralPane }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    if let completed = justCompletedTodo {
-                        CompletionReflectionToastBar(
-                            todoTitle: completed.title,
-                            isDisabled: history.session.storageError != nil,
-                            onWrite: {
-                                reflectionSeedTodo = completed
-                                justCompletedTodo = nil
-                                showingReflectionSheet = true
-                            }, onSkip: { justCompletedTodo = nil })
-                    }
-                    TimerCard(timer: timer, expanded: $expandedTimer, add: { editTask(nil) })
-                }.padding(18)
-                if page.showsActivity {
+                if !compact {
+                    WorkspaceSidebar(page: page, open: navigate, settings: { settings = true })
+                        .transition(.move(edge: .leading))
                     Divider()
-                    activityPane.frame(width: min(400, max(324, geometry.size.width * 0.33)))
                 }
-            }
+                HStack(spacing: 0) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if let message = deleteError {
+                            HStack {
+                                Text(message).foregroundColor(Garden.red)
+                                Spacer()
+                                Button("知道了") { deleteError = nil }
+                            }.font(.caption)
+                        }
+                        if let bridge {
+                            BridgePendingBanner(bridge: bridge, isStorageLocked: history.session.storageError != nil,
+                                                onOpenReview: { showingBridgeReview = true },
+                                                onOpenSettings: { settings = true })
+                        }
+                        VStack(alignment: .leading, spacing: 12) { centralPane }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        if let completed = justCompletedTodo {
+                            CompletionReflectionToastBar(
+                                todoTitle: completed.title,
+                                isDisabled: history.session.storageError != nil,
+                                onWrite: {
+                                    reflectionSeedTodo = completed
+                                    justCompletedTodo = nil
+                                    showingReflectionSheet = true
+                                }, onSkip: { justCompletedTodo = nil })
+                        }
+                        if page == .today {
+                            TimerCard(timer: timer, expanded: $expandedTimer, pick: { pickingTask = true })
+                        } else if let error = history.session.storageError {
+                            Text(error).font(.caption).foregroundColor(Garden.red)
+                            Button(timer.storageRetryTitle) { timer.retryStorage() }
+                        }
+                    }.padding(16).environment(\.layoutDirection, .leftToRight)
+                    Divider()
+                    activityPane.frame(width: min(570, (geometry.size.width - (compact ? 0 : 164)) * 0.47))
+                        .environment(\.layoutDirection, .leftToRight)
+                }.environment(\.layoutDirection, page == .stats ? .rightToLeft : .leftToRight)
+            }.animation(motion, value: compact)
         }
     }
 
+    private var tools: some View {
+        HStack(spacing: 10) {
+            Button { compact.toggle() } label: { Image(systemName: "sidebar.left") }
+                .accessibilityLabel("开关边栏").help("开关边栏")
+            Menu {
+                Button("计划") { navigate(.upcoming) }
+                Button("项目") { navigate(.projects) }
+                Button("助手提案") { showingManualAssistantBridge = true }
+                Button("设置") { settings = true }
+            } label: { Image(systemName: "ellipsis.circle") }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden).frame(width: 24).help("计划、项目与助手")
+            if page == .upcoming || page == .projects { Text(page.rawValue).font(.headline) }
+        }.buttonStyle(.plain)
+    }
+
     private func navigate(_ next: WorkspacePage) {
+        if !(historyTab && (next == .records || next == .stats)) {
+            selectedCategory = nil
+            search = ""
+        }
         page = next
-        selectedCategory = nil
-        search = ""
         taskTag = nil
     }
 
@@ -268,77 +319,82 @@ struct MainWindowView: View {
 
     @ViewBuilder private var centralPane: some View {
         switch page {
-        case .records:
+        case .records, .stats:
             HStack {
-                Text("记录").font(.title.bold())
-                Spacer()
-                Button("补录专注") { date = Date(); showingBackfillSheet = true }
-                    .disabled(history.session.storageError != nil)
+                if page == .records { tools }
+                TextField("搜索记录", text: $search).textFieldStyle(.roundedBorder)
+                Menu(selectedCategory ?? "标签") {
+                    Button("所有标签") { selectedCategory = nil }
+                    ForEach(timer.state.allTags, id: \.self) { tag in Button(tag) { selectedCategory = tag } }
+                }.frame(maxWidth: 86)
+                Button { showingBackfillSheet = true } label: { Image(systemName: "plus.circle").font(.title2) }
+                    .buttonStyle(.plain).disabled(history.session.storageError != nil).help("补录专注")
             }
-            let rows = visibleRecords
-            recordHeader(count: rows.count)
-            recordList(rows: rows)
-        case .stats:
-            heading
-            HStack(alignment: .top, spacing: 22) {
-                summaryPanel.frame(width: 265)
-                chart
-            }.frame(height: 228)
-            Divider()
-            let rows = visibleRecords
-            let notes = history.reviewStats(period: period, date: date).reflections
-            recordHeader(count: rows.count)
-            recordList(rows: rows)
-            if !notes.isEmpty { reflectionsStrip(notes) }
+            recordList(rows: visibleRecords)
         case .projects:
+            tools
             todoPanel
         default:
             taskPane
         }
     }
 
-    private var chart: some View {
-        FocusChart(summary: filtered, styles: timer.state.categoryStyles, activity: timer.windowActivity,
-                   period: period, onDay: { date = $0; period = .day }, onRecord: { editing = $0 })
-    }
-
     private var activityPane: some View {
-        VStack(spacing: 18) {
+        ScrollView {
+          VStack(spacing: 17) {
+            HStack {
+                if page == .stats { tools }
+                Spacer()
+                Button { expandedTimer = true } label: {
+                    GardenArt(name: "PixelTomato", activity: timer.windowActivity).frame(width: 30, height: 30)
+                }.buttonStyle(.plain).help("进入专注视图").accessibilityLabel("专注视图")
+            }
             PixelActivity(activity: history.activity, today: history.calendarDay, date: date) {
                 date = $0
                 period = .day
             }
-            Picker("时间范围", selection: $period) {
-                ForEach(FocusPeriod.allCases) { Text($0.rawValue).tag($0) }
-            }.pickerStyle(.segmented).labelsHidden()
+            HStack(spacing: 3) {
+                ForEach(FocusPeriod.allCases) { choice in
+                    Button { period = choice } label: {
+                        Text(choice == .day ? "天" : choice.rawValue)
+                            .frame(maxWidth: .infinity, minHeight: 23)
+                            .background(period == choice ? Garden.surface : .clear, in: Capsule())
+                            .contentShape(Rectangle())
+                    }.buttonStyle(.plain).accessibilityLabel(choice.rawValue + "视图").accessibilityValue(period == choice ? "已选择" : "")
+                }
+            }.padding(3).background(Garden.surfaceMuted, in: Capsule())
             HStack {
                 Button { step(-1) } label: { Image(systemName: "chevron.left.circle.fill") }
                     .accessibilityLabel("上一" + period.rawValue)
                 Spacer()
                 VStack(spacing: 5) {
                     Button(dateTitle) { date = Date() }.font(.caption).foregroundColor(Garden.muted).help("回到今天")
-                    Text(focusDuration(TimeInterval(summary.totals.reportedSeconds))).font(.system(size: 25, weight: .semibold, design: .rounded))
+                    Text(summary.totals.reportedSeconds == 0 ? "0分钟" : focusDuration(TimeInterval(summary.totals.reportedSeconds))).font(.system(size: 25, weight: .semibold, design: .rounded))
                 }
                 Spacer()
                 Button { step(1) } label: { Image(systemName: "chevron.right.circle.fill") }
                     .accessibilityLabel("下一" + period.rawValue).disabled(summary.interval.end > Date())
             }.font(.title2).buttonStyle(.plain)
-            chart.frame(maxHeight: .infinity)
-            Button { navigate(.stats) } label: {
-                HStack {
-                    GardenArt(name: "PixelSprout", activity: timer.windowActivity).frame(width: 28, height: 24)
-                    Text("查看详细统计")
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                }.font(.callout).foregroundColor(Garden.red).contentShape(Rectangle())
-            }.buttonStyle(.plain)
-        }.padding(20).frame(maxHeight: .infinity).background(Garden.cardSurface)
+            ActivityPlot(summary: summary, period: period) { target in
+                date = target
+                period = period == .year ? .month : .day
+            }.frame(height: 190)
+            if historyTab {
+                DisclosureGroup("分类与复盘", isExpanded: $details) {
+                    summaryPanel
+                    Button("记一句") { reflectionSeedTodo = nil; showingReflectionSheet = true }
+                    let notes = history.reviewStats(period: period, date: date).reflections
+                    if !notes.isEmpty { reflectionsStrip(notes) }
+                }
+            }
+          }.padding(18)
+        }.background(Garden.cardSurface)
     }
 
     private var tasks: [FocusTodo] {
         let today = history.calendarDay
         if page == .done {
-            return timer.state.todos.filter { $0.isCompleted && !$0.isArchivedBySync }
+            return timer.state.todos.filter { $0.isCompleted && !$0.isArchivedBySync && (doneQuery.isEmpty || $0.title.localizedCaseInsensitiveContains(doneQuery)) }
                 .sorted { ($0.completedAt ?? $0.createdAt) > ($1.completedAt ?? $1.createdAt) }
         }
         let filtered = timer.state.pendingTodos.filter { item in
@@ -354,72 +410,101 @@ struct MainWindowView: View {
     private var taskPane: some View {
         let rows = tasks
         return VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 12) {
-                Text(page.rawValue).font(.title.bold())
-                Text("\(rows.count)").font(.callout.monospacedDigit()).foregroundColor(Garden.muted)
-                Spacer()
-                if page != .done {
-                    Menu {
-                        Picker("排序方式", selection: $order) {
-                            ForEach(TaskOrder.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                        }
-                    } label: { Image(systemName: "arrow.up.arrow.down") }
-                        .menuStyle(.borderlessButton).frame(width: 42).help("排序方式").accessibilityLabel("排序方式")
-                    Button { editTask(nil) } label: { Image(systemName: "plus.circle.fill").font(.title2) }
-                        .buttonStyle(.plain).foregroundColor(Garden.red)
-                        .disabled(history.session.storageError != nil).help("新建任务").accessibilityLabel("新建任务")
-                        .keyboardShortcut("n", modifiers: .command)
+            HStack(spacing: 10) {
+                tools
+                if page == .done {
+                    TextField("搜索已完成任务", text: $doneQuery).textFieldStyle(.roundedBorder)
                 }
-                Button { expandedTimer = true } label: { Image(systemName: "viewfinder").font(.title2) }
-                    .buttonStyle(.plain).help("专注视图").accessibilityLabel("专注视图")
-            }.frame(height: 38)
-            if page == .tags {
-                HStack {
-                    Menu(taskTag.map { "#" + $0 } ?? "全部标签") {
-                        Button("全部标签") { taskTag = nil }
-                        ForEach(timer.state.knownTags, id: \.self) { tag in
-                            Button("#" + tag) { taskTag = tag }
-                        }
-                    }.frame(maxWidth: 180)
-                    Spacer()
-                    Button("查看相关记录") {
-                        let tag = taskTag
-                        navigate(.records)
-                        selectedCategory = tag
+                Spacer(minLength: 0)
+                if page == .tags && taskTag == nil {
+                    Button(editingTags ? "完成" : "编辑") { editingTags.toggle() }
+                } else {
+                    if page != .done {
+                        Menu {
+                            Picker("排序方式", selection: $order) {
+                                ForEach(TaskOrder.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                            }
+                        } label: { Image(systemName: "arrow.up.arrow.down") }
+                            .menuStyle(.borderlessButton).frame(width: 40).accessibilityLabel("排序方式")
                     }
+                    Button { editTask(nil) } label: { Image(systemName: "plus.circle").font(.title2) }
+                        .buttonStyle(.plain).foregroundColor(Garden.red).help("新建任务").accessibilityLabel("新建任务")
+                        .disabled(history.session.storageError != nil).keyboardShortcut("n", modifiers: .command)
                 }
-            }
-            if page == .today {
-                HStack {
-                    Image(systemName: "plus").foregroundColor(Garden.muted)
-                    TextField("快速添加任务，支持 #标签", text: $quickTitle).textFieldStyle(.plain)
-                        .onSubmit { quickAdd() }
-                    if !quickTitle.isEmpty {
-                        Button { quickAdd() } label: { Image(systemName: "return") }.buttonStyle(.plain)
-                            .accessibilityLabel("添加任务")
-                    }
-                }.padding(11).background(Garden.surface).cornerRadius(Garden.cornerSmall)
-                    .disabled(history.session.storageError != nil)
-            }
-            if rows.isEmpty {
-                VStack(spacing: 12) {
-                    GardenArt(name: "PixelSprout", activity: timer.windowActivity).frame(width: 58, height: 54)
-                    Text(emptyText).foregroundColor(Garden.muted)
-                    if page == .today || page == .upcoming {
-                        Button("新建任务") { editTask(nil) }.disabled(history.session.storageError != nil)
-                    }
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            }.frame(height: 32)
+            if page == .tags && taskTag == nil {
+                tagIndex
             } else {
-                ScrollView {
-                    LazyVStack(spacing: 5) {
-                        ForEach(rows) { item in
-                            planRow(item)
-                            Divider().padding(.leading, 40)
+                if let tag = taskTag {
+                    HStack {
+                        Button("‹  #" + tag) { taskTag = nil }
+                        Spacer()
+                        Button("查看相关记录") { navigate(.records); selectedCategory = tag }
+                    }
+                }
+                if rows.isEmpty {
+                    VStack(spacing: 10) {
+                        GardenArt(name: "PixelSprout", activity: timer.windowActivity).frame(width: 52, height: 48)
+                        Text(emptyText).font(.callout).foregroundColor(Garden.muted)
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 2) {
+                            ForEach(rows.indices, id: \.self) { index in
+                                if page == .done && startsMonth(rows, index) {
+                                    Text((rows[index].completedAt ?? rows[index].createdAt).formatted(.dateTime.year().month(.wide)))
+                                        .font(.headline).padding(.vertical, 7)
+                                }
+                                planRow(rows[index]).id(rows[index].id)
+                                Divider().padding(.leading, 36)
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    private func startsMonth(_ rows: [FocusTodo], _ i: Int) -> Bool {
+        i == 0 || !Calendar.current.isDate(rows[i].completedAt ?? rows[i].createdAt,
+            equalTo: rows[i-1].completedAt ?? rows[i-1].createdAt, toGranularity: .month)
+    }
+
+    private var tagIndex: some View {
+        let saved = savedTags.components(separatedBy: "\n")
+        let tags = FocusRecord.normalizedTags(timer.state.knownTags + saved)
+        return ScrollView {
+            VStack(spacing: 12) {
+                HStack {
+                    TextField("添加标签", text: $newTagName).textFieldStyle(.plain).onSubmit(addTag)
+                    Button(action: addTag) { Image(systemName: "plus.circle").font(.title2) }.buttonStyle(.plain)
+                }.padding(10).background(Garden.surface).cornerRadius(9)
+                ForEach(tags, id: \.self) { tag in
+                    HStack {
+                        Button { taskTag = tag } label: {
+                            HStack {
+                                Text("#").foregroundColor(Garden.muted)
+                                Text(tag)
+                                Spacer()
+                                Text(String(timer.state.pendingTodos.filter { row in
+                                    row.tags.contains { FocusRecord.sameTag($0, tag) }
+                                }.count)).font(.caption).padding(6).background(Garden.surfaceMuted, in: Circle())
+                            }.contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                        if editingTags && !timer.state.knownTags.contains(tag) {
+                            Button("移除") { savedTags = saved.filter { $0 != tag }.joined(separator: "\n") }
+                        }
+                    }.padding(.horizontal, 6)
+                }
+            }
+        }
+    }
+
+    private func addTag() {
+        let new = newTagName.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "#")))
+        guard !new.isEmpty else { return }
+        savedTags = FocusRecord.normalizedTags(savedTags.components(separatedBy: "\n") + [new]).joined(separator: "\n")
+        newTagName = ""
     }
 
     private var emptyText: String {
@@ -431,18 +516,14 @@ struct MainWindowView: View {
         }
     }
 
-    private func quickAdd() {
-        let input = FocusTodo.parseInput(quickTitle)
-        guard !input.title.isEmpty else { return }
-        deleteError = timer.saveTask(nil, title: input.title, tags: input.tags, plan: TaskPlan(), select: true)
-        if deleteError == nil { quickTitle = "" }
-    }
-
     private func planRow(_ item: FocusTodo) -> some View {
         let start: (() -> Void)? = item.isCompleted || history.session.phase != .idle ? nil : {
             guard timer.state.phase == .idle, timer.state.validTodo(for: item.id) != nil else { return }
             timer.selectCurrentTodo(item.id)
-            if timer.state.currentTodoID == item.id { timer.startWork() }
+            if timer.state.currentTodoID == item.id {
+                timer.startWork()
+                expandedTimer = timer.state.phase == .work
+            }
         }
         return PlanRow(todo: item, seconds: history.activity.byTask[item.id, default: 0],
                 project: timer.state.project(for: item.projectID)?.name,
@@ -488,43 +569,16 @@ struct MainWindowView: View {
         deleteError = timer.deleteRecord(id: record.id)
         if deleteError == nil { clearStaleFilter() }
     }
-    private var heading: some View {
-        HStack(alignment: .center) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(period == .day ? (Calendar.current.isDateInToday(date) ? "今天，把时间留给了什么？" : "这一天，把时间留给了什么？") : period == .week ? "这一周的专注时光" : "这个月，留下的点点滴滴")
-                    .font(.system(size: 25, weight: .semibold))
-                    .lineLimit(1).minimumScaleFactor(0.8)
-                HStack(spacing: 10) {
-                    Button { step(-1) } label: { GardenActionIcon(name: "chevron.left", pointSize: 12) }
-                        .help("上一\(period.rawValue)").accessibilityLabel("上一\(period.rawValue)")
-                    Text(dateTitle).font(.system(size: 13))
-                    Button { step(1) } label: { GardenActionIcon(name: "chevron.right", pointSize: 12) }
-                        .disabled(summary.interval.end > Date()).help("下一\(period.rawValue)").accessibilityLabel("下一\(period.rawValue)")
-                    if !summary.interval.contains(Date()) { Button("回到今天") { date = Date() } }
-                }.buttonStyle(.plain).foregroundColor(Garden.muted)
-            }
-            Spacer()
-            HStack(spacing: 3) {
-                ForEach(FocusPeriod.allCases) { option in
-                    Button { period = option } label: {
-                        Text(option.rawValue).font(.system(size: 15, weight: .medium))
-                            .frame(width: 46, height: 30)
-                            .foregroundColor(period == option ? Garden.onAccent : Garden.ink)
-                            .background(period == option ? Garden.redFill : .clear).cornerRadius(7)
-                    }.buttonStyle(.plain).accessibilityLabel("\(option.rawValue)视图")
-                }
-            }.padding(3).background(Garden.pillTrack).cornerRadius(9)
-        }
-    }
     private var dateTitle: String {
         let format = DateFormatter(); format.locale = Locale(identifier: "zh_CN")
         format.dateFormat = period == .month ? "yyyy年 M月" : "M月d日"
         if period == .week { return "\(format.string(from: summary.interval.start)) — \(format.string(from: summary.interval.end.addingTimeInterval(-1)))" }
+        if period == .year { format.dateFormat = "yyyy年" }
         if period == .day { format.dateFormat = "yyyy年 M月d日 EEEE" }
         return format.string(from: date)
     }
     private func step(_ value: Int) {
-        if let next = Calendar.current.date(byAdding: period == .week ? .day : period.component, value: period == .week ? value * 7 : value, to: date) { date = next }
+        if let next = Calendar.current.date(byAdding: period == .week ? .day : period.component, value: period == .week ? value * 7 : value, to: date) { date = min(Date(), next) }
     }
     /// Selection and toggle-off use the same identity as `clearStaleFilter` and the chart
     /// filter. Plain `==` missed equivalent spellings ("Straße"/"STRASSE"), leaving the
@@ -536,10 +590,10 @@ struct MainWindowView: View {
     private var summaryPanel: some View {
         let stats = history.reviewStats(period: period, date: date)
         return VStack(alignment: .leading, spacing: 8) {
-            Text(period == .day ? (Calendar.current.isDateInToday(date) ? "今日专注" : "当日专注") : period == .week ? "本周专注" : "本月专注")
+            Text(period == .day ? (Calendar.current.isDateInToday(date) ? "今日专注" : "当日专注") : period == .week ? "本周专注" : period == .year ? "本年专注" : "本月专注")
                 .font(.system(size: 12))
                 .foregroundColor(Garden.muted)
-            Text(focusDuration(TimeInterval(summary.totals.reportedSeconds)))
+            Text(summary.totals.reportedSeconds == 0 ? "0分钟" : focusDuration(TimeInterval(summary.totals.reportedSeconds)))
                 .font(.system(size: 36, weight: .semibold, design: .rounded))
                 .foregroundColor(Garden.red)
                 .minimumScaleFactor(0.72)
@@ -1275,38 +1329,6 @@ struct MainWindowView: View {
         if todoDraftError == nil { newTodoTitle = "" }
     }
 
-    private func recordHeader(count: Int) -> some View {
-        HStack(spacing: 8) {
-            Text(historyTab ? "所有专注记录" : "专注记录").font(.system(size: 17, weight: .semibold))
-            if let category = selectedCategory {
-                Button { selectedCategory = nil } label: { Label(category, systemImage: "xmark.circle.fill") }.buttonStyle(.plain).font(.caption).foregroundColor(Garden.red)
-            }
-            Text("\(count) 段").font(.caption).foregroundColor(Garden.muted)
-            Spacer()
-            if !historyTab {
-                Button("+ 补录") {
-                    showingBackfillSheet = true
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(history.session.storageError != nil)
-                Button("记一句") {
-                    reflectionSeedTodo = nil
-                    showingReflectionSheet = true
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(history.session.storageError != nil)
-            }
-            if historyTab {
-                Menu(selectedCategory ?? "所有标签") {
-                    Button("所有标签") { selectedCategory = nil }
-                    ForEach(timer.state.allTags, id: \.self) { tag in Button(tag) { selectedCategory = tag } }
-                }.frame(width: 140)
-                TextField("搜索名称或标签", text: $search).textFieldStyle(.roundedBorder).frame(width: 190)
-            }
-        }
-    }
     private struct RecordSection: Identifiable {
         let id: String
         let records: [FocusRecord]
@@ -1378,9 +1400,9 @@ private struct RecordRowView: View {
     var body: some View {
         HStack(spacing: 10) {
             Circle().fill(Garden.color(record.category, styles: categoryStyles)).frame(width: 8, height: 8)
-            recordInformation.frame(maxWidth: .infinity, alignment: .leading)
+            Button(action: onEdit) { recordInformation.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle()) }.buttonStyle(.plain)
             Text(focusDuration((historyTab ? record.seconds : record.seconds(in: summaryInterval)).rounded()))
-                .font(.system(size: 13).monospacedDigit()).frame(width: 72, alignment: .trailing)
+                .font(.system(size: 13).monospacedDigit()).foregroundColor(Garden.red).fixedSize()
             Button(action: onDelete) {
                 GardenActionIcon(name: "trash", color: Garden.red)
             }.buttonStyle(.plain)
@@ -1401,15 +1423,7 @@ private struct RecordRowView: View {
 
     @ViewBuilder
     private var recordInformation: some View {
-        if historyTab {
-            HStack(spacing: 12) {
-                recordTimestamp.frame(width: 115, alignment: .leading)
-                Text(record.name).font(.system(size: 15)).lineLimit(1).help(record.name)
-                Spacer(minLength: 8)
-                recordTags.frame(maxWidth: 140, alignment: .trailing)
-                recordBadge
-            }
-        } else {
+        Group {
             // Give the name the full flexible column; metadata no longer competes with
             // it in one line at the minimum window width.
             VStack(alignment: .leading, spacing: 5) {
@@ -1463,7 +1477,7 @@ private struct RecordRowView: View {
 struct TimerCard: View {
     @ObservedObject var timer: TBTimer
     @Binding var expanded: Bool
-    let add: () -> Void
+    let pick: () -> Void
     static func isPrimaryActionDisabled(phase: FocusPhase, storageError: String?) -> Bool {
         storageError != nil && phase == .idle
     }
@@ -1471,7 +1485,7 @@ struct TimerCard: View {
     var body: some View {
         VStack(spacing: 10) {
             if timer.state.phase == .idle {
-                FocusLaunchCard(timer: timer, add: add) {
+                FocusLaunchCard(timer: timer, pick: pick) {
                     if timer.state.phase == .work { expanded = true }
                 }
             } else {
@@ -1499,7 +1513,7 @@ struct TimerCard: View {
                 }
                 Spacer(minLength: 0)
                 if timer.state.isTiming {
-                    Text(timer.timeLeft).font(.system(size: 25, weight: .semibold, design: .rounded).monospacedDigit())
+                    Text(timer.displayClock).font(.system(size: 25, weight: .semibold, design: .rounded).monospacedDigit())
                 }
                 Button(timer.state.isTiming ? (timer.state.paused ? "继续" : "暂停") : timer.state.needsAttention ? "查看提醒" : "开始") {
                     timer.primaryAction()
@@ -1531,155 +1545,31 @@ struct TimerCard: View {
 
 struct ExpandedTimer: View {
     @ObservedObject var timer: TBTimer
+    let pick: () -> Void
     let close: () -> Void
-    @State private var showCancelConfirm = false
-    // Opening the cancel dialog freezes the clock (see the popover): a completion behind
-    // the modal would turn 「放弃这段」 into a silent no-op that keeps the record anyway.
-    @State private var cancelWasPaused = false
-    @State private var hideControls = false
-
-    private var quiet: Bool {
-        hideControls && timer.state.isTiming && !timer.state.paused && timer.storageError == nil
-    }
-
-    private var adjustable: Bool {
-        timer.state.phase == .work && timer.state.timingMode != .countUp &&
-        !timer.state.reachedTarget && timer.state.activeAssistantFocusID == nil
-    }
-
-    private func adjustment(_ minutes: Int) -> some View {
-        let title = minutes > 0 ? "本轮增加 5 分钟" : "本轮减少 5 分钟"
-        return Button { timer.adjustWork(byMinutes: minutes) } label: {
-            Image(systemName: minutes > 0 ? "plus.circle.fill" : "minus.circle.fill")
-                .font(.system(size: 25)).foregroundColor(Garden.red)
-        }.buttonStyle(.plain).help(title).accessibilityLabel(title)
-            .disabled(timer.storageError != nil || !timer.state.canAdjustWork(byMinutes: minutes, at: timer.now))
-    }
+    @State private var confirm = false
+    @State private var paused = false
+    @State private var returningFromBreak = false
 
     var body: some View {
-        VStack(spacing: 12) {
-            HStack {
-                Text("今日专注 " + focusDuration(timer.todaySeconds)).font(.callout).foregroundColor(Garden.muted)
-                Spacer()
-                Button("收起", action: close).keyboardShortcut(.cancelAction)
-            }
-            if timer.state.phase == .idle {
-                FocusPicker(timer: timer).frame(maxWidth: 330)
-                if timer.state.currentTodo == nil {
-                    TextField("准备专注什么？", text: Binding(get: { timer.eventName }, set: timer.setEventName))
-                        .textFieldStyle(.roundedBorder).frame(width: 300).disabled(timer.storageError != nil)
-                }
-            } else {
-                Text(timer.state.name).font(.title3).lineLimit(1)
-            }
-            if timer.state.isTiming && !timer.state.paused {
-                Button { hideControls.toggle() } label: {
-                    PixelDial(timer: timer).contentShape(Circle())
-                }.buttonStyle(.plain)
-                    .accessibilityLabel(quiet ? "显示操作栏" : "隐藏操作栏")
-                    .help(quiet ? "点按表盘显示操作栏" : "点按表盘隐藏操作栏")
-            } else {
-                PixelDial(timer: timer)
-            }
-            HStack(spacing: 10) {
-                Text(timer.phaseLabel)
-                if let deadline = timer.state.deadline, timer.state.isTiming {
-                    Label(deadline.formatted(date: .omitted, time: .shortened), systemImage: "flag")
-                        .monospacedDigit().help("预计到点时间")
-                }
-            }.foregroundColor(Garden.muted)
-            HStack(spacing: 26) {
-                if adjustable && !quiet { adjustment(-5) }
-                Text(timer.state.isTiming ? timer.timeLeft : timer.state.needsAttention ? "完成" : timer.nextSessionTimingMode == .countUp ? "00:00" : "\(timer.workIntervalLength):00")
-                    .font(.system(size: 58, weight: .medium, design: .rounded).monospacedDigit()).foregroundColor(Garden.red)
-                if adjustable && !quiet { adjustment(5) }
-            }
-            if !timer.state.isTiming && !timer.state.needsAttention {
-                if timer.nextSessionTimingMode != .countUp { FocusDurationRail(timer: timer).frame(maxWidth: 388) }
-                Picker("本段模式", selection: $timer.nextSessionTimingMode) {
-                    Text("倒计时").tag(FocusTimingMode.fixed)
-                    Text("正计时").tag(FocusTimingMode.countUp)
-                    Text("柔性顺延（仅本段）").tag(FocusTimingMode.gentle)
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 310)
-                .labelsHidden()
-                .disabled(timer.storageError != nil)
-            }
-            VStack(spacing: 10) {
-                if timer.state.phase == .work && timer.state.timingMode == .gentle && timer.state.reachedTarget {
-                    Button { timer.finishGentleWork() } label: {
-                        Text("完成专注（顺延结束）").frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(GardenPrimaryButtonStyle())
-                    .disabled(timer.storageError != nil)
-                }
-                Button { timer.primaryAction() } label: {
-                    Text(timer.state.isTiming ? (timer.state.paused ? "继续专注" : "暂停") : timer.state.needsAttention ? "查看提醒" : "开始专注")
-                        .frame(maxWidth: .infinity)
-                }.buttonStyle(GardenPrimaryButtonStyle())
-                    .disabled(TimerCard.isPrimaryActionDisabled(phase: timer.state.phase, storageError: timer.storageError))
-                if timer.state.isTiming {
-                    HStack(spacing: 10) {
-                        if !(timer.state.phase == .work && timer.state.timingMode == .gentle && timer.state.reachedTarget) {
-                            Button {
-                                if timer.state.phase == .rest {
-                                    timer.skipRest()
-                                } else {
-                                    timer.endWork()
-                                }
-                            } label: {
-                                Text(timer.state.phase == .work ? "结束并记录" : "跳过休息").frame(maxWidth: .infinity)
-                            }.buttonStyle(.bordered)
-                                .disabled(timer.state.phase == .rest && timer.storageError != nil)
-                        }
-                        if timer.state.phase == .rest {
-                            Button { timer.stop() } label: {
-                                Text("结束本组").frame(maxWidth: .infinity)
-                            }.buttonStyle(.bordered).foregroundColor(Garden.muted)
-                        }
-                        if timer.state.phase == .work {
-                            Button {
-                                cancelWasPaused = timer.state.paused
-                                if timer.freezeForCancel() { showCancelConfirm = true }
-                            } label: {
-                                Text("取消专注").frame(maxWidth: .infinity)
-                            }.buttonStyle(.bordered).foregroundColor(Garden.muted)
-                                .help("丢弃这段专注，不保存为记录")
-                        }
-                    }
-                }
-            }.frame(maxWidth: 340)
-                .opacity(quiet ? 0 : 1).allowsHitTesting(!quiet).accessibilityHidden(quiet)
-                .disabled(quiet)
-            if let error = timer.storageError {
-                VStack(spacing: 8) {
-                    Text(error)
-                        .font(.caption)
-                        .foregroundColor(Garden.red)
-                        .multilineTextAlignment(.center)
-                    HStack(spacing: 10) {
-                        Button(timer.storageRetryTitle) { timer.retryStorage() }
-                        Button("打开记录文件夹") { timer.openRecordsFolder() }
-                    }
-                    .font(.caption)
-                }
-                .frame(maxWidth: 380)
-            }
-        // Height follows the content: a fixed frame smaller than the work-state stack
-        // clipped the caption against the sheet edge on both earlier attempts.
-        }.padding(28).frame(width: 540)
-            .background(Garden.paper).foregroundColor(Garden.ink).accentColor(Garden.redFill)
-            .onChange(of: timer.state.phase) { phase in
-                hideControls = false
-                if phase == .idle && timer.storageError == nil { close() }
-            }
-            .onChange(of: timer.state.paused) { _ in hideControls = false }
-            .onChange(of: timer.state.reachedTarget) { _ in hideControls = false }
-            .alert("取消这段专注？", isPresented: $showCancelConfirm) {
-                Button("继续专注", role: .cancel) { if !cancelWasPaused { timer.togglePause() } }.keyboardShortcut(.cancelAction)
-                Button("放弃这段", role: .destructive) { timer.cancel() }
-            } message: { Text(cancelFocusMessage(timer.state)) }
+        FocusStage(timer: timer, compact: false, pick: pick, cancel: {
+            paused = timer.state.paused
+            confirm = timer.freezeForCancel()
+        }) {
+            Button(action: close) { Image(systemName: "xmark").font(.title3) }
+                .accessibilityLabel("收起专注视图")
+        }
+        .onExitCommand(perform: close)
+        .onAppear { returningFromBreak = timer.independentBreak }
+        .onChange(of: timer.independentBreak) { if $0 { returningFromBreak = true } }
+        .onChange(of: timer.state.phase) { phase in
+            if phase == .idle && !returningFromBreak && timer.storageError == nil { close() }
+            if phase != .rest { returningFromBreak = false }
+        }
+        .alert("取消这段专注？", isPresented: $confirm) {
+            Button("继续专注", role: .cancel) { if !paused && timer.state.paused { timer.togglePause() } }
+            Button("放弃这段", role: .destructive) { timer.cancel() }
+        } message: { Text(cancelFocusMessage(timer.state)) }
     }
 }
 
@@ -1693,6 +1583,33 @@ struct MainSettings: View {
     @AppStorage(TomyPetController.showKey) private var showDesktopPet = true
     @AppStorage(TomyPetController.sizeKey) private var tomyPetSize = TomyPetSize.medium.rawValue
     @AppStorage(TomyPetController.lockedKey) private var tomyPetLocked = false
+    @State private var section: Section?
+    @AppStorage("focus24HourClock") private var use24 = true
+    @AppStorage("raiseReminder") private var raiseReminder = true
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @State private var exportMessage = ""
+    @State private var importing = false
+
+    private enum Section: String, CaseIterable {
+        case look = "外观", time = "日期与时间", focus = "专注计时器", reminders = "提醒"
+        case shield = "干扰拦截", pet = "桌面伴侣", data = "数据管理", system = "系统与快捷键"
+        case assistant = "助手与授权", about = "关于"
+        var symbol: String {
+            switch self {
+            case .look: return "paintbrush"
+            case .time: return "calendar"
+            case .focus: return "timer"
+            case .reminders: return "bell"
+            case .shield: return "shield"
+            case .pet: return "leaf"
+            case .data: return "externaldrive"
+            case .system: return "keyboard"
+            case .assistant: return "sparkles"
+            case .about: return "info.circle"
+            }
+        }
+    }
+
     @State private var easterEggTapCount = 0
     @State private var lastEasterEggTap = Date.distantPast
     @State private var easterEggNotice: String?
@@ -1710,93 +1627,170 @@ struct MainSettings: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack { Text("设置").font(.title2); Spacer(); Button("完成", action: close).keyboardShortcut(.cancelAction) }
+        VStack(spacing: 14) {
+            HStack {
+                Button { section = nil } label: { Image(systemName: "chevron.left") }
+                    .opacity(section == nil ? 0 : 1).disabled(section == nil)
+                Spacer()
+                Text(section?.rawValue ?? "设置").font(.headline)
+                Spacer()
+                Button(action: close) { Image(systemName: "xmark.circle").font(.title2) }.accessibilityLabel("关闭设置")
+            }.buttonStyle(.plain)
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    Label("专注计时器", systemImage: "timer").font(.headline)
-                    GardenNumberInputRow(title: "专注", value: $timer.workIntervalLength, range: 1...180, unit: "分钟")
-                    GardenNumberInputRow(title: "短休息", value: $timer.shortRestIntervalLength, range: 1...60, unit: "分钟")
-                    GardenNumberInputRow(title: "长休息", value: $timer.longRestIntervalLength, range: 1...60, unit: "分钟")
-                    GardenNumberInputRow(title: "每组", value: $timer.workIntervalsInSet, range: 1...10, unit: "个番茄")
-                    Toggle("专注完成后自动开始休息", isOn: $timer.automaticRest)
-                        .help("本机任务完成一轮并保存成功后自动休息。助手发起的专注仍需确认。")
-                    Divider()
-                    Label("外观与桌面伴侣", systemImage: "paintbrush").font(.headline)
-                    HStack(spacing: 10) {
-                        Text("外观").font(.system(size: 13))
+                if let section {
+                    VStack(alignment: .leading, spacing: 16) { content(section) }
+                        .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Garden.surface).cornerRadius(14)
+                        .transition(.move(edge: .trailing))
+                } else {
+                    VStack(spacing: 14) {
+                        HStack(spacing: 14) {
+                            GardenArt(name: "PixelTomato", activity: timer.windowActivity).frame(width: 48, height: 48)
+                            Text("TomatoBar").font(.system(size: 23, weight: .bold, design: .rounded))
+                            Spacer()
+                        }.padding(15).background(Garden.surface).cornerRadius(14)
+                        group([.look, .time, .focus, .reminders, .shield])
+                        group([.pet, .data, .system, .assistant])
+                        group([.about])
+                    }
+                }
+            }
+        }.padding(20).frame(width: 464,height: 545).background(Garden.paper)
+            .foregroundColor(Garden.ink).accentColor(Garden.redFill)
+            .animation(reduced || !animations ? nil : .easeOut(duration: 0.17), value: section)
+            .onExitCommand { if section != nil { section = nil } else { close() } }
+            .sheet(isPresented: $importing) { ManualAssistantBridgeSheet(timer: timer) { importing = false } }
+    }
+
+    private func group(_ items: [Section]) -> some View {
+        VStack(spacing: 0) {
+            ForEach(items, id: \.self) { item in
+                Button { section = item } label: {
+                    HStack {
+                        Image(systemName: item.symbol).frame(width: 22).foregroundColor(Garden.red)
+                        Text(item.rawValue)
                         Spacer()
-                        Picker("", selection: Binding(
-                            get: { AppAppearance.fromRaw(appAppearanceRaw) },
-                            set: { next in
-                                appAppearanceRaw = next.rawValue
-                                AppAppearance.apply(next)
-                            }
-                        )) {
-                            ForEach(AppAppearance.allCases, id: \.self) { mode in
-                                Text(mode.title).tag(mode)
+                        Image(systemName: "chevron.right").font(.caption).foregroundColor(Garden.muted)
+                    }.padding(.horizontal, 14).frame(height: 42).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                if item != items.last { Divider().padding(.leading, 42) }
+            }
+        }.background(Garden.surface).cornerRadius(14)
+    }
+
+    private func exportRecords() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = "TomatoBar-records.json"
+        guard panel.runModal() == .OK, let target = panel.url else { return }
+        do {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try encoder.encode(timer.state.records).write(to: target, options: .withoutOverwriting)
+            exportMessage = "记录已导出"
+        } catch { exportMessage = error.localizedDescription }
+    }
+
+    @ViewBuilder private func content(_ item: Section) -> some View {
+        switch item {
+        case .focus:
+            GardenNumberInputRow(title: "专注", value: $timer.workIntervalLength, range: 1...180, unit: "分钟")
+            GardenNumberInputRow(title: "短休息", value: $timer.shortRestIntervalLength, range: 1...60, unit: "分钟")
+            GardenNumberInputRow(title: "长休息", value: $timer.longRestIntervalLength, range: 1...60, unit: "分钟")
+            GardenNumberInputRow(title: "每组", value: $timer.workIntervalsInSet, range: 1...10, unit: "个番茄")
+            Toggle("专注完成后自动开始休息", isOn: $timer.automaticRest)
+                .help("本机任务完成一轮并保存成功后自动休息。助手发起的专注仍需确认。")
+        case .look:
+            HStack(spacing: 10) {
+                Text("外观").font(.system(size: 13))
+                Spacer()
+                Picker("", selection: Binding(
+                    get: { AppAppearance.fromRaw(appAppearanceRaw) },
+                    set: { next in
+                        appAppearanceRaw = next.rawValue
+                        AppAppearance.apply(next)
+                    }
+                )) {
+                    ForEach(AppAppearance.allCases, id: \.self) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 220)
+                .accessibilityLabel("外观")
+            }
+            .onChange(of: appAppearanceRaw) { raw in
+                AppAppearance.apply(AppAppearance.fromRaw(raw))
+            }
+            Toggle("轻微像素动画", isOn: $animations)
+        case .time:
+            Toggle("24 小时制结束时间", isOn: $use24)
+            Text("按系统时区统计，每周从星期一开始。").font(.caption)
+        case .reminders:
+            Toggle("到时提醒窗口置顶", isOn: $raiseReminder)
+            Text("所有提醒均保持静音。").font(.caption)
+        case .shield:
+            ShieldPreferences()
+        case .pet:
+            Toggle("桌面伴侣 · 番茄仔 Tomy", isOn: $showDesktopPet)
+            if showDesktopPet {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        Text("伴侣尺寸").font(.system(size: 13)).foregroundColor(Garden.muted)
+                        Picker("", selection: $tomyPetSize) {
+                            ForEach(TomyPetSize.allCases, id: \.rawValue) { preset in
+                                Text(preset.shortTitle).tag(preset.rawValue)
                             }
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
-                        .frame(width: 220)
-                        .accessibilityLabel("外观")
-                    }
-                    .onChange(of: appAppearanceRaw) { raw in
-                        AppAppearance.apply(AppAppearance.fromRaw(raw))
-                    }
-                    Divider()
-                    Toggle("桌面伴侣 · 番茄仔 Tomy", isOn: $showDesktopPet)
-                    if showDesktopPet {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 10) {
-                                Text("伴侣尺寸").font(.system(size: 13)).foregroundColor(Garden.muted)
-                                Picker("", selection: $tomyPetSize) {
-                                    ForEach(TomyPetSize.allCases, id: \.rawValue) { preset in
-                                        Text(preset.shortTitle).tag(preset.rawValue)
-                                    }
-                                }
-                                .pickerStyle(.segmented)
-                                .labelsHidden()
-                                .frame(width: 168)
-                                Spacer()
-                                Button("贴回右下角") { TomyPetController.shared?.resetToDefaultCorner() }
-                                    .font(.system(size: 12))
-                            }
-                            Toggle("锁定位置并穿透点击", isOn: $tomyPetLocked)
-                                .font(.system(size: 12.5))
-                                .help("鼠标移入自动半透明避让，按住 ⌥ 临时移动")
-                        }
-                        .padding(.leading, 18)
-                        .padding(.vertical, 2)
-                    }
-                    Toggle("轻微像素动画", isOn: $animations)
-                    Toggle("菜单栏显示计时", isOn: $timer.showTimerInMenuBar).onChange(of: timer.showTimerInMenuBar) { _ in timer.updateStatus() }
-                    LaunchAtLogin.Toggle("登录时启动")
-                    KeyboardShortcuts.Recorder("开始 / 暂停 / 继续", name: .startStopTimer)
-                    if let chatGPTFocus {
-                        Divider()
-                        ChatGPTFocusSettings(bridge: chatGPTFocus)
-                    }
-                    if let bridge {
-                        Divider()
-                        BridgeSettingsSection(bridge: bridge, timer: timer)
-                    }
-                    HStack {
-                        Button("打开记录文件夹") { timer.openRecordsFolder() }
+                        .frame(width: 168)
                         Spacer()
-                        if let notice = easterEggNotice {
-                            Text(notice).font(.caption).foregroundColor(Garden.muted).transition(.opacity)
-                        }
-                        Text("Personal · \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—")")
-                            .font(.caption).foregroundColor(Garden.muted)
-                            .contentShape(Rectangle())
-                            .onTapGesture { registerEasterEggTap() }
+                        Button("贴回右下角") { TomyPetController.shared?.resetToDefaultCorner() }
+                            .font(.system(size: 12))
                     }
+                    Toggle("锁定位置并穿透点击", isOn: $tomyPetLocked)
+                        .font(.system(size: 12.5))
+                        .help("鼠标移入自动半透明避让，按住 ⌥ 临时移动")
                 }
-                .padding(.trailing, 8)
+                .padding(.leading, 18)
+                .padding(.vertical, 2)
             }
-        }.padding(24).frame(width: 500, height: 600).background(Garden.paper).foregroundColor(Garden.ink).accentColor(Garden.redFill)
+        case .data:
+            Button("打开记录文件夹") { timer.openRecordsFolder() }
+            Button("导出全部专注记录为 JSON…", action: exportRecords)
+            Text("导出包含事件名称、标签和时间。请选择新文件名。").font(.caption)
+            if !exportMessage.isEmpty { Text(exportMessage).foregroundColor(Garden.muted) }
+            Button("导入任务与补录提案…") { importing = true }
+        case .system:
+            Toggle("菜单栏显示计时", isOn: $timer.showTimerInMenuBar).onChange(of: timer.showTimerInMenuBar) { _ in timer.updateStatus() }
+            LaunchAtLogin.Toggle("登录时启动")
+            KeyboardShortcuts.Recorder("开始 / 暂停 / 继续", name: .startStopTimer)
+        case .assistant:
+            Button("审阅助手提案…") { importing = true }
+            if let chatGPTFocus {
+                Divider()
+                ChatGPTFocusSettings(bridge: chatGPTFocus)
+            }
+            if let bridge {
+                Divider()
+                BridgeSettingsSection(bridge: bridge, timer: timer)
+            }
+        case .about:
+            HStack {
+                Text("TomatoBar").font(.headline)
+                Spacer()
+                if let notice = easterEggNotice {
+                    Text(notice).font(.caption).foregroundColor(Garden.muted).transition(.opacity)
+                }
+                Text("Personal · \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—")")
+                    .font(.caption).foregroundColor(Garden.muted)
+                    .contentShape(Rectangle())
+                    .onTapGesture { registerEasterEggTap() }
+            }
+        }
     }
 }
 
@@ -2240,3 +2234,178 @@ struct EditProjectSheet: View {
 }
 
 typealias RenameProjectSheet = EditProjectSheet
+
+
+/// Local-only, explicitly enabled focus aids. No page titles or task data leave the app.
+final class FocusShield {
+    static let appsKey = "focusHiddenBundleIDs"
+    static let sitesKey = "focusShieldDomains"
+    static let enabledKey = "focusShieldEnabled"
+    private var observation: AnyCancellable?
+    private var activation: NSObjectProtocol?
+    private var pulse: Timer?
+    private var active = false
+    private let defaults = UserDefaults.standard
+
+    static var folder: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(Bundle.main.bundleIdentifier ?? "TomatoBar", isDirectory: true)
+            .appendingPathComponent("FocusShield", isDirectory: true)
+    }
+
+    static func host(_ raw: String) -> String? {
+        let host = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let labels = host.components(separatedBy: ".")
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyz0123456789-")
+        guard host.count <= 253, labels.count >= 2, labels.allSatisfy({
+            (1...63).contains($0.count) && !$0.hasPrefix("-") && !$0.hasSuffix("-") &&
+            $0.unicodeScalars.allSatisfy { allowed.contains($0) }
+        }) else { return nil }
+        return host
+    }
+
+    init(timer: TBTimer) {
+        observation = timer.$state.map { $0.phase == .work && !$0.paused && $0.activeAssistantFocusID == nil }
+            .removeDuplicates().sink { [weak self] running in
+                self?.active = running
+                self?.pulse?.invalidate()
+                self?.writeStatus()
+                if running {
+                    self?.pulse = Timer.scheduledTimer(withTimeInterval: 12, repeats: true) { [weak self] _ in self?.writeStatus() }
+                    self?.check(NSWorkspace.shared.frontmostApplication)
+                }
+            }
+        activation = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil, queue: .main) { [weak self] notification in
+                self?.check(notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
+            }
+    }
+    deinit {
+        pulse?.invalidate()
+        if let activation { NSWorkspace.shared.notificationCenter.removeObserver(activation) }
+    }
+
+    private func check(_ app: NSRunningApplication?) {
+        guard active, defaults.bool(forKey: Self.enabledKey), let app, let id = app.bundleIdentifier,
+              id != Bundle.main.bundleIdentifier, app.activationPolicy == .regular,
+              defaults.string(forKey: Self.appsKey)?.components(separatedBy: "\n").contains(id) == true else { return }
+        if app.isActive { _ = app.hide() }
+    }
+
+    func writeStatus() {
+        guard FileManager.default.fileExists(atPath: Self.folder.appendingPathComponent("manifest.json").path) else { return }
+        let on = active && defaults.bool(forKey: Self.enabledKey)
+        let sites = (defaults.string(forKey: Self.sitesKey) ?? "").components(separatedBy: "\n").compactMap(Self.host)
+        let payload: [String: Any] = ["expires": on ? Date().addingTimeInterval(35).timeIntervalSince1970 : 0,
+                                      "domains": sites]
+        if let bytes = try? JSONSerialization.data(withJSONObject: payload) {
+            try? bytes.write(to: Self.folder.appendingPathComponent("status.json"), options: .atomic)
+        }
+    }
+
+    /// An unpacked extension is optional. Its exact host permissions come from the explicit list.
+    static func generate(sites: [String], in folder: URL) throws {
+        let matches = sites.compactMap(host).map { "*://*." + $0 + "/*" }
+        guard !matches.isEmpty else { throw CocoaError(.fileWriteInvalidFileName) }
+        let manifest: [String: Any] = [
+            "manifest_version": 3, "name": "TomatoBar · 专注遮罩", "version": "1.0",
+            "background": ["service_worker": "status.js"],
+            "content_scripts": [["matches": matches, "js": ["shield.js"], "run_at": "document_end"]]
+        ]
+        let worker = """
+        chrome.runtime.onMessage.addListener((message, sender, reply) => {
+          if (message !== 'check' || sender.id !== chrome.runtime.id) return;
+          fetch(chrome.runtime.getURL('status.json'), {cache: 'no-store'})
+            .then(r => r.json()).then(data => {
+              const host = new URL(sender.url).hostname;
+              reply(data.expires > Date.now()/1000 && data.domains.some(d => host === d || host.endsWith('.'+d)));
+            }).catch(() => reply(false));
+          return true;
+        });
+        """
+        let script = """
+        const shield = document.createElement('dialog');
+        shield.textContent = '正在专注，休息时再来看吧。';
+        shield.style.cssText = 'margin:auto;color:#fff5df;background:#842e23;border:0;width:100vw;height:100vh;max-width:none;max-height:none;text-align:center;padding-top:42vh;font:600 22px system-ui;box-sizing:border-box';
+        shield.addEventListener('cancel', event => event.preventDefault());
+        async function update() {
+          if (document.hidden) return;
+          let active = false;
+          try { active = await chrome.runtime.sendMessage('check'); } catch {}
+          if (active && !shield.open) { document.body.append(shield); shield.showModal(); }
+          if (!active && shield.open) { shield.close(); shield.remove(); }
+        }
+        document.addEventListener('visibilitychange', update);
+        setInterval(update, 2500);
+        update();
+        """
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data(worker.utf8).write(to: folder.appendingPathComponent("status.js"), options: .atomic)
+        try Data(script.utf8).write(to: folder.appendingPathComponent("shield.js"), options: .atomic)
+        try JSONSerialization.data(withJSONObject: manifest).write(to: folder.appendingPathComponent("manifest.json"), options: .atomic)
+    }
+}
+
+struct ShieldPreferences: View {
+    @AppStorage(FocusShield.enabledKey) private var enable = false
+    @AppStorage(FocusShield.appsKey) private var apps = ""
+    @AppStorage(FocusShield.sitesKey) private var sites = ""
+    @State private var domain = ""
+    @State private var info = ""
+    private var domains: [String] { sites.components(separatedBy: "\n").compactMap(FocusShield.host) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Toggle("本机专注时启用", isOn: $enable)
+            Text("暂停和休息时自动解除。助手发起的轮次不启用。").font(.caption).foregroundColor(Garden.muted)
+            Divider()
+            Text("应用").font(.headline)
+            Text("切换到选中的应用时尝试将它隐藏，保留已经打开的文档。").font(.caption)
+            ForEach(apps.split(separator: "\n").map(String.init), id: \.self) { id in
+                HStack {
+                    Text(NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)?.deletingPathExtension().lastPathComponent ?? id)
+                    Spacer()
+                    Button("移除") { apps = apps.components(separatedBy: "\n").filter { $0 != id }.joined(separator: "\n") }
+                }
+            }
+            Button("选择应用…") {
+                let panel = NSOpenPanel()
+                panel.allowedContentTypes = [.applicationBundle]
+                panel.directoryURL = URL(fileURLWithPath: "/Applications")
+                guard panel.runModal() == .OK, let url = panel.url, let id = Bundle(url: url)?.bundleIdentifier,
+                      id != Bundle.main.bundleIdentifier else { return }
+                apps = Array(Set(apps.components(separatedBy: "\n") + [id])).filter { !$0.isEmpty }.sorted().joined(separator: "\n")
+            }
+            Divider()
+            Text("网站 · Chrome 和 Edge").font(.headline)
+            Text("扩展只在指定域名和子域名上遮住页面。网页仍会加载，音频可能继续。").font(.caption)
+            ForEach(domains, id: \.self) { id in
+                HStack {
+                    Text(id)
+                    Spacer()
+                    Button("移除") { sites = domains.filter { $0 != id }.joined(separator: "\n") }
+                }
+            }
+            HStack {
+                TextField("仅输入域名，例如 example.org", text: $domain)
+                Button("添加") {
+                    guard let name = FocusShield.host(domain) else { info = "请输入有效域名"; return }
+                    sites = Array(Set(domains + [name])).sorted().joined(separator: "\n")
+                    domain = ""
+                    info = ""
+                }
+            }
+            Button("生成并显示本地扩展") {
+                do {
+                    try FocusShield.generate(sites: domains, in: FocusShield.folder)
+                    TBStatusItem.shared?.shield?.writeStatus()
+                    NSWorkspace.shared.open(FocusShield.folder)
+                    info = "已生成，等待在浏览器中加载。"
+                } catch { info = error.localizedDescription }
+            }.disabled(domains.isEmpty)
+            Text("在浏览器扩展管理页加载这个已解压的文件夹。修改域名后重新生成并重新加载扩展，刷新已有标签页。").font(.caption)
+            if !info.isEmpty { Text(info).foregroundColor(Garden.red) }
+        }.onChange(of: sites) { _ in TBStatusItem.shared?.shield?.writeStatus() }
+            .onChange(of: enable) { _ in TBStatusItem.shared?.shield?.writeStatus() }
+    }
+}

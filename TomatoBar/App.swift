@@ -29,6 +29,7 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
     private var anchorWindow: NSWindow?
     private var statusBarItem: NSStatusItem?
     private var model: TBTimer!
+    private(set) var shield: FocusShield?
     private(set) var bridgeCoordinator: BridgeCoordinator?
     private var chatGPTFocusBridge: ChatGPTFocusBridge?
     private let reminder = TBReminder()
@@ -81,6 +82,7 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
         applyAppearanceIfNeeded()
         LaunchAtLogin.migrateIfNeeded()
         model = TBTimer()
+        shield = FocusShield(timer: model)
         chatGPTFocusBridge = ChatGPTFocusBridge(timer: model)
         let bridge = BridgeCoordinator(timer: model)
         bridgeCoordinator = bridge
@@ -93,7 +95,7 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
         pet.setup()
         petController = pet
         popover.behavior = .transient
-        popover.animates = false
+        popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         popover.delegate = self
         defaultsObserver = NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification,
@@ -158,10 +160,11 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
         model?.refreshCalendarIfNeeded()
         closePopover(nil)
         if mainWindow == nil {
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1180, height: 760),
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1030, height: 740),
                 styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
             window.title = "TomatoBar · 专注时光"
             window.titlebarAppearsTransparent = true
+            window.titleVisibility = .hidden
             window.backgroundColor = Garden.paperNSColor
             window.isReleasedWhenClosed = false
             window.delegate = self
@@ -172,7 +175,7 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
             // controller's own minimum (≈0 once sizingOptions is cleared), so this must
             // run after the assignment or the window can shrink past the layout's floor.
             window.contentMinSize = Self.mainWindowMinContent
-            window.setContentSize(NSSize(width: 1180, height: 760))
+            window.setContentSize(NSSize(width: 1030, height: 740))
             window.center()
             window.setFrameAutosaveName("TomatoBarMainWindow")
             mainWindow = window

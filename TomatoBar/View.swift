@@ -195,33 +195,20 @@ private struct PopoverRouteHeightKey: PreferenceKey {
 
 struct TBPopoverView: View {
     private enum PopoverRoute: Equatable {
-        case focus, records, intervals, settings
+        case focus, records
     }
 
     @ObservedObject var timer: TBTimer
     @ObservedObject var sizingContext: PopoverSizingContext
     let bridge: BridgeCoordinator?
     @State private var route: PopoverRoute = .focus
-    @State private var intervalsReturnRoute: PopoverRoute = .focus
     @State private var naturalRouteHeight: CGFloat = 0
-    @AppStorage("gentleAnimations") private var animations = true
-    @AppStorage(AppAppearance.defaultsKey) private var appAppearanceRaw = AppAppearance.system.rawValue
-    @AppStorage(TomyPetController.showKey) private var showDesktopPet = true
-    @AppStorage(TomyPetController.sizeKey) private var tomyPetSize = TomyPetSize.medium.rawValue
-    @AppStorage(TomyPetController.lockedKey) private var tomyPetLocked = false
     @State private var editingRecord: FocusRecord?
     @State private var showingBackfillSheet = false
     @State private var selectedTag: String?
     @State private var showCancelConfirm = false
-    @State private var isAddingQuickTodo = false
-    @State private var quickTodoTitle = ""
-    @State private var quickTodoError: String?
-    @SwiftUI.FocusState private var isQuickTodoFocused: Bool
-    @State private var showingCustomTagAlert = false
-    @State private var customTagTargetTodoID: UUID?
-    @State private var isCustomTagForDraft = false
-    @State private var customTagInput = ""
-    @State private var pendingDeleteTodo: FocusTodo?
+    @State private var pickingTask = false
+    @State private var addingTask = false
     // Opening the cancel dialog freezes the clock: otherwise the timer could hit zero
     // behind the modal, addRecord fires, and 「放弃这段」 silently no-ops (phase is no
     // longer .work) leaving exactly the record the user just tried to discard.
@@ -257,8 +244,8 @@ struct TBPopoverView: View {
     }
 
     private func syncModalState() {
-        sizingContext.hasActiveAlert = showCancelConfirm || showingCustomTagAlert || pendingDeleteTodo != nil
-        sizingContext.hasActiveEditor = editingRecord != nil || showingBackfillSheet
+        sizingContext.hasActiveAlert = showCancelConfirm
+        sizingContext.hasActiveEditor = editingRecord != nil || showingBackfillSheet || pickingTask || addingTask
     }
 
     var body: some View {
@@ -268,13 +255,9 @@ struct TBPopoverView: View {
                 adaptiveScrollContainer { focusRouteView }
             case .records:
                 recordsRouteView
-            case .intervals:
-                adaptiveScrollContainer { intervalsRouteView }
-            case .settings:
-                adaptiveScrollContainer { settingsRouteView }
             }
         }
-        .padding(16)
+        .padding(route == .focus ? 0 : 16)
         .frame(width: 340)
         .background(Garden.paper)
         .foregroundColor(Garden.ink)
@@ -289,16 +272,23 @@ struct TBPopoverView: View {
         }
         .onAppear { syncModalState() }
         .onChange(of: showCancelConfirm) { _ in syncModalState() }
-        .onChange(of: showingCustomTagAlert) { _ in syncModalState() }
-        .onChange(of: pendingDeleteTodo != nil) { _ in syncModalState() }
+        .onChange(of: pickingTask) { _ in syncModalState() }
+        .onChange(of: addingTask) { _ in syncModalState() }
+        .sheet(isPresented: $pickingTask) {
+            CardTaskPicker(timer: timer, dismiss: { pickingTask = false }, create: {
+                pickingTask = false
+                DispatchQueue.main.async { addingTask = true }
+            })
+        }
+        .sheet(isPresented: $addingTask) {
+            TaskEditor(timer: timer, original: nil, initialTitle: "", upcoming: false) { _ in addingTask = false }
+        }
         .onChange(of: editingRecord != nil) { _ in syncModalState() }
         .onChange(of: showingBackfillSheet) { _ in syncModalState() }
         .onDisappear {
             syncModalState()
-            if editingRecord == nil && !showingBackfillSheet && !showCancelConfirm && !showingCustomTagAlert && pendingDeleteTodo == nil {
+            if editingRecord == nil && !showingBackfillSheet && !showCancelConfirm && !pickingTask && !addingTask {
                 route = .focus
-                intervalsReturnRoute = .focus
-                isAddingQuickTodo = false
             }
         }
         .sheet(isPresented: $showingBackfillSheet) {
@@ -311,42 +301,6 @@ struct TBPopoverView: View {
                 .keyboardShortcut(.cancelAction)
             Button("放弃这段", role: .destructive) { timer.cancel() }
         } message: { Text(cancelFocusMessage(timer.state)) }
-        .alert("删除这条待办？", isPresented: Binding(
-            get: { pendingDeleteTodo != nil },
-            set: { if !$0 { pendingDeleteTodo = nil } }
-        ), presenting: pendingDeleteTodo) { todo in
-            Button("取消", role: .cancel) { pendingDeleteTodo = nil }.keyboardShortcut(.cancelAction)
-            Button("删除待办", role: .destructive) {
-                timer.deleteTodo(id: todo.id)
-                pendingDeleteTodo = nil
-            }
-        } message: { todo in
-            Text(DeleteConfirmation.todoMessage(todo, in: timer.state))
-        }
-        .alert("自定义新标签", isPresented: $showingCustomTagAlert) {
-            TextField("输入新标签名称", text: $customTagInput)
-            Button("确定") {
-                let tag = customTagInput.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "#"))
-                if !tag.isEmpty {
-                    if isCustomTagForDraft {
-                        let current = timer.state.draftTags
-                        if !current.contains(where: { FocusRecord.sameTag($0, tag) }) {
-                            timer.setDraftTags(current + [tag])
-                        }
-                    } else if let id = customTagTargetTodoID {
-                        timer.setTodoTags(id: id, tags: [tag])
-                    }
-                }
-                customTagInput = ""
-                customTagTargetTodoID = nil
-                isCustomTagForDraft = false
-            }
-            Button("取消", role: .cancel) {
-                customTagInput = ""
-                customTagTargetTodoID = nil
-                isCustomTagForDraft = false
-            }
-        }
         // P16: the other window's edit or delete can empty out the tag this filter
         // points at. Re-check it whenever the shared record list changes, not only
         // after this view's own save.
@@ -354,222 +308,23 @@ struct TBPopoverView: View {
     }
 
     private var focusRouteView: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                GardenArt(name: "PixelTomato", activity: timer.windowActivity)
-                    .frame(width: 26, height: 26)
-                Text("TomatoBar")
-                    .font(.system(size: 18, weight: .bold, design: .rounded))
-                Spacer()
-                Text(timer.phaseLabel)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(Garden.muted)
-                Button {
-                    withAnimation(.easeInOut(duration: 0.16)) { route = .settings }
-                } label: {
-                    GardenActionIcon(name: "gearshape", pointSize: 13, color: Garden.muted, targetSize: 24)
-                }
-                .buttonStyle(.plain)
-                .help("设置")
-                .accessibilityLabel("设置")
-            }
-
-            if canPrepareNext {
-                focusTargetSelection
-            } else {
-                HStack(spacing: 6) {
-                    Text(timer.state.name)
-                        .font(.system(size: 15, weight: .medium))
-                        .lineLimit(2)
-                    if !timer.state.activeTags.isEmpty {
-                        Text(timer.state.activeTags.map { "#\($0)" }.joined(separator: " "))
-                            .font(.caption2)
-                            .foregroundColor(Garden.color(timer.state.activeTags.first ?? "", styles: timer.state.categoryStyles))
-                    }
-                }
-            }
-
-            if timer.state.isTiming {
-                if timer.state.phase == .work && timer.state.timingMode == .gentle && timer.state.reachedTarget {
-                    Text("已达目标 · 顺延记录中")
-                        .font(.caption.weight(.medium))
-                        .foregroundColor(Garden.red)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 3)
-                        .background(Garden.red.opacity(0.10))
-                        .cornerRadius(Garden.cornerSmall)
-                        .frame(maxWidth: .infinity)
-                }
-                Text(timer.timeLeft)
-                    .font(.system(size: 40, weight: .medium, design: .rounded).monospacedDigit())
-                    .foregroundColor(Garden.red)
-                    .frame(maxWidth: .infinity)
-                VStack(spacing: 8) {
-                    if timer.state.phase == .work && timer.state.timingMode == .gentle && timer.state.reachedTarget {
-                        Button { timer.finishGentleWork() } label: {
-                            Text("完成专注（顺延结束）").frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(GardenPrimaryButtonStyle())
-                        .disabled(timer.storageError != nil)
-                    }
-                    Button { timer.togglePause() } label: {
-                        Text(timer.state.paused ? "继续" : "暂停").frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(GardenPrimaryButtonStyle())
-                    HStack(spacing: 8) {
-                        if !(timer.state.phase == .work && timer.state.timingMode == .gentle && timer.state.reachedTarget) {
-                            Button {
-                                if timer.state.phase == .rest {
-                                    timer.skipRest()
-                                } else {
-                                    timer.endWork()
-                                }
-                            } label: {
-                                Text(timer.state.phase == .work ? "结束并记录" : "跳过休息")
-                                    .frame(maxWidth: .infinity)
-                            }.buttonStyle(GardenSecondaryButtonStyle())
-                                .disabled(timer.state.phase == .rest && timer.storageError != nil)
-                        }
-                        if timer.state.phase == .rest {
-                            Button { timer.stop() } label: {
-                                Text("结束本组").frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(GardenSecondaryButtonStyle())
-                            .foregroundColor(Garden.muted)
-                            .help("结束当前这一组番茄钟")
-                        }
-                        if timer.state.phase == .work {
-                            Button {
-                                cancelWasPaused = timer.state.paused
-                                if timer.freezeForCancel() { showCancelConfirm = true }
-                            } label: {
-                                Text("取消专注").frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(GardenSecondaryButtonStyle())
-                            .foregroundColor(Garden.muted)
-                            .help("丢弃这段专注，不保存为记录")
-                        }
-                    }
-                    if timer.state.phase == .work && timer.state.timingMode == .fixed && !timer.state.reachedTarget {
-                        Button { timer.setActiveTimingMode(.gentle) } label: {
-                            Text("本段切为柔性顺延（到点不打断）")
-                                .font(.caption)
-                                .foregroundColor(Garden.muted)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(timer.storageError != nil)
-                    }
-                }
-            } else if timer.state.needsAttention {
-                Button("查看到时提醒") { timer.onAttention?() }
-                    .buttonStyle(GardenPrimaryButtonStyle())
-                    .frame(maxWidth: .infinity)
-            } else {
-                HStack(spacing: 6) {
-                    Text("本段模式")
-                        .font(.caption)
-                        .foregroundColor(Garden.muted)
-                    Picker("本段模式", selection: $timer.nextSessionTimingMode) {
-                        Text("倒计时").tag(FocusTimingMode.fixed)
-                        Text("正计时").tag(FocusTimingMode.countUp)
-                        Text("柔性顺延").tag(FocusTimingMode.gentle)
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .disabled(timer.storageError != nil)
-                }
-                HStack(spacing: 8) {
-                    Button { timer.startWork() } label: {
-                        Text("开始专注")
-                            .font(.system(size: 15, weight: .semibold))
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(GardenPrimaryButtonStyle())
-                    .disabled(timer.storageError != nil)
-
-                    if timer.nextSessionTimingMode != .countUp {
-                        WorkDurationPickerPill(
-                            selection: timer.workIntervalLength,
-                            width: 86,
-                            height: 42,
-                            fontSize: 13,
-                            cornerRadius: Garden.cornerMedium,
-                            onSelectPreset: { minutes in
-                                timer.workIntervalLength = minutes
-                            },
-                            onCustom: {
-                                intervalsReturnRoute = .focus
-                                withAnimation(.easeInOut(duration: 0.16)) { route = .intervals }
-                            }
-                        )
-                    }
-                }
-            }
-
-            HStack {
-                HStack(spacing: 5) {
-                    Image(systemName: "clock")
-                        .font(.system(size: 11))
-                    Text("今日 \(Int(timer.todaySeconds / 60)) 分钟 · 完成 \(timer.todayCount) 个")
-                }
-                .foregroundColor(Garden.muted)
-                Spacer()
-                Button("+ 补录") {
-                    showingBackfillSheet = true
-                }
-                .buttonStyle(.plain)
-                .foregroundColor(Garden.red)
-                .disabled(timer.storageError != nil)
-                .help("补录忘开计时的专注")
-                Button {
-                    withAnimation(.easeInOut(duration: 0.16)) { route = .records }
-                } label: {
-                    HStack(spacing: 3) {
-                        Text("最近记录")
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
-                    }
-                    .foregroundColor(Garden.muted)
-                }
-                .buttonStyle(.plain)
-            }
-            .font(.system(size: 12))
-            .padding(.horizontal, 2)
-
-            if let bridge {
-                BridgePopoverHintBar(bridge: bridge) {
+        FocusStage(timer: timer, compact: true, pick: { pickingTask = true }, cancel: {
+            cancelWasPaused = timer.state.paused
+            if timer.freezeForCancel() { showCancelConfirm = true }
+        }) {
+            Menu {
+                Button("打开主窗口") { TBStatusItem.shared?.showMainWindow() }
+                Button("最近记录") { route = .records }
+                Button("补录专注") { showingBackfillSheet = true }.disabled(timer.storageError != nil)
+                Divider()
+                Button("设置") {
                     TBStatusItem.shared?.showMainWindow()
+                    DispatchQueue.main.async { NotificationCenter.default.post(name: .openFocusPreferences, object: nil) }
                 }
-            }
-
-            if let error = timer.storageError {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(error).foregroundColor(Garden.red)
-                    HStack(spacing: 10) {
-                        Button(timer.storageRetryTitle) { timer.retryStorage() }
-                        Button("打开记录文件夹") { timer.openRecordsFolder() }
-                    }
-                }.font(.caption)
-            }
-
-            if canPrepareNext {
-                nextTodoSection
-            }
-
-            Rectangle().fill(Garden.line.opacity(0.7)).frame(height: 1)
-            HStack {
-                Button { TBStatusItem.shared?.showMainWindow() } label: {
-                    Label("打开主窗口", systemImage: "macwindow")
-                        .font(.caption)
-                }
-                .buttonStyle(.plain)
-                .foregroundColor(Garden.muted)
-                Spacer()
                 Button("退出") { NSApp.terminate(nil) }
-                    .buttonStyle(.plain)
-                    .font(.caption)
-                    .foregroundColor(Garden.muted)
-            }
+            } label: {
+                Image(systemName: "ellipsis").foregroundColor(.white)
+            }.menuStyle(.borderlessButton).menuIndicator(.hidden).environment(\.colorScheme, .dark).accessibilityLabel("更多")
         }
     }
 
@@ -604,373 +359,6 @@ struct TBPopoverView: View {
             }
             Rectangle().fill(Garden.line.opacity(0.65)).frame(height: 1)
         }
-    }
-
-    private var focusTargetSelection: some View {
-        Group {
-            if let current = timer.state.currentTodo {
-                HStack(spacing: 8) {
-                    Button { timer.toggleTodo(id: current.id) } label: {
-                        GardenActionIcon(name: "circle", pointSize: 15, color: Garden.muted, targetSize: 22)
-                    }
-                    .buttonStyle(.plain)
-                    .help("标记完成")
-                    .accessibilityLabel("标记完成：\(current.title)")
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(current.title)
-                            .font(.system(size: 13, weight: .medium))
-                            .lineLimit(1)
-
-                        let project = current.projectID.flatMap { timer.state.project(for: $0) }
-                        let secs = timer.state.focusSeconds(forTodo: current.id)
-                        if project != nil || !current.tags.isEmpty || secs > 0 {
-                            HStack(spacing: 5) {
-                                if let proj = project {
-                                    Text(proj.name)
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundColor(Garden.ink)
-                                        .padding(.horizontal, 4)
-                                        .padding(.vertical, 1)
-                                        .background(Garden.chipMutedBackground)
-                                        .cornerRadius(3)
-                                }
-                                if !current.tags.isEmpty {
-                                    Text(current.tags.map { "#\($0)" }.joined(separator: " "))
-                                        .font(.caption2)
-                                        .foregroundColor(Garden.color(current.tags.first ?? "", styles: timer.state.categoryStyles))
-                                        .lineLimit(1)
-                                }
-                                if secs > 0 {
-                                    Text(focusDuration(secs.rounded()))
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundColor(Garden.muted)
-                                }
-                            }
-                        }
-                    }
-
-                    Spacer(minLength: 4)
-
-                    Menu {
-                        Button("切回自由专注") { timer.selectCurrentTodo(nil) }
-                        if timer.state.pendingTodos.count > 1 {
-                            Divider()
-                            FocusTaskMenuContent(timer: timer, excluding: current.id, showsPrompt: false)
-                        }
-                        Divider()
-                        Menu("设置任务标签") {
-                            if !current.tags.isEmpty {
-                                Button("清除标签") { timer.setTodoTags(id: current.id, tags: []) }
-                                Divider()
-                            }
-                            Button("+ 自定义新标签...") {
-                                isCustomTagForDraft = false
-                                customTagTargetTodoID = current.id
-                                customTagInput = ""
-                                showingCustomTagAlert = true
-                            }
-                            Divider()
-                            FocusTagChoices(knownTags: timer.state.knownTags) { tag in
-                                timer.setTodoTags(id: current.id, tags: [tag])
-                            }
-                        }
-                    } label: {
-                        GardenActionIcon(name: "ellipsis.circle", pointSize: 14, color: Garden.muted, targetSize: 20)
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .frame(width: 20, height: 20)
-
-                    Button {
-                        timer.selectCurrentTodo(nil)
-                    } label: {
-                        GardenActionIcon(name: "xmark.circle.fill", pointSize: 14, color: Garden.muted, targetSize: 20)
-                    }
-                    .buttonStyle(.plain)
-                    .help("切回自由专注")
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(
-                    RoundedRectangle(cornerRadius: Garden.cornerMedium)
-                        .fill(Garden.surface)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: Garden.cornerMedium)
-                        .stroke(Garden.red.opacity(0.38), lineWidth: 1)
-                )
-            } else {
-                HStack(spacing: 6) {
-                    TextField("准备专注什么？", text: Binding(
-                        get: { timer.eventName },
-                        set: { timer.setEventName($0) }
-                    ))
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 13))
-                    .accessibilityLabel("事件名称")
-                    .disabled(timer.storageError != nil)
-
-                    Menu {
-                        FocusDraftTagMenuContent(timer: timer, onCustomTag: {
-                            isCustomTagForDraft = true
-                            customTagTargetTodoID = nil
-                            customTagInput = ""
-                            showingCustomTagAlert = true
-                        })
-                    } label: {
-                        if timer.state.draftTags.isEmpty {
-                            Image(systemName: "tag")
-                                .font(.system(size: 12))
-                                .foregroundColor(Garden.muted)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 4)
-                                .contentShape(Rectangle())
-                        } else {
-                            Text(timer.state.draftTags.map { "#\($0)" }.joined(separator: " "))
-                                .font(.system(size: 11, weight: .medium))
-                                .lineLimit(1)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(
-                                    Capsule()
-                                        .fill(Garden.color(timer.state.draftTags.first ?? "", styles: timer.state.categoryStyles).opacity(0.14))
-                                )
-                                .foregroundColor(Garden.color(timer.state.draftTags.first ?? "", styles: timer.state.categoryStyles))
-                        }
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    .help(timer.state.draftTags.isEmpty ? "选择标签" : "修改标签")
-                    .accessibilityLabel(timer.state.draftTags.isEmpty ? "选择标签" : "已选标签：\(timer.state.draftTags.joined(separator: " "))")
-                }
-                .padding(.horizontal, 10)
-                .frame(height: 38)
-                .background(
-                    RoundedRectangle(cornerRadius: Garden.cornerMedium)
-                        .fill(Garden.surface)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: Garden.cornerMedium)
-                        .stroke(Garden.inputBorder, lineWidth: 1)
-                )
-            }
-        }
-    }
-
-    private var canPrepareNext: Bool {
-        timer.state.phase == .idle || timer.state.phase == .restFinished
-    }
-
-    private var nextTodoSection: some View {
-        let today = timer.state.pendingTodos.filter {
-            $0.id != timer.state.currentTodoID && !$0.plan.upcoming(at: timer.history.calendarDay, calendar: .current)
-        }
-        let upNext = TaskOrder.priority.sorted(today, seconds: timer.history.activity.byTask)
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Text("接下来")
-                    .font(.system(size: 12.5, weight: .semibold))
-                if !upNext.isEmpty {
-                    Text("\(upNext.count)")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundColor(Garden.muted)
-                }
-                Spacer()
-                Button {
-                    withAnimation(.easeInOut(duration: 0.14)) {
-                        isAddingQuickTodo.toggle()
-                    }
-                    if isAddingQuickTodo {
-                        DispatchQueue.main.async { isQuickTodoFocused = true }
-                    }
-                } label: {
-                    if upNext.isEmpty && timer.state.currentTodo != nil && !isAddingQuickTodo {
-                        Label("添加待办", systemImage: "plus")
-                            .font(.caption)
-                            .foregroundColor(Garden.muted)
-                    } else {
-                        GardenActionIcon(name: isAddingQuickTodo ? "minus" : "plus", pointSize: 11, color: Garden.muted, targetSize: 22)
-                    }
-                }
-                .buttonStyle(.plain)
-                .help(isAddingQuickTodo ? "收起输入框" : "添加待办")
-                .accessibilityLabel(isAddingQuickTodo ? "收起待办输入框" : "添加待办")
-            }
-
-            if upNext.isEmpty && !isAddingQuickTodo {
-                if timer.state.currentTodo == nil {
-                    Text("点击 + 记下待办")
-                        .font(.caption)
-                        .foregroundColor(Garden.muted)
-                        .padding(.vertical, 1)
-                }
-            } else {
-                ForEach(Array(upNext.prefix(4))) { todo in
-                    HStack(spacing: 7) {
-                        Button { timer.toggleTodo(id: todo.id) } label: {
-                            GardenActionIcon(name: "circle", pointSize: 13.5, targetSize: 20)
-                        }
-                        .buttonStyle(.plain)
-                        .help("标记完成")
-                        .accessibilityLabel("标记完成：\(todo.title)")
-
-                        Button { timer.selectCurrentTodo(todo.id) } label: {
-                            HStack(spacing: 4) {
-                                if let proj = todo.projectID.flatMap({ timer.state.project(for: $0) }) {
-                                    Text(proj.name)
-                                        .font(.system(size: 9.5, weight: .semibold))
-                                        .foregroundColor(Garden.muted)
-                                        .padding(.horizontal, 4)
-                                        .padding(.vertical, 1)
-                                        .background(Garden.projectPillBackground)
-                                        .cornerRadius(3)
-                                }
-                                if todo.plan.pinned {
-                                    Image(systemName: "pin.fill").font(.caption2).foregroundColor(Garden.red)
-                                }
-                                Text(todo.title)
-                                    .font(.system(size: 12))
-                                    .foregroundColor(Garden.ink)
-                                    .lineLimit(1)
-                                if let goal = todo.plan.goalMinutes {
-                                    let saved = Int(timer.history.activity.byTask[todo.id, default: 0] / 60)
-                                    Text("\(saved)/\(goal)分").font(.caption2.monospacedDigit())
-                                        .foregroundColor(Garden.muted).fixedSize()
-                                } else if !todo.tags.isEmpty {
-                                    Text(todo.tags.map { "#\($0)" }.joined(separator: " "))
-                                        .font(.system(size: 10))
-                                        .foregroundColor(Garden.color(todo.tags.first ?? "", styles: timer.state.categoryStyles))
-                                        .lineLimit(1)
-                                }
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .buttonStyle(.plain)
-                        .help("设为当前专注任务")
-
-                        Menu {
-                            Button("设为当前任务") { timer.selectCurrentTodo(todo.id) }
-                            Menu("设置标签") {
-                                if !todo.tags.isEmpty {
-                                    Button("清除标签") { timer.setTodoTags(id: todo.id, tags: []) }
-                                    Divider()
-                                }
-                                Button("+ 自定义新标签...") {
-                                    isCustomTagForDraft = false
-                                    customTagTargetTodoID = todo.id
-                                    customTagInput = ""
-                                    showingCustomTagAlert = true
-                                }
-                                Divider()
-                                FocusTagChoices(knownTags: timer.state.knownTags) { tag in
-                                    timer.setTodoTags(id: todo.id, tags: [tag])
-                                }
-                            }
-                            Divider()
-                            Button("标记完成") { timer.toggleTodo(id: todo.id) }
-                            Button("删除待办", role: .destructive) {
-                                if DeleteConfirmation.needsTodoConfirmation(todo, in: timer.state) {
-                                    pendingDeleteTodo = todo
-                                } else {
-                                    timer.deleteTodo(id: todo.id)
-                                }
-                            }
-                        } label: {
-                            Color.clear.frame(width: 16, height: 16).contentShape(Rectangle())
-                        }
-                        .menuStyle(.borderlessButton)
-                        .menuIndicator(.hidden)
-                        .frame(width: 16, height: 16)
-                        .overlay(GardenActionIcon(name: "ellipsis", pointSize: 11, color: Garden.muted, targetSize: 16).allowsHitTesting(false))
-
-                        Button {
-                            timer.selectCurrentTodo(todo.id)
-                            timer.startWork()
-                        } label: {
-                            GardenActionIcon(name: "play.fill", pointSize: 11, color: Garden.red, targetSize: 20)
-                        }
-                        .buttonStyle(.plain)
-                        .help("立即开始")
-                        .accessibilityLabel("开始待办：\(todo.title)")
-                        .disabled(timer.storageError != nil || timer.state.needsAttention || timer.state.isTiming)
-                    }
-                    .padding(.horizontal, 7)
-                    .frame(height: 28)
-                    .background(
-                        RoundedRectangle(cornerRadius: Garden.cornerSmall)
-                            .fill(Garden.popoverNextRowSurface)
-                    )
-                }
-
-                if upNext.count > 4 {
-                    Menu {
-                        FocusTaskMenuContent(timer: timer, excluding: timer.state.currentTodoID, showsPrompt: false)
-                    } label: {
-                        HStack(spacing: 4) {
-                            Text("还有 \(upNext.count - 4) 项待办")
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 9))
-                        }
-                        .font(.caption)
-                        .foregroundColor(Garden.muted)
-                        .padding(.top, 1)
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                }
-            }
-
-            if isAddingQuickTodo {
-                HStack(spacing: 6) {
-                    TextField("添加待办...", text: $quickTodoTitle)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12))
-                        .padding(.horizontal, 9)
-                        .frame(height: 30)
-                        .background(
-                            RoundedRectangle(cornerRadius: Garden.cornerSmall)
-                                .fill(Garden.surface)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: Garden.cornerSmall)
-                                .stroke(Garden.inputBorder, lineWidth: 1)
-                        )
-                        .focused($isQuickTodoFocused)
-                        .onSubmit { addQuickTodo() }
-                    Button { addQuickTodo() } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(Garden.onAccent)
-                            .frame(width: 26, height: 26)
-                            .background(Circle().fill(Garden.redFill))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(quickTodoTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .accessibilityLabel("添加待办")
-                }
-                if let quickTodoError {
-                    Text(quickTodoError).font(.caption).foregroundColor(Garden.red)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if timer.storageError != nil {
-                        Button(timer.storageRetryTitle) { timer.retryStorage() }.font(.caption)
-                    }
-                }
-            }
-        }
-        .padding(9)
-        .background(
-            RoundedRectangle(cornerRadius: Garden.cornerMedium)
-                .fill(Garden.popoverNextSurface)
-        )
-    }
-
-    private func addQuickTodo() {
-        let (title, tags) = FocusTodo.parseInput(quickTodoTitle)
-        guard !title.isEmpty else { return }
-        quickTodoError = timer.addTodo(title, tags: tags)
-        if quickTodoError == nil { quickTodoTitle = "" }
     }
 
     private var recordsRouteView: some View {
@@ -1096,94 +484,10 @@ struct TBPopoverView: View {
         }
     }
 
-    private var intervalsRouteView: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            secondaryHeader("计时时长", backTo: intervalsReturnRoute)
-            GardenNumberInputRow(title: "专注", value: $timer.workIntervalLength, range: 1...180, unit: "分钟")
-            GardenNumberInputRow(title: "短休息", value: $timer.shortRestIntervalLength, range: 1...60, unit: "分钟")
-            GardenNumberInputRow(title: "长休息", value: $timer.longRestIntervalLength, range: 1...60, unit: "分钟")
-            GardenNumberInputRow(title: "每组", value: $timer.workIntervalsInSet, range: 1...10, unit: "个番茄")
-        }
-    }
+}
 
-    private var settingsRouteView: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            secondaryHeader("设置")
-            HStack(spacing: 8) {
-                Text("外观")
-                    .font(.system(size: 13))
-                Spacer()
-                Picker("", selection: Binding(
-                    get: { AppAppearance.fromRaw(appAppearanceRaw) },
-                    set: { next in
-                        appAppearanceRaw = next.rawValue
-                        AppAppearance.apply(next)
-                    }
-                )) {
-                    ForEach(AppAppearance.allCases, id: \.self) { mode in
-                        Text(mode.title).tag(mode)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 204)
-                .accessibilityLabel("外观")
-            }
-            .onChange(of: appAppearanceRaw) { raw in
-                AppAppearance.apply(AppAppearance.fromRaw(raw))
-            }
-            Button {
-                intervalsReturnRoute = .settings
-                withAnimation(.easeInOut(duration: 0.16)) { route = .intervals }
-            } label: {
-                HStack(spacing: 6) {
-                    Text("计时时长")
-                    Spacer()
-                    Text("\(timer.workIntervalLength)/\(timer.shortRestIntervalLength)/\(timer.longRestIntervalLength) 分钟")
-                        .font(.system(size: 12).monospacedDigit())
-                        .foregroundColor(Garden.muted)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(Garden.muted)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            KeyboardShortcuts.Recorder("开始 / 暂停 / 继续", name: .startStopTimer)
-            Toggle("轻微像素动画", isOn: $animations)
-            Toggle("菜单栏显示计时", isOn: $timer.showTimerInMenuBar)
-                .onChange(of: timer.showTimerInMenuBar) { _ in timer.updateStatus() }
-            Toggle("桌面伴侣 · 番茄仔 Tomy", isOn: $showDesktopPet)
-            if showDesktopPet {
-                HStack(spacing: 8) {
-                    Picker("尺寸", selection: $tomyPetSize) {
-                        ForEach(TomyPetSize.allCases, id: \.rawValue) { preset in
-                            Text(preset.shortTitle).tag(preset.rawValue)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .frame(width: 138)
-                    Toggle("锁定穿透", isOn: $tomyPetLocked)
-                        .font(.system(size: 12))
-                    Spacer(minLength: 0)
-                    Button("复位") { TomyPetController.shared?.resetToDefaultCorner() }
-                        .font(.system(size: 11.5))
-                        .buttonStyle(.borderless)
-                        .foregroundColor(Garden.muted)
-                        .help("将番茄仔贴回屏幕右下角")
-                }
-            }
-            LaunchAtLogin.Toggle("登录时启动")
-            Rectangle().fill(Garden.line.opacity(0.55)).frame(height: 1)
-            Button { timer.openRecordsFolder() } label: {
-                Label("打开记录文件夹", systemImage: "folder")
-                    .font(.system(size: 12.5))
-                    .foregroundColor(Garden.ink)
-            }
-            .buttonStyle(.plain)
-        }
-    }
+extension Notification.Name {
+    static let openFocusPreferences = Notification.Name("TomatoBar.openFocusPreferences")
 }
 
 /// Shared by the popover and the expanded timer so cancelling always warns identically.

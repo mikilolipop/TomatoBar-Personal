@@ -158,6 +158,7 @@ final class FocusHistory: ObservableObject {
         // category switch forced a second full aggregation in the same render pass.
         if summaries.count >= 16 {
             summaries = summaries.filter { $0.key.category == nil }
+            if summaries.count >= 16 { summaries.removeAll(keepingCapacity: true) }
         }
         let result = FocusSummary(records: records, period: period, date: date, category: category, calendar: calendar)
         summaries[key] = result
@@ -194,6 +195,34 @@ final class TBTimer: ObservableObject {
     @Published private(set) var storageError: String?
     /// Decision 1A: gentle overtime is per-session only and never persisted across launches or sessions.
     @Published var nextSessionTimingMode: FocusTimingMode = .fixed
+    // A local draft shared by the status item, workspace and focus view.
+    @Published private var roundOverride: Int?
+    @Published var resumeAfterBreak = false
+    @Published private(set) var independentBreak = false
+    var draftMinutes: Int {
+        get { nextSessionTimingMode == .countUp ? 0 : (roundOverride ?? workIntervalLength) }
+        set {
+            guard state.phase == .idle, storageError == nil else { return }
+            if newValue <= 0 { nextSessionTimingMode = .countUp; return }
+            if nextSessionTimingMode == .countUp { nextSessionTimingMode = .fixed }
+            roundOverride = min(FocusRuler.maximum, newValue)
+        }
+    }
+    func resetDraftDuration() {
+        roundOverride = nil
+        nextSessionTimingMode = .fixed
+    }
+    func takeBreak() {
+        guard state.phase == .idle, storageError == nil else { return }
+        resumeAfterBreak = false
+        let seconds = Double(shortRestIntervalLength) * 60
+        change { $0.takeBreak(seconds: seconds, at: $1) }
+        independentBreak = state.phase == .rest
+    }
+    func adjustBreak(byMinutes minutes: Int) {
+        guard storageError == nil, state.phase == .rest else { return }
+        change { $0.adjustBreak(byMinutes: minutes, at: $1) }
+    }
     @Published private(set) var gentleTargetBanner: String?
     private let store: FocusStore
     private var ticker: Foundation.Timer?
@@ -273,6 +302,14 @@ final class TBTimer: ObservableObject {
         shortRestIntervalLength = Self.clamped(shortRestIntervalLength, to: 1...60)
         longRestIntervalLength = Self.clamped(longRestIntervalLength, to: 1...60)
         workIntervalsInSet = Self.clamped(workIntervalsInSet, to: 1...10)
+    }
+
+    // The status item keeps its compact minute format. Both window surfaces use hours.
+    var displayClock: String {
+        if state.phase == .idle { return RoundDial.clock(draftMinutes * 60) }
+        if state.timingMode == .countUp { return RoundDial.clock(Int(state.elapsedWorkSeconds(at: now))) }
+        if state.reachedTarget { return "+" + RoundDial.clock(Int(state.overtimeSeconds(at: now))) }
+        return RoundDial.clock(Int(ceil(state.timeLeft(at: now))))
     }
 
     var timeLeft: String {
@@ -557,9 +594,14 @@ final class TBTimer: ObservableObject {
         else if state.needsAttention { onAttention?() }
         else { startWork() }
     }
-    /// The bottom card can request a single longer round without writing settings.
+    /// Consume the shared draft once, independently of the default duration.
     func startWork(timingMode: FocusTimingMode? = nil, roundMinutes: Int? = nil) {
         guard storageError == nil else { return }
+        guard state.phase == .idle || state.phase == .restFinished else { return }
+        let roundMinutes = roundMinutes ?? roundOverride
+        roundOverride = nil
+        independentBreak = false
+        resumeAfterBreak = false
         let effectiveMode = timingMode ?? nextSessionTimingMode
         nextSessionTimingMode = .fixed
         gentleTargetBanner = nil
@@ -669,6 +711,13 @@ final class TBTimer: ObservableObject {
         } else { stop() }
     }
     func skipRest() {
+        resumeAfterBreak = false
+        if independentBreak && state.phase == .rest {
+            guard storageError == nil else { return }
+            independentBreak = false
+            change { $0.stop(at: $1) }
+            return
+        }
         guard storageError == nil else { return }
         gentleTargetBanner = nil
         change { $0.skipRest(at: $1) }
@@ -686,6 +735,8 @@ final class TBTimer: ObservableObject {
         pause()
     }
     func stop() {
+        independentBreak = false
+        resumeAfterBreak = false
         gentleTargetBanner = nil
         nextSessionTimingMode = .fixed
         change { $0.stop(at: $1) }
@@ -1200,6 +1251,14 @@ final class TBTimer: ObservableObject {
 
     private func handleCompletion(from previous: FocusPhase, assistantRound: Bool) {
         guard state.needsAttention, previous != state.phase else { return }
+        if previous == .rest, state.phase == .restFinished {
+            let shouldStart = resumeAfterBreak
+            resumeAfterBreak = false
+            if shouldStart, storageError == nil, !assistantRound {
+                startWork()
+                return
+            }
+        }
         // Automatic rest is opt-in. An assistant's one-shot authorization never
         // includes another timer. A failed save must leave the reminder available.
         if previous == .work, state.phase == .workFinished, automaticRest,

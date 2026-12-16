@@ -14,38 +14,22 @@ enum WorkspacePage: String, CaseIterable {
         case .records: return "list.bullet.rectangle"
         }
     }
-    var showsActivity: Bool { self != .records && self != .stats }
 }
 
 struct WorkspaceSidebar: View {
-    let timer: TBTimer
     let page: WorkspacePage
     let open: (WorkspacePage) -> Void
     let settings: () -> Void
-    let assistant: () -> Void
-    @AppStorage("workspaceSidebarCompact") private var compact = false
-
     var body: some View {
-        VStack(spacing: 5) {
-            HStack(spacing: 4) {
-                if !compact {
-                    GardenArt(name: "PixelTomato", activity: timer.windowActivity).frame(width: 28, height: 28)
-                    Text("TomatoBar").font(.system(size: 15, weight: .bold, design: .rounded)).lineLimit(1).minimumScaleFactor(0.8)
-                    Spacer(minLength: 0)
-                }
-                Button { compact.toggle() } label: { Image(systemName: "sidebar.left").frame(width: 24, height: 30) }
-                    .help("开关边栏").accessibilityLabel("开关边栏")
-            }.padding(.horizontal, 5).frame(height: 60)
-            ForEach(WorkspacePage.allCases, id: \.self) { item in
+        VStack(spacing: 4) {
+            ForEach([WorkspacePage.today, .done, .tags, .stats, .records], id: \.self) { item in
                 if item == .tags { Spacer(minLength: 16) }
                 row(item.rawValue, item.icon, selected: item == page) { open(item) }
             }
-            Divider().padding(.vertical, 9)
-            row("助手提案", "sparkles", action: assistant)
+            Divider().padding(.vertical, 8)
             row("设置", "gearshape", action: settings)
-        }
-        .buttonStyle(.plain).padding(.horizontal, 10).padding(.bottom, 16)
-        .frame(width: compact ? 62 : 178).background(Garden.surfaceMuted)
+        }.buttonStyle(.plain).padding(.horizontal, 9).padding(.vertical, 18)
+            .frame(width: 164).background(Garden.surfaceMuted)
     }
 
     private func row(_ title: String, _ icon: String, selected: Bool = false,
@@ -53,7 +37,7 @@ struct WorkspaceSidebar: View {
         Button(action: action) {
             HStack(spacing: 10) {
                 Image(systemName: icon).frame(width: 19)
-                if !compact { Text(title); Spacer() }
+                Text(title); Spacer()
             }
             .font(.system(size: 14, weight: selected ? .semibold : .regular))
             .foregroundColor(selected ? Garden.red : Garden.ink)
@@ -73,32 +57,61 @@ struct TaskEditor: View {
     @State private var plan: TaskPlan
     @State private var error: String?
     @SwiftUI.FocusState private var titleFocused: Bool
+    @AppStorage("savedTaskTags") private var savedTags = ""
+    @State private var discard = false
+    @State private var showingRecords = false
+    @State private var dateFieldTitle: String?
+    private let initialPlan: TaskPlan
+    private let initialTitle: String
+    private let initialTags: String
 
-    init(timer: TBTimer, original: FocusTodo?, initialTitle: String, upcoming: Bool, close: @escaping (Bool) -> Void) {
+    private var changed: Bool { title != initialTitle || tags != initialTags || plan != initialPlan }
+    private func dismiss() { if changed { discard = true } else { close(false) } }
+
+
+    init(timer: TBTimer, original: FocusTodo?, initialTitle: String, initialTag: String? = nil, upcoming: Bool, close: @escaping (Bool) -> Void) {
         self.timer = timer
         self.original = original
         self.close = close
         let parsed = FocusTodo.parseInput(initialTitle)
         _title = State(initialValue: original?.title ?? parsed.title)
-        _tags = State(initialValue: (original?.tags ?? parsed.tags).joined(separator: "，"))
+        _tags = State(initialValue: (original?.tags ?? initialTag.map { [$0] } ?? parsed.tags).joined(separator: "，"))
         var plan = original?.plan ?? TaskPlan()
         if original == nil, upcoming {
             plan.start = Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: Date()))
         }
         _plan = State(initialValue: plan)
+        initialPlan = plan
+        self.initialTitle = original?.title ?? parsed.title
+        initialTags = (original?.tags ?? initialTag.map { [$0] } ?? parsed.tags).joined(separator: "，")
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 17) {
+        VStack(alignment: .leading, spacing: 13) {
             HStack {
-                Text(original == nil ? "新建任务" : "任务详情").font(.title2.bold())
+                Button(action: dismiss) { Image(systemName: "xmark.circle").font(.title) }
+                    .keyboardShortcut(.cancelAction).accessibilityLabel("关闭任务")
                 Spacer()
-                Toggle("置顶", isOn: $plan.pinned)
-            }
-            TextField("任务标题", text: $title).font(.title3).focused($titleFocused)
-            TextField("备注", text: $plan.note)
+                Text(original == nil ? "新建任务" : "任务详情").font(.headline)
+                Spacer()
+                Button { save() } label: {
+                    Image(systemName: "checkmark.circle.fill").font(.title)
+                        .foregroundColor(empty || !changed ? Garden.muted.opacity(0.4) : Garden.red)
+                }.keyboardShortcut(.defaultAction).disabled(empty || !changed).accessibilityLabel("保存任务")
+            }.buttonStyle(.plain)
+            VStack(spacing: 10) {
+                HStack {
+                    TextField("新任务", text: $title).font(.headline).focused($titleFocused)
+                    Button { plan.pinned.toggle() } label: {
+                        Image(systemName: plan.pinned ? "pin.fill" : "pin")
+                    }.buttonStyle(.plain).help("置顶")
+                }
+                Divider()
+                TextField("备注", text: $plan.note)
+            }.padding(13).background(Garden.surface).cornerRadius(10)
+            VStack(spacing: 12) {
             HStack {
-                Text("累计目标")
+                Text("时长")
                 Spacer()
                 Toggle("不限", isOn: Binding(get: { plan.goalMinutes == nil },
                                            set: { plan.goalMinutes = $0 ? nil : 60 }))
@@ -115,9 +128,12 @@ struct TaskEditor: View {
                     ForEach(TaskPlan.Priority.allCases, id: \.self) { Text($0.label).tag($0) }
                 }.pickerStyle(.segmented).labelsHidden().frame(width: 200)
             }
+            }.padding(13).background(Garden.surface).cornerRadius(10)
+            VStack(spacing: 10) {
+            dateField("开始日期", $plan.start, $plan.startHasTime)
             Divider()
-            dateField("开始日期", $plan.start)
-            dateField("截止日期", $plan.due)
+            dateField("截止日期", $plan.due, $plan.dueHasTime)
+            }.padding(13).background(Garden.surface).cornerRadius(10)
             if (original?.source ?? .local) == .local && original?.isCompleted != true {
                 Picker("完成后重复", selection: $plan.rule) {
                     ForEach(TaskPlan.RepeatRule.allCases, id: \.self) { Text($0.rawValue).tag($0) }
@@ -126,23 +142,44 @@ struct TaskEditor: View {
             HStack {
                 TextField("标签，用逗号分隔，首个为统计分类", text: $tags)
                 Menu("已有标签") {
-                    ForEach(timer.state.knownTags, id: \.self) { tag in
+                    ForEach(FocusRecord.normalizedTags(timer.state.knownTags + savedTags.components(separatedBy: "\n")), id: \.self) { tag in
                         Button(tag) { tags = FocusRecord.togglingTag(tag, in: tagList).joined(separator: "，") }
                     }
-                }.frame(width: 105).disabled(timer.state.knownTags.isEmpty)
+                }.frame(width: 105).disabled(timer.state.knownTags.isEmpty && savedTags.isEmpty)
             }
+            .padding(12).background(Garden.surface).cornerRadius(10)
             if let error { Text(error).font(.caption).foregroundColor(Garden.red) }
-            HStack {
-                Button("取消") { close(false) }.keyboardShortcut(.cancelAction)
-                Spacer()
-                if original == nil {
-                    Button("保存并继续添加") { save(again: true) }.disabled(empty)
-                }
-                Button("保存") { save(again: false) }.keyboardShortcut(.defaultAction).disabled(empty)
+            if let original {
+                Button("时间记录…") { showingRecords = true }.buttonStyle(.plain)
+                    .frame(maxWidth: .infinity).foregroundColor(Garden.muted)
+                    .sheet(isPresented: $showingRecords) {
+                        VStack {
+                            HStack {
+                                Text("时间记录").font(.headline)
+                                Spacer()
+                                Button("完成") { showingRecords = false }
+                            }
+                            let rows = timer.state.records.filter { $0.todoID == original.id }.sorted { $0.sortTimestamp > $1.sortTimestamp }
+                            if rows.isEmpty { Text("暂无专注记录").foregroundColor(Garden.muted) }
+                            List(rows) { record in
+                                HStack {
+                                    Text(record.sortTimestamp, style: .date)
+                                    if let start = record.startedAt { Text(start, style: .time) }
+                                    Spacer()
+                                    Text(focusDuration(record.seconds.rounded())).foregroundColor(Garden.red)
+                                }
+                            }
+                        }.frame(width: 320,height: 290).padding()
+                    }
             }
-        }.textFieldStyle(.roundedBorder).padding(25).frame(width: 470)
+        }.textFieldStyle(.plain).padding(22).frame(width: 440)
             .background(Garden.paper).foregroundColor(Garden.ink).accentColor(Garden.redFill)
-            .onAppear { titleFocused = true }
+            .interactiveDismissDisabled(changed)
+            .alert("放弃更改？", isPresented: $discard) {
+                Button("取消", role: .cancel) {}
+                Button("放弃更改", role: .destructive) { close(false) }
+            }
+            .onAppear { titleFocused = original == nil }
     }
 
     private var empty: Bool { title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -151,30 +188,32 @@ struct TaskEditor: View {
             $0.trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "#"))
         }
     }
-    private func dateField(_ label: String, _ field: Binding<Date?>) -> some View {
-        HStack {
-            Toggle(label, isOn: Binding(get: { field.wrappedValue != nil }, set: {
-                field.wrappedValue = $0 ? Calendar.current.startOfDay(for: Date()) : nil
-            }))
-            Spacer()
-            if field.wrappedValue != nil {
-                DatePicker(label, selection: Binding(get: { field.wrappedValue ?? Date() }, set: {
-                    field.wrappedValue = Calendar.current.startOfDay(for: $0)
-                }), displayedComponents: .date).labelsHidden()
+    private func dateField(_ label: String, _ field: Binding<Date?>, _ hasTime: Binding<Bool?>) -> some View {
+        Button { dateFieldTitle = label } label: {
+            HStack {
+                Label(label, systemImage: "calendar")
+                Spacer()
+                if let date = field.wrappedValue {
+                    Text(date.formatted(date: .abbreviated, time: hasTime.wrappedValue == true ? .shortened : .omitted))
+                        .foregroundColor(Garden.red)
+                } else { Text("无").foregroundColor(Garden.muted) }
+                Image(systemName: "chevron.right").font(.caption)
+            }.contentShape(Rectangle())
+        }.buttonStyle(.plain)
+            .sheet(isPresented: Binding(get: { dateFieldTitle == label }, set: { if !$0 { dateFieldTitle = nil } })) {
+                PlanCalendar(title: label, value: field.wrappedValue, hasTime: hasTime.wrappedValue == true) { value, timed in
+                    hasTime.wrappedValue = timed ? true : nil
+                    field.wrappedValue = value
+                    dateFieldTitle = nil
+                }
             }
-        }
     }
 
-    private func save(again: Bool) {
+    private func save() {
         error = timer.saveTask(original, title: title, tags: tagList, plan: plan,
-                               select: original == nil && !again && !plan.upcoming(at: Date(), calendar: .current))
+                               select: original == nil && !plan.upcoming(at: Date(), calendar: .current))
         guard error == nil else { return }
-        if again {
-            title = ""
-            plan = TaskPlan()
-            tags = ""
-            titleFocused = true
-        } else { close(true) }
+        close(true)
     }
 }
 
@@ -214,7 +253,7 @@ struct PlanRow: View {
                 Image(systemName: todo.isCompleted ? "checkmark.square.fill" : "square")
                     .font(.system(size: 17)).foregroundColor(todo.isCompleted ? Garden.red : Garden.muted)
             }.accessibilityLabel(todo.isCompleted ? "重新打开" : "完成任务").padding(.top, 2)
-            Button(action: todo.isCompleted ? edit : select) {
+            Button(action: edit) {
                 VStack(alignment: .leading, spacing: 7) {
                     HStack(spacing: 5) {
                         if todo.plan.pinned { Image(systemName: "pin.fill").font(.caption).foregroundColor(Garden.red) }
@@ -225,11 +264,12 @@ struct PlanRow: View {
                         Text(todo.title).font(.system(size: 16, weight: .semibold)).strikethrough(todo.isCompleted).lineLimit(1)
                         if !todo.plan.note.isEmpty { Image(systemName: "note.text").font(.caption).help(todo.plan.note) }
                         Spacer(minLength: 2)
-                        Text(focusDuration(seconds.rounded()) + " / " + (todo.plan.goalMinutes.map { focusDuration(Double($0) * 60) } ?? "∞"))
+                        Text(todo.isCompleted ? (todo.completedAt ?? todo.createdAt).formatted(.dateTime.month().day()) :
+                             focusDuration(seconds.rounded()) + " / " + (todo.plan.goalMinutes.map { focusDuration(Double($0) * 60) } ?? "∞"))
                             .font(.caption.monospacedDigit()).foregroundColor(Garden.red).fixedSize()
                     }
-                    if !detail.isEmpty { Text(detail).font(.caption).foregroundColor(Garden.muted).lineLimit(1) }
-                    if let goal = todo.plan.goalMinutes, goal > 0 {
+                    if !detail.isEmpty && !todo.isCompleted { Text(detail).font(.caption).foregroundColor(Garden.muted).lineLimit(1) }
+                    if let goal = todo.plan.goalMinutes, goal > 0, !todo.isCompleted {
                         GeometryReader { geo in
                             let ratio = min(1, seconds / (Double(goal) * 60))
                             Rectangle().fill(Garden.line).overlay(alignment: .leading) {
@@ -238,21 +278,27 @@ struct PlanRow: View {
                         }.frame(height: 4)
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-            }.help(todo.isCompleted ? "查看任务" : "选择任务")
+            }.help("打开任务详情")
             Menu {
-                if let start { Button("立即专注", action: start) }
+                if let start {
+                    Button("选为本轮任务", action: select)
+                    Button("立即专注", action: start)
+                }
                 Button("编辑任务", action: edit)
                 Button(todo.plan.pinned ? "取消置顶" : "置顶", action: pin)
                 Divider()
                 Button("删除任务", role: .destructive, action: remove)
             } label: { Image(systemName: "ellipsis").frame(width: 20, height: 20) }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).frame(width: 22)
-                .accessibilityLabel("任务操作")
+                .accessibilityLabel("任务操作").opacity(hovered ? 1 : 0.35)
         }.buttonStyle(.plain).padding(12)
             .background(selected ? Garden.red.opacity(0.08) : hovered ? Garden.rowHover : .clear)
             .cornerRadius(Garden.cornerSmall).onHover { hovered = $0 }
             .contextMenu {
-                if let start { Button("立即专注", action: start) }
+                if let start {
+                    Button("选为本轮任务", action: select)
+                    Button("立即专注", action: start)
+                }
                 Button("编辑任务", action: edit)
                 Button(todo.plan.pinned ? "取消置顶" : "置顶", action: pin)
                 Button("删除任务", role: .destructive, action: remove)
@@ -266,7 +312,7 @@ struct PixelActivity: View {
     let date: Date
     let pick: (Date) -> Void
     private let calendar = Calendar.current
-    private let weeks = 21
+    private let weeks = 26
     private var monday: Date { FocusPeriod.week.interval(containing: today).start }
 
     var body: some View {
@@ -316,90 +362,263 @@ struct PixelActivity: View {
     }
 }
 
-struct FocusDurationRail: View {
-    @ObservedObject var timer: TBTimer
-    var body: some View {
-        HStack(spacing: 9) {
-            Button { timer.workIntervalLength = max(1, timer.workIntervalLength - 5) } label: {
-                Image(systemName: "minus.circle")
-            }.disabled(timer.workIntervalLength <= 1).accessibilityLabel("减少五分钟")
-            Slider(value: Binding(get: { Double(timer.workIntervalLength) },
-                                  set: { timer.workIntervalLength = Int($0.rounded()) }),
-                   in: 1...180, step: 1) { Text("本轮时长") }.labelsHidden()
-            Button { timer.workIntervalLength = min(180, timer.workIntervalLength + 5) } label: {
-                Image(systemName: "plus.circle")
-            }.disabled(timer.workIntervalLength >= 180).accessibilityLabel("增加五分钟")
-            Menu("\(timer.workIntervalLength) 分钟") {
-                ForEach([5, 10, 15, 20, 25, 30, 45, 60, 90, 120, 150, 180], id: \.self) { value in
-                    Button("\(value) 分钟") { timer.workIntervalLength = value }
-                }
-            }.frame(width: 86)
-            TimelineView(.periodic(from: .now, by: 30)) { context in
-                let end = context.date.addingTimeInterval(Double(timer.workIntervalLength) * 60)
-                Label(end.formatted(date: .omitted, time: .shortened), systemImage: "flag")
-                    .monospacedDigit().foregroundColor(Garden.muted).help("预计到点时间")
-            }
-        }.buttonStyle(.plain).font(.caption).disabled(timer.storageError != nil)
-    }
-}
 
-struct FocusPicker: View {
-    @ObservedObject var timer: TBTimer
-    var add: (() -> Void)?
+private struct DialTomy: View {
+    let phase: FocusPhase
+    let paused: Bool
+    @AppStorage("gentleAnimations") private var animate = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var row: TomyAtlasRow {
+        if paused { return .paused }
+        switch phase {
+        case .idle: return .idle
+        case .work: return .work
+        case .rest: return .rest
+        case .workFinished, .restFinished: return .celebrate
+        }
+    }
     var body: some View {
-        Menu {
-            Button("自由专注") { timer.selectCurrentTodo(nil) }
-            if let add { Button("新建任务…", action: add) }
-            Divider()
-            FocusTaskMenuContent(timer: timer, showsPrompt: false)
-        } label: {
-            HStack {
-                Text(timer.state.currentTodo.map { timer.state.displayName(for: $0) } ?? "自由专注")
-                    .font(.headline).lineLimit(1).truncationMode(.middle)
-                Image(systemName: "chevron.down").font(.caption)
-            }.foregroundColor(Garden.red)
-        }.menuStyle(.borderlessButton).menuIndicator(.hidden).disabled(timer.storageError != nil)
+        TimelineView(.animation(minimumInterval: 0.16, paused: !animate || reduceMotion)) { context in
+            let step = Int(context.date.timeIntervalSinceReferenceDate / 0.16)
+            let col = !animate || reduceMotion ? row.staticFrame : step % row.frameCount
+            if let image = TomySpriteAtlas.shared.cellImage(row: row, col: col) {
+                Image(decorative: image, scale: 1).resizable().interpolation(.none).scaledToFit()
+            } else {
+                Image("PixelTomato").resizable().interpolation(.none).scaledToFit()
+            }
+        }.accessibilityHidden(true)
     }
 }
 
 struct PixelDial: View {
     @ObservedObject var timer: TBTimer
-    private var fraction: Double {
-        if timer.state.timingMode == .countUp {
+    let size: CGFloat
+    let toggle: () -> Void
+    @State private var dragging = false
+    private var idle: Bool { timer.state.phase == .idle }
+    private var mode: FocusTimingMode { idle ? timer.nextSessionTimingMode : timer.state.timingMode }
+    private var progress: CGFloat {
+        if idle { return CGFloat(timer.draftMinutes) / 60 }
+        if mode == .countUp {
             return timer.state.elapsedWorkSeconds(at: timer.now).truncatingRemainder(dividingBy: 60) / 60
         }
-        if timer.state.isTiming {
-            return min(1, timer.state.timeLeft(at: timer.now) / max(1, timer.state.planned))
-        }
-        return timer.state.needsAttention || timer.nextSessionTimingMode == .countUp ? 0 : min(1, Double(timer.workIntervalLength) / 60)
+        return timer.state.isTiming ? min(1, timer.state.timeLeft(at: timer.now) / max(1,timer.state.planned)) : 0
+    }
+    private var ringGesture: some Gesture {
+        DragGesture(minimumDistance: 0).onChanged { gesture in
+            guard idle, mode != .countUp, timer.storageError == nil else { return }
+            let dx = gesture.location.x - size / 2
+            let dy = gesture.location.y - size / 2
+            guard hypot(dx, dy) > size * 0.25 else { return }
+            dragging = true
+            timer.draftMinutes = RoundDial.minutes(turn: atan2(dx, -dy) / (2 * .pi), near: timer.draftMinutes)
+        }.onEnded { _ in dragging = false }
     }
 
     var body: some View {
+        let radius = size / 2 - 14
+        let angle = progress * 2 * .pi
         ZStack {
-            Canvas { context, size in
-                context.translateBy(x: size.width / 2, y: size.height / 2)
-                for i in 0..<60 {
-                    let height: CGFloat = i % 5 == 0 ? 11 : 5
-                    let rect = CGRect(x: -1.5, y: -size.height / 2, width: 3, height: height)
-                    context.fill(Path(rect), with: .color(Double(i) < fraction * 60 ? Garden.redFill : Garden.line))
+            Circle().stroke(Color.white.opacity(0.19), lineWidth: 2).padding(14)
+            Circle().trim(from: 0, to: min(1, progress)).stroke(Color.white.opacity(0.85), lineWidth: 2)
+                .rotationEffect(.degrees(-90)).padding(14)
+            if progress > 1 {
+                Circle().trim(from: 0, to: progress.truncatingRemainder(dividingBy: 1))
+                    .stroke(Color.white.opacity(0.75), lineWidth: 4).rotationEffect(.degrees(-90)).padding(14)
+            }
+            Canvas { context, bounds in
+                context.translateBy(x: bounds.width / 2, y: bounds.height / 2)
+                for tick in 0..<60 {
+                    let major = tick % 5 == 0
+                    let rect = CGRect(x: -1, y: -radius + 6, width: major ? 3 : 1.5, height: major ? 7 : 3)
+                    context.fill(Path(rect), with: .color(.white.opacity(major ? 0.74 : 0.32)))
                     context.rotate(by: .degrees(6))
                 }
             }
-            GardenArt(name: "PixelTomato", activity: timer.windowActivity).frame(width: 90, height: 90)
-        }.frame(width: 158, height: 158)
+            if idle && mode != .countUp {
+                Circle().fill(Color.white).frame(width: 18, height: 18)
+                    .overlay(Circle().strokeBorder(Color.black.opacity(0.12), lineWidth: 1))
+                    .shadow(color: .black.opacity(0.22), radius: 4, y: 2)
+                    .scaleEffect(dragging ? 1.2 : 1)
+                    .offset(x: radius * sin(angle), y: -radius * cos(angle))
+                Color.clear.contentShape(Circle()).gesture(ringGesture)
+                    .accessibilityElement().accessibilityLabel("转动时间盘")
+                    .accessibilityValue(FocusRuler.label(timer.draftMinutes))
+                    .accessibilityAdjustableAction { direction in
+                        timer.draftMinutes = max(1, timer.draftMinutes + (direction == .increment ? 1 : -1))
+                    }
+            }
+            VStack(spacing: 5) {
+                DialTomy(phase: timer.state.phase, paused: timer.state.paused)
+                    .frame(width: size * 0.36, height: size * 0.36)
+                    .opacity(timer.state.paused ? 0.75 : 1)
+                    .onTapGesture { if !idle { toggle() } }
+                if idle {
+                    Menu {
+                        Button("倒计时") { timer.nextSessionTimingMode = .fixed }
+                        Button("正计时") { timer.nextSessionTimingMode = .countUp }
+                        Button("柔性顺延") { timer.nextSessionTimingMode = .gentle }
+                        Divider()
+                        Button("恢复默认时长") { timer.resetDraftDuration() }
+                    } label: {
+                        Text(mode == .countUp ? "正计时" : mode == .gentle ? "柔性顺延" : "倒计时")
+                            .foregroundColor(.white)
+                    }.menuStyle(.borderlessButton).fixedSize().padding(.horizontal, 12).padding(.vertical, 5)
+                        .background(Color.white.opacity(0.16), in: Capsule())
+                        .disabled(timer.storageError != nil)
+                } else if timer.state.phase == .work && mode != .countUp && !timer.state.reachedTarget && timer.state.activeAssistantFocusID == nil && !timer.pausedForClock {
+                    Menu {
+                        Button("倒计时") { timer.setActiveTimingMode(.fixed) }
+                        Button("柔性顺延") { timer.setActiveTimingMode(.gentle) }
+                    } label: {
+                        Text(timer.state.paused ? "已暂停" : mode == .gentle ? "柔性顺延" : "正在专注")
+                    }.menuStyle(.borderlessButton).fixedSize().environment(\.colorScheme, .dark)
+                } else {
+                    Text(timer.phaseLabel).font(.callout).multilineTextAlignment(.center)
+                        .frame(maxWidth: size * 0.56)
+                }
+            }
+        }.frame(width: size, height: size)
     }
 }
 
+struct FocusStage<Trailing: View>: View {
+    @ObservedObject var timer: TBTimer
+    let compact: Bool
+    let pick: () -> Void
+    let cancel: () -> Void
+    @ViewBuilder let trailing: () -> Trailing
+    @State private var quiet = false
+    @AppStorage("focus24HourClock") private var use24 = true
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    private var idle: Bool { timer.state.phase == .idle }
+    private var rest: Bool { timer.state.phase == .rest }
+    private var quietMode: Bool {
+        quiet && timer.state.isTiming && !timer.state.paused && !timer.state.reachedTarget && timer.storageError == nil
+    }
+    private var countUp: Bool { (idle ? timer.nextSessionTimingMode : timer.state.timingMode) == .countUp }
+    private var title: String {
+        if rest { return "休息中，放轻松" }
+        let title = idle ? timer.eventName : timer.state.name
+        return title.isEmpty ? "专注" : title
+    }
+    private var paint: Color {
+        rest || timer.state.phase == .restFinished ? Color(red: 0.19, green: 0.38, blue: 0.31)
+            : Color(red: 0.54, green: 0.18, blue: 0.145)
+    }
+    private func adjust(_ delta: Int) -> some View {
+        let allowed = idle ? (delta < 0 ? timer.draftMinutes > 1 : timer.draftMinutes < FocusRuler.maximum)
+            : rest ? timer.state.canAdjustBreak(byMinutes: delta, at: timer.now)
+            : timer.state.canAdjustWork(byMinutes: delta, at: timer.now)
+        return Button {
+            if idle { timer.draftMinutes = max(1, timer.draftMinutes + delta) }
+            else if rest { timer.adjustBreak(byMinutes: delta) }
+            else { timer.adjustWork(byMinutes: delta) }
+        } label: {
+            Image(systemName: delta < 0 ? "minus.circle.fill" : "plus.circle.fill").font(.title2)
+        }.accessibilityLabel(delta < 0 ? "减少 5 分钟" : "增加 5 分钟")
+            .disabled(!allowed || timer.storageError != nil).opacity(allowed ? 1 : 0.3)
+    }
+    private var header: some View {
+        HStack {
+            Button { timer.takeBreak() } label: {
+                Image(systemName: "cup.and.saucer").font(.title3).frame(width: 32,height: 32)
+            }.disabled(!idle || timer.storageError != nil).opacity(idle ? 1 : 0)
+                .help("现在休息").accessibilityLabel("现在休息")
+            Spacer()
+            if idle {
+                Button(action: pick) {
+                    HStack {
+                        Text(title).lineLimit(1).truncationMode(.middle)
+                        Image(systemName: "play.fill").font(.caption2)
+                    }.font(.headline)
+                }.disabled(timer.storageError != nil)
+            } else { Text(title).lineLimit(1).font(.headline) }
+            Spacer()
+            trailing().frame(width: 32,height: 32)
+        }.padding(.horizontal, 12)
+    }
+    private var controls: some View {
+        HStack(spacing: 30) {
+            if timer.state.isTiming {
+                Button {
+                    if rest { timer.skipRest() } else if timer.state.reachedTarget { timer.finishGentleWork() } else { timer.endWork() }
+                } label: {
+                    Image(systemName: rest ? "arrow.uturn.backward" : "checkmark.circle").font(.title)
+                }.help(rest ? "跳过休息" : "结束并记录").accessibilityLabel(rest ? "跳过休息" : "结束并记录")
+                    .disabled(timer.storageError != nil)
+            }
+            Button { timer.primaryAction() } label: {
+                Image(systemName: timer.state.needsAttention ? "bell.fill" : timer.state.isTiming && !timer.state.paused ? "pause.fill" : "play.fill")
+                    .font(.system(size: 23, weight: .medium)).frame(width: 54, height: 54)
+                    .overlay(Circle().stroke(.white, lineWidth: 2)).contentShape(Circle())
+            }.accessibilityLabel(timer.state.needsAttention ? "查看提醒" : idle ? "开始" : timer.state.paused ? "继续" : "暂停")
+                .disabled(idle && timer.storageError != nil)
+            if timer.state.isTiming {
+                Button {
+                    if rest { timer.stop() } else { cancel() }
+                } label: { Image(systemName: "rectangle.portrait.and.arrow.right").font(.title) }
+                    .help(rest ? "结束本组" : "取消专注").accessibilityLabel(rest ? "结束本组" : "取消专注")
+            }
+        }
+    }
+    var body: some View {
+        VStack(spacing: compact ? 12 : 20) {
+            header
+            if !compact { Spacer(minLength: 0) }
+            PixelDial(timer: timer, size: compact ? 212 : 272) { quiet.toggle() }
+                .help(idle ? "拖动表盘调整时长" : "点番茄显示或隐藏控制")
+            VStack(spacing: 4) {
+                TimelineView(.everyMinute) { context in
+                    if !countUp && !timer.state.reachedTarget && !timer.state.needsAttention {
+                        let end = idle ? context.date.addingTimeInterval(Double(timer.draftMinutes * 60))
+                            : timer.state.deadline ?? context.date.addingTimeInterval(timer.state.remaining)
+                        HStack(spacing: 4) {
+                            Image(systemName: "flag")
+                            Text(finishTime(end, use24: use24)).monospacedDigit()
+                        }.foregroundColor(.white.opacity(0.8))
+                    }
+                }.frame(height: 18)
+                HStack(spacing: 12) {
+                    if !countUp { adjust(-5) }
+                    Text(timer.displayClock).font(.system(size: compact ? 42 : 56, weight: .light, design: .rounded))
+                        .monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
+                    if !countUp { adjust(5) }
+                }
+                if rest {
+                    Toggle("休息后自动专注", isOn: $timer.resumeAfterBreak)
+                } else {
+                    Label("今天 · " + (timer.todaySeconds < 1 ? "0分钟" : focusDuration(timer.todaySeconds.rounded())), systemImage: "chart.bar.fill")
+                        .font(.caption).padding(.horizontal, 10).padding(.vertical, 5)
+                        .background(Color.white.opacity(0.12), in: Capsule())
+                }
+            }
+            if !compact { Spacer(minLength: 0) }
+            controls.opacity(quietMode ? 0 : 1).disabled(quietMode).accessibilityHidden(quietMode)
+            if let banner = timer.gentleTargetBanner {
+                Button(banner + "  ×") { timer.dismissGentleTargetBanner() }.font(.caption).lineLimit(2)
+            }
+            if let error = timer.storageError {
+                Text(error).font(.caption).multilineTextAlignment(.center)
+                Button(timer.storageRetryTitle) { timer.retryStorage() }.buttonStyle(.bordered)
+            }
+        }.padding(.top, 10).padding(.bottom, compact ? 20 : 30)
+            .frame(maxWidth: .infinity).background(paint)
+            .foregroundColor(.white).buttonStyle(.plain)
+            .animation(reduced ? nil : .easeInOut(duration: 0.23), value: rest)
+            .onChange(of: timer.state.phase) { _ in quiet = false }
+            .onChange(of: timer.state.paused) { _ in quiet = false }
+    }
+}
 // MARK: - Main window focus launcher
 
 struct FocusLaunchCard: View {
     @ObservedObject var timer: TBTimer
-    let add: () -> Void
+    let pick: () -> Void
     let didStart: () -> Void
-    @State private var chooseTask = false
-    @State private var chooseTime = false
-    @State private var overrideMinutes: Int?
-    @State private var gentle: Bool?
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @State private var hovered = false
+    @State private var precise = false
 
     private var taskName: String {
         if let todo = timer.state.currentTodo { return timer.state.displayName(for: todo) }
@@ -407,33 +626,32 @@ struct FocusLaunchCard: View {
         return draft.isEmpty ? "专注于…" : draft
     }
 
-    private var minutes: Int {
-        overrideMinutes ?? (timer.nextSessionTimingMode == .countUp ? 0 : timer.workIntervalLength)
-    }
+    private var minutes: Int { timer.draftMinutes }
 
-    private var flexible: Bool { gentle ?? (timer.nextSessionTimingMode == .gentle) }
+    private func adjust(_ delta: Int) -> some View {
+        Button { timer.draftMinutes = max(1, minutes + delta) } label: {
+            Image(systemName: delta < 0 ? "minus.circle.fill" : "plus.circle.fill")
+                .font(.system(size: 15)).foregroundColor(Garden.red)
+                .background(Circle().fill(Garden.surface)).frame(width: 24, height: 24)
+                .contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel(delta < 0 ? "减少 5 分钟" : "增加 5 分钟")
+            .disabled(delta < 0 ? minutes <= 1 : minutes == FocusRuler.maximum)
+    }
 
     var body: some View {
         VStack(spacing: 9) {
             HStack(spacing: 16) {
-                Button { chooseTask = true } label: {
+                Button(action: pick) {
                     HStack(spacing: 6) {
                         Text(taskName).lineLimit(1).truncationMode(.middle)
                         Image(systemName: "play.fill").font(.system(size: 10))
                     }.font(.system(size: 16, weight: .medium)).foregroundColor(Garden.red)
                         .frame(height: 34).contentShape(Rectangle())
                 }.buttonStyle(.plain).help("选择任务").accessibilityLabel("选择任务，" + taskName)
-                    .popover(isPresented: $chooseTask, arrowEdge: .top) {
-                        CardTaskPicker(timer: timer, dismiss: { chooseTask = false }, create: {
-                            chooseTask = false
-                            DispatchQueue.main.async { add() }
-                        })
-                    }
                 Spacer(minLength: 0)
                 Button {
                     guard timer.state.phase == .idle, timer.storageError == nil else { return }
-                    let mode: FocusTimingMode = minutes == 0 ? .countUp : (flexible ? .gentle : .fixed)
-                    timer.startWork(timingMode: mode, roundMinutes: minutes)
+                    timer.startWork()
                     didStart()
                 } label: {
                     Text("开始").font(.system(size: 16, weight: .semibold))
@@ -442,56 +660,34 @@ struct FocusLaunchCard: View {
                 }.buttonStyle(.plain).fixedSize().accessibilityLabel("开始专注")
                     .help("开始并打开专注视图")
             }.padding(.horizontal, 24)
-            CardTimeScale(minutes: Binding(get: { minutes }, set: { overrideMinutes = $0 }),
-                          flexible: flexible, open: { chooseTime = true })
-                .popover(isPresented: $chooseTime, arrowEdge: .top) {
-                    timeOptions
+            CardTimeScale(minutes: $timer.draftMinutes, flexible: timer.nextSessionTimingMode == .gentle)
+                .overlay {
+                    if hovered {
+                        HStack(spacing: 30) { adjust(-5); adjust(5) }.transition(.opacity)
+                    }
+                }
+                .contextMenu {
+                    Button("精确设置…") { precise = true }
+                    Button("正计时") { timer.nextSessionTimingMode = .countUp }
+                    Button("柔性顺延") { timer.nextSessionTimingMode = .gentle }
+                    Button("恢复默认时长") { timer.resetDraftDuration() }
+                }
+                .popover(isPresented: $precise) {
+                    GardenNumberInputRow(title: "本轮", value: $timer.draftMinutes,
+                                         range: 1...FocusRuler.maximum, unit: "分钟").padding().frame(width: 260)
                 }
         }.padding(.top, 16).padding(.bottom, 11)
+            .contentShape(Rectangle()).onHover { value in withAnimation(reduced ? nil : .easeOut(duration: 0.13)) { hovered = value } }
             .disabled(timer.storageError != nil).opacity(timer.storageError == nil ? 1 : 0.55)
-            .onChange(of: timer.workIntervalLength) { _ in overrideMinutes = nil }
-            .onChange(of: timer.nextSessionTimingMode) { _ in overrideMinutes = nil; gentle = nil }
-    }
-
-    private var timeOptions: some View {
-        VStack(spacing: 14) {
-            HStack {
-                Text("本轮时长").font(.headline)
-                Spacer()
-                Button("完成") { chooseTime = false }.keyboardShortcut(.defaultAction)
-            }
-            Stepper(FocusRuler.label(minutes),
-                    value: Binding(get: { minutes }, set: { overrideMinutes = $0 }),
-                    in: 0...FocusRuler.maximum).monospacedDigit()
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 4)) {
-                ForEach([0, 5, 15, 25, 30, 45, 60, 90, 120, 150, 180, 240], id: \.self) { value in
-                    Button {
-                        overrideMinutes = value
-                        chooseTime = false
-                    } label: {
-                        Text(value == 0 ? "正计时" : "\(value) 分")
-                            .frame(maxWidth: .infinity, minHeight: 26)
-                            .foregroundColor(minutes == value ? Garden.onAccent : Garden.ink)
-                            .background(minutes == value ? Garden.redFill : Garden.surface)
-                            .cornerRadius(6)
-                    }.buttonStyle(.plain)
-                }
-            }
-            HStack {
-                Toggle("到点后柔性顺延", isOn: Binding(get: { minutes > 0 && flexible }, set: { gentle = $0 }))
-                    .disabled(minutes == 0)
-                Spacer()
-                Button("恢复默认") { overrideMinutes = timer.workIntervalLength; gentle = false }
-            }
-        }.padding(16).frame(width: 310).background(Garden.paper).foregroundColor(Garden.ink)
     }
 }
 
-private struct CardTaskPicker: View {
+struct CardTaskPicker: View {
     @ObservedObject var timer: TBTimer
     let dismiss: () -> Void
     let create: () -> Void
     @State private var search = ""
+    @State private var free = false
 
     var body: some View {
         let tasks = TaskOrder.manual.sorted(timer.state.pendingTodos, seconds: [:])
@@ -503,6 +699,7 @@ private struct CardTaskPicker: View {
                 Button("清除") {
                     timer.selectCurrentTodo(nil)
                     timer.setEventName("")
+                    timer.setDraftTags([])
                     dismiss()
                 }
                 Spacer()
@@ -530,6 +727,9 @@ private struct CardTaskPicker: View {
                                     if todo.plan.pinned { Image(systemName: "pin.fill").font(.caption) }
                                     Text(timer.state.displayName(for: todo)).lineLimit(1)
                                     Spacer()
+                                    let seconds = timer.history.activity.byTask[todo.id, default: 0]
+                                    Text((seconds < 1 ? "0分钟" : focusDuration(seconds.rounded())) + " / " + (todo.plan.goalMinutes.map { FocusRuler.label($0) } ?? "∞"))
+                                        .font(.caption).foregroundColor(Garden.muted)
                                     if selected { Image(systemName: "checkmark") }
                                 }.padding(.horizontal, 8).frame(height: 32)
                                     .foregroundColor(selected ? Garden.red : Garden.ink)
@@ -540,27 +740,28 @@ private struct CardTaskPicker: View {
                     }
                 }.frame(height: CGFloat(min(6, matches.count)) * 32)
             } else if !search.isEmpty { Text("没有匹配的任务").foregroundColor(Garden.muted) }
-            Divider()
-            if timer.state.currentTodo != nil {
-                Button("自由专注") { timer.selectCurrentTodo(nil) }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
+            Spacer(minLength: 0)
+            if free {
                 HStack {
-                    TextField("自由专注，可选填名称", text: Binding(get: { timer.eventName }, set: timer.setEventName))
+                    TextField("自由专注名称", text: Binding(get: { timer.eventName }, set: timer.setEventName))
                         .textFieldStyle(.roundedBorder).onSubmit(dismiss)
-                    Menu(timer.state.draftTags.isEmpty ? "标签" : timer.state.draftTags.joined(separator: " ")) {
-                        FocusDraftTagMenuContent(timer: timer)
-                    }.frame(maxWidth: 94)
+                    Menu("标签") { FocusDraftTagMenuContent(timer: timer) }.frame(width: 85)
                 }
+            } else {
+                Button("自由专注…") { timer.selectCurrentTodo(nil); free = true }.buttonStyle(.plain)
+                    .font(.caption).foregroundColor(Garden.muted)
             }
-        }.padding(16).frame(width: 320).background(Garden.paper).foregroundColor(Garden.ink)
+        }.padding(18).frame(width: 370, height: 340).background(Garden.paper).foregroundColor(Garden.ink)
+            .onExitCommand(perform: dismiss)
+            .disabled(timer.state.phase != .idle || timer.storageError != nil)
+            .onChange(of: timer.state.phase) { if $0 != .idle { dismiss() } }
     }
 }
 
 private struct CardTimeScale: View {
+    @AppStorage("focus24HourClock") private var use24 = true
     @Binding var minutes: Int
     let flexible: Bool
-    let open: () -> Void
 
     var body: some View {
         VStack(spacing: 0) {
@@ -568,8 +769,8 @@ private struct CardTimeScale: View {
                 let end = context.date.addingTimeInterval(Double(minutes * 60))
                 HStack(spacing: 3) {
                     Image(systemName: "flag").font(.system(size: 10))
-                    Text(end, style: .time).monospacedDigit()
-                }.font(.system(size: 12, weight: .medium)).fixedSize()
+                    Text(finishTime(end, use24: use24)).monospacedDigit()
+                }.font(.system(size: 12, weight: .medium)).fixedSize().opacity(minutes == 0 ? 0 : 1)
             }.frame(height: 15)
             ZStack {
                 Canvas { context, size in
@@ -596,13 +797,12 @@ private struct CardTimeScale: View {
             Text((flexible && minutes > 0 ? "柔性 · " : "") + FocusRuler.label(minutes))
                 .font(.system(size: 12, weight: .medium)).monospacedDigit().frame(height: 16)
         }.foregroundColor(Garden.red)
-            .overlay(RulerInput(minutes: $minutes, open: open))
-            .help("向左拖动增加时长，向右拖到零切换正计时。点按选择预设。")
+            .overlay(RulerInput(minutes: $minutes))
+            .help("向左拖动增加时长，向右拖到零切换正计时。右键精确设置。")
             .accessibilityRepresentation {
                 Slider(value: Binding(get: { Double(minutes) }, set: { minutes = Int($0) }),
                        in: 0...Double(FocusRuler.maximum), step: 1) { Text("本轮时长") }
                     .accessibilityValue(FocusRuler.label(minutes))
-                    .accessibilityAction(named: "选择时长") { open() }
             }
     }
 }
@@ -610,17 +810,14 @@ private struct CardTimeScale: View {
 /// Track the gesture in window coordinates. Only this strip receives scroll events.
 private struct RulerInput: NSViewRepresentable {
     @Binding var minutes: Int
-    let open: () -> Void
     func makeNSView(context: Context) -> Surface { Surface() }
     func updateNSView(_ view: Surface, context: Context) {
         view.value = $minutes
-        view.open = open
         view.enabled = context.environment.isEnabled
     }
 
     final class Surface: NSView {
         var value: Binding<Int> = .constant(0)
-        var open: () -> Void = {}
         var enabled = true
         private var anchor: (x: CGFloat, minutes: Int)?
         private var didDrag = false
@@ -648,7 +845,6 @@ private struct RulerInput: NSViewRepresentable {
             guard enabled, anchor != nil else { return }
             mouseDragged(with: event)
             anchor = nil
-            if !didDrag { open() }
         }
         override func scrollWheel(with event: NSEvent) {
             guard enabled else { return }
@@ -664,7 +860,6 @@ private struct RulerInput: NSViewRepresentable {
             switch event.keyCode {
             case 123, 125: update(value.wrappedValue - (event.modifierFlags.contains(.shift) ? 5 : 1))
             case 124, 126: update(value.wrappedValue + (event.modifierFlags.contains(.shift) ? 5 : 1))
-            case 36, 49: open()
             default: super.keyDown(with: event)
             }
         }
@@ -673,4 +868,102 @@ private struct RulerInput: NSViewRepresentable {
             if enabled && clamped != value.wrappedValue { value.wrappedValue = clamped }
         }
     }
+}
+
+private struct PlanCalendar: View {
+    let title: String
+    let commit: (Date?, Bool) -> Void
+    @State private var day: Date
+    @State private var month: Date
+    @State private var timed: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    private let calendar = Calendar.current
+
+    init(title: String, value: Date?, hasTime: Bool, commit: @escaping (Date?, Bool) -> Void) {
+        self.title = title
+        self.commit = commit
+        let date = value ?? Date()
+        _day = State(initialValue: date)
+        _month = State(initialValue: FocusPeriod.month.interval(containing: date).start)
+        _timed = State(initialValue: hasTime)
+    }
+
+    private var result: Date {
+        timed ? calendar.dateInterval(of: .minute, for: day)?.start ?? day : calendar.startOfDay(for: day)
+    }
+    private func move(_ unit: Calendar.Component, _ n: Int) {
+        if let next = calendar.date(byAdding: unit, value: n, to: day) {
+            day = next
+            month = FocusPeriod.month.interval(containing: next).start
+        }
+    }
+
+    private var grid: some View {
+        let offset = (calendar.component(.weekday, from: month) + 5) % 7
+        let count = calendar.range(of: .day, in: .month, for: month)?.count ?? 0
+        return LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 7), spacing: 4) {
+            ForEach(["一","二","三","四","五","六","日"], id: \.self) { Text($0).foregroundColor(Garden.muted) }
+            ForEach(0..<42, id: \.self) { i in
+                if i >= offset, i < count + offset, let date = calendar.date(byAdding: .day, value: i-offset, to: month) {
+                    let selected = calendar.isDate(date, inSameDayAs: day)
+                    Button {
+                        let components = calendar.dateComponents([.hour, .minute], from: day)
+                        day = calendar.date(bySettingHour: components.hour ?? 0, minute: components.minute ?? 0, second: 0, of: date) ?? date
+                    } label: {
+                        Text(String(i-offset+1)).foregroundColor(selected ? .white : calendar.isDateInToday(date) ? Garden.red : Garden.ink)
+                            .frame(width: 28,height: 28).background(selected ? Garden.redFill : Color.clear, in: Circle())
+                    }.buttonStyle(.plain)
+                } else { Color.clear.frame(height: 28) }
+            }
+        }.id(month).transition(.opacity)
+    }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack {
+                Button("清除") { commit(nil, false) }.foregroundColor(Garden.red)
+                Spacer()
+                Text(title).font(.headline)
+                Spacer()
+                Button("完成") { commit(result, timed) }.keyboardShortcut(.defaultAction)
+            }
+            HStack {
+                Text(month, format: .dateTime.year().month(.wide)).font(.headline)
+                Spacer()
+                ForEach([-1,1], id: \.self) { amount in
+                    Button {
+                        withAnimation(reduced ? nil : .easeOut(duration: 0.14)) {
+                            month = calendar.date(byAdding: .month, value: amount, to: month) ?? month
+                        }
+                    } label: { Image(systemName: amount == 1 ? "chevron.right" : "chevron.left") }
+                }
+            }
+            grid
+            HStack {
+                Toggle("时间", isOn: $timed).toggleStyle(.switch)
+                Spacer()
+                if timed { DatePicker("时间", selection: $day, displayedComponents: .hourAndMinute).labelsHidden() }
+            }
+            ForEach([1,-1], id: \.self) { sign in
+                HStack {
+                    Button(sign == 1 ? "今天" : "现在") {
+                        timed = sign == -1
+                        day = Date()
+                        move(.day, 0)
+                    }
+                    let prefix = sign == 1 ? "+" : "−"
+                    Button(prefix + "1 天") { move(.day, sign) }
+                    Button(prefix + "1 周") { move(.day, 7 * sign) }
+                    Button(prefix + "1 个月") { move(.month, sign) }
+                }.buttonStyle(.bordered)
+            }
+        }.padding(18).frame(width: 342).background(Garden.paper).foregroundColor(Garden.ink)
+    }
+}
+
+private func finishTime(_ date: Date, use24: Bool) -> String {
+    let parts = Calendar.current.dateComponents([.hour, .minute], from: date)
+    let hour = parts.hour ?? 0
+    let prefix = use24 ? "" : (hour < 12 ? "上午 " : "下午 ")
+    return prefix + String(format: "%02d:%02d", use24 ? hour : (hour + 11) % 12 + 1, parts.minute ?? 0)
 }

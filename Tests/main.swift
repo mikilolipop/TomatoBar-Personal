@@ -2918,3 +2918,39 @@ do {
     check(long.records.first?.seconds == 14100, "long rounds still cap late ticks")
 }
 print("PASS: \(checks) total domain checks including the launch ruler")
+
+do {
+    for (before, target) in [(59,61),(65,75),(75,50),(4,1),(119,121),(239,240),(1,1)] {
+        let turn = Double(target % 60) / 60
+        check(RoundDial.minutes(turn: turn, near: before) == target, "wrap dial across noon")
+    }
+    check(RoundDial.minutes(turn: 0.05, near: 239) == 240, "dial stops at upper bound")
+    check(RoundDial.minutes(turn: -0.05, near: 1) == 1, "dial stays in countdown")
+    check(RoundDial.clock(3900) == "1:05:00" && RoundDial.clock(59) == "00:59", "clock format")
+    var session = FocusState()
+    session.takeBreak(seconds: 300, at: base)
+    session.pause(at: base.addingTimeInterval(12))
+    session.adjustBreak(byMinutes: 5, at: base.addingTimeInterval(100))
+    check(session.paused && session.remaining == 588 && session.deadline == nil, "adjust paused rest")
+    session.resume(at: base.addingTimeInterval(200))
+    session.adjustBreak(byMinutes: -5, at: base.addingTimeInterval(203))
+    check(session.deadline == base.addingTimeInterval(488), "rest shift retains elapsed time")
+    session.tick(at: base.addingTimeInterval(488))
+    check(session.phase == .restFinished && session.records.isEmpty && session.rounds == 0, "independent rest never counts")
+}
+print("PASS: \(checks) total domain checks including dial and breaks")
+
+do {
+    let overlap = statsRecord(day(2023,12,31,23,50), day(2024,1,1,0,10))
+    let leap = statsRecord(day(2024,2,29,23,30), day(2024,3,1,0,30))
+    let summary = FocusSummary(records: [overlap,leap], period: .year, date: day(2024,1,1), calendar: cal)
+    check(summary.days.count == 366 && summary.totals.reportedSeconds == 4200, "leap year and cross-year credit")
+    check(summary.days[0].seconds == 600 && summary.days[59].seconds == 1800 && summary.days[60].seconds == 1800, "annual buckets split at midnight")
+    var repeating = FocusState()
+    let original = TaskPlan(start: day(2024,2,28,10,5), due: day(2024,2,28,12,15), rule: .daily, startHasTime: true, dueHasTime: true)
+    _ = try repeating.saveTask(nil, title: "QA", tags: [], plan: original, at: day(2024,2,28))
+    repeating.todos[0].isCompleted = true
+    repeating.scheduleSuccessor(for: 0, at: day(2024,2,28,11), calendar: cal)
+    check(repeating.todos.last?.plan.start == day(2024,2,29,10,5) && repeating.todos.last?.plan.due == day(2024,2,29,12,15), "repeat retains local clock components")
+}
+print("PASS: \(checks) total domain checks including calendar precision")
