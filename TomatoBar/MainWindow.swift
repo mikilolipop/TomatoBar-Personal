@@ -244,8 +244,7 @@ struct MainWindowView: View {
                                 showingReflectionSheet = true
                             }, onSkip: { justCompletedTodo = nil })
                     }
-                    TimerCard(timer: timer, expanded: $expandedTimer, add: { editTask(nil) },
-                              compact: page.showsActivity && geometry.size.width < 1120)
+                    TimerCard(timer: timer, expanded: $expandedTimer, add: { editTask(nil) })
                 }.padding(18)
                 if page.showsActivity {
                     Divider()
@@ -1465,40 +1464,42 @@ struct TimerCard: View {
     @ObservedObject var timer: TBTimer
     @Binding var expanded: Bool
     let add: () -> Void
-    let compact: Bool
-
-    private var modePicker: some View {
-        Picker("本段模式", selection: $timer.nextSessionTimingMode) {
-            Text("倒计时").tag(FocusTimingMode.fixed)
-            Text("正计时").tag(FocusTimingMode.countUp)
-            Text("柔性").tag(FocusTimingMode.gentle)
-        }.labelsHidden().disabled(timer.storageError != nil)
-    }
-
     static func isPrimaryActionDisabled(phase: FocusPhase, storageError: String?) -> Bool {
         storageError != nil && phase == .idle
     }
 
     var body: some View {
+        VStack(spacing: 10) {
+            if timer.state.phase == .idle {
+                FocusLaunchCard(timer: timer, add: add) {
+                    if timer.state.phase == .work { expanded = true }
+                }
+            } else {
+                activeControls
+            }
+            if let error = timer.storageError {
+                HStack {
+                    Text(error).font(.caption).foregroundColor(Garden.red)
+                    Button(timer.storageRetryTitle) { timer.retryStorage() }
+                    Button("打开记录文件夹") { timer.openRecordsFolder() }
+                }.padding([.horizontal, .bottom], 12)
+            }
+        }
+        .background(Garden.surface)
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Garden.cardBorder))
+    }
+
+    private var activeControls: some View {
         VStack(spacing: 12) {
             HStack(spacing: 10) {
-                if timer.state.phase == .idle {
-                    FocusPicker(timer: timer, add: add)
-                    Spacer(minLength: 0)
-                    if compact {
-                        modePicker.pickerStyle(.menu).frame(width: 92)
-                    } else {
-                        modePicker.pickerStyle(.segmented).fixedSize()
-                    }
-                } else {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(timer.state.name.isEmpty ? timer.phaseLabel : timer.state.name).lineLimit(1)
-                        Text(timer.phaseLabel).font(.caption).foregroundColor(Garden.muted)
-                    }
-                    Spacer(minLength: 0)
-                    if timer.state.isTiming {
-                        Text(timer.timeLeft).font(.system(size: 25, weight: .semibold, design: .rounded).monospacedDigit())
-                    }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(timer.state.name.isEmpty ? timer.phaseLabel : timer.state.name).lineLimit(1)
+                    Text(timer.phaseLabel).font(.caption).foregroundColor(Garden.muted)
+                }
+                Spacer(minLength: 0)
+                if timer.state.isTiming {
+                    Text(timer.timeLeft).font(.system(size: 25, weight: .semibold, design: .rounded).monospacedDigit())
                 }
                 Button(timer.state.isTiming ? (timer.state.paused ? "继续" : "暂停") : timer.state.needsAttention ? "查看提醒" : "开始") {
                     timer.primaryAction()
@@ -1507,18 +1508,7 @@ struct TimerCard: View {
                 Button { expanded = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
                     .buttonStyle(.plain).accessibilityLabel("展开专注").help("展开专注")
             }
-            if timer.state.phase == .idle {
-                if timer.state.currentTodo == nil {
-                    HStack {
-                        TextField("准备专注什么？", text: Binding(get: { timer.eventName }, set: timer.setEventName))
-                            .textFieldStyle(.plain)
-                        Menu(timer.state.draftTags.isEmpty ? "标签" : timer.state.draftTags.joined(separator: " ")) {
-                            FocusDraftTagMenuContent(timer: timer)
-                        }.frame(maxWidth: 116)
-                    }.disabled(timer.storageError != nil)
-                }
-                if timer.nextSessionTimingMode != .countUp { FocusDurationRail(timer: timer) }
-            } else if timer.state.isTiming {
+            if timer.state.isTiming {
                 HStack {
                     if timer.state.timingMode == .countUp {
                         Text("本轮不限时").foregroundColor(Garden.muted)
@@ -1535,18 +1525,9 @@ struct TimerCard: View {
                     }
                 }
             }
-            if let error = timer.storageError {
-                HStack {
-                    Text(error).font(.caption).foregroundColor(Garden.red)
-                    Button(timer.storageRetryTitle) { timer.retryStorage() }
-                    Button("打开记录文件夹") { timer.openRecordsFolder() }
-                }
-            }
-        }.padding(15).background(Garden.surface).cornerRadius(Garden.cornerLarge)
-            .overlay(RoundedRectangle(cornerRadius: Garden.cornerLarge).stroke(Garden.cardBorder))
+        }.padding(15)
     }
 }
-
 
 struct ExpandedTimer: View {
     @ObservedObject var timer: TBTimer
@@ -1689,7 +1670,10 @@ struct ExpandedTimer: View {
         // clipped the caption against the sheet edge on both earlier attempts.
         }.padding(28).frame(width: 540)
             .background(Garden.paper).foregroundColor(Garden.ink).accentColor(Garden.redFill)
-            .onChange(of: timer.state.phase) { _ in hideControls = false }
+            .onChange(of: timer.state.phase) { phase in
+                hideControls = false
+                if phase == .idle && timer.storageError == nil { close() }
+            }
             .onChange(of: timer.state.paused) { _ in hideControls = false }
             .onChange(of: timer.state.reachedTarget) { _ in hideControls = false }
             .alert("取消这段专注？", isPresented: $showCancelConfirm) {

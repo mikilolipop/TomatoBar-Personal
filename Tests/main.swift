@@ -2898,3 +2898,23 @@ do {
     check(!maxed.canAdjustWork(byMinutes: 5, at: t), "keep the 180 minute limit")
 }
 print("PASS: \(checks) total domain checks including active duration changes")
+
+do {
+    check(FocusRuler.minutes(from: 30, translation: 60) == 20, "dragging right slides earlier marks into the center")
+    check(FocusRuler.minutes(from: 20, translation: -60) == 30, "reverse movement restores the duration")
+    check(FocusRuler.minutes(from: 30, translation: 2) == 30, "ignore sub-tick drift")
+    check(FocusRuler.minutes(from: 1, translation: 600) == 0 && FocusRuler.label(0) == "正计时",
+          "left boundary is an open-ended session")
+    check(FocusRuler.minutes(from: 239, translation: -600) == 240 && FocusRuler.label(240) == "4 小时",
+          "stop at four hours")
+    check(FocusRuler.label(75) == "1 小时 15 分钟", "mixed minutes format")
+    let t = Date(timeIntervalSinceReferenceDate: 10000)
+    var long = FocusState()
+    long.startWork(name: "QA", seconds: 14400, at: t)
+    check(!long.canAdjustWork(byMinutes: 5, at: t), "extended rounds retain the cap")
+    long.adjustWork(byMinutes: -5, at: t.addingTimeInterval(30))
+    check(long.planned == 14100 && long.deadline == t.addingTimeInterval(14100), "long round can be shortened")
+    long.tick(at: t.addingTimeInterval(15000))
+    check(long.records.first?.seconds == 14100, "long rounds still cap late ticks")
+}
+print("PASS: \(checks) total domain checks including the launch ruler")

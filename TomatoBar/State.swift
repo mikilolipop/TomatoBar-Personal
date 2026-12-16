@@ -1103,7 +1103,9 @@ struct FocusState: Codable {
               activeAssistantFocusID == nil, minutes == 5 || minutes == -5 else { return false }
         let delta = Double(minutes * 60)
         let left = timeLeft(at: now)
-        return left > 0 && left + delta > 0 && (60...10800).contains(planned + delta)
+        // Extended rounds from the task card can still be shortened above three hours.
+        let maximum = planned > 10800 ? Double(FocusRuler.maximum * 60) : 10800
+        return left > 0 && left + delta > 0 && (60...maximum).contains(planned + delta)
     }
 
     mutating func adjustWork(byMinutes minutes: Int, at now: Date) {

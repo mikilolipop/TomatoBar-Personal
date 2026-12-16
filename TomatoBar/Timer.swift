@@ -557,7 +557,8 @@ final class TBTimer: ObservableObject {
         else if state.needsAttention { onAttention?() }
         else { startWork() }
     }
-    func startWork(timingMode: FocusTimingMode? = nil) {
+    /// The bottom card can request a single longer round without writing settings.
+    func startWork(timingMode: FocusTimingMode? = nil, roundMinutes: Int? = nil) {
         guard storageError == nil else { return }
         let effectiveMode = timingMode ?? nextSessionTimingMode
         nextSessionTimingMode = .fixed
@@ -572,7 +573,8 @@ final class TBTimer: ObservableObject {
         } else {
             todoID = nil
         }
-        let minutes = Self.clamped(workIntervalLength, to: 1...180)
+        let minutes = roundMinutes.map { Self.clamped($0, to: 1...FocusRuler.maximum) }
+            ?? Self.clamped(workIntervalLength, to: 1...180)
         if let todoID {
             change { $0.startWork(name: eventName, seconds: Double(minutes * 60),
                                   todoID: todoID, tags: nil, timingMode: effectiveMode, at: $1) }

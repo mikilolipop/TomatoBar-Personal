@@ -3409,3 +3409,31 @@ do {
           "confirming after a jump only saves validated count-up seconds")
 }
 print("PASS: \(checks) total TBTimer bridge checks including clock-safe controls")
+
+do {
+    let db = FocusStore(url: scratch.appendingPathComponent("card/qa.json"))
+    let local = TBTimer(store: db)
+    let preset = local.workIntervalLength
+    check(local.saveTask(nil, title: "Card", tags: ["QA"], plan: TaskPlan(), select: true) == nil,
+          "card selects a persisted task")
+    let taskID = local.state.currentTodoID
+    local.startWork(timingMode: .fixed, roundMinutes: 240)
+    let saved = try db.load()
+    check(saved.phase == .work && saved.planned == 14400 && saved.activeTodoID == taskID &&
+          saved.activeTags == ["QA"], "four-hour launch keeps task and tags")
+    check(local.workIntervalLength == preset, "ruler leaves settings intact")
+    local.cancel()
+    local.selectCurrentTodo(nil)
+    local.startWork(timingMode: .countUp, roundMinutes: 0)
+    check(local.state.activeTodoID == nil && local.state.timingMode == .countUp && local.state.deadline == nil,
+          "zero launches open-ended, unassigned work")
+    local.cancel()
+    local.startWork(timingMode: .gentle, roundMinutes: 17)
+    check(local.state.timingMode == .gentle && local.state.planned == 1020, "custom gentle launch")
+    local.cancel()
+    local.startWork()
+    check(local.state.planned == Double(preset * 60) && local.state.timingMode == .fixed,
+          "other entry points retain the ordinary preset")
+    local.cancel()
+}
+print("PASS: \(checks) total TBTimer bridge checks including launch card")

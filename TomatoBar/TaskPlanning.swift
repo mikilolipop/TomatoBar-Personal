@@ -138,3 +138,21 @@ struct FocusActivity {
         return result
     }
 }
+
+/// The rail slides under a stationary index. Zero means an open-ended round.
+enum FocusRuler {
+    static let maximum = 240
+    static let spacing: Double = 6
+
+    static func minutes(from initial: Int, translation: Double) -> Int {
+        let value = Double(initial) - translation / spacing
+        return Int(min(Double(maximum), max(0, value)).rounded())
+    }
+
+    static func label(_ minutes: Int) -> String {
+        if minutes == 0 { return "正计时" }
+        if minutes < 60 { return "\(minutes) 分钟" }
+        let remainder = minutes % 60
+        return "\(minutes / 60) 小时" + (remainder == 0 ? "" : " \(remainder) 分钟")
+    }
+}

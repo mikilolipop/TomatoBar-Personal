@@ -389,3 +389,288 @@ struct PixelDial: View {
         }.frame(width: 158, height: 158)
     }
 }
+
+// MARK: - Main window focus launcher
+
+struct FocusLaunchCard: View {
+    @ObservedObject var timer: TBTimer
+    let add: () -> Void
+    let didStart: () -> Void
+    @State private var chooseTask = false
+    @State private var chooseTime = false
+    @State private var overrideMinutes: Int?
+    @State private var gentle: Bool?
+
+    private var taskName: String {
+        if let todo = timer.state.currentTodo { return timer.state.displayName(for: todo) }
+        let draft = timer.eventName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return draft.isEmpty ? "专注于…" : draft
+    }
+
+    private var minutes: Int {
+        overrideMinutes ?? (timer.nextSessionTimingMode == .countUp ? 0 : timer.workIntervalLength)
+    }
+
+    private var flexible: Bool { gentle ?? (timer.nextSessionTimingMode == .gentle) }
+
+    var body: some View {
+        VStack(spacing: 9) {
+            HStack(spacing: 16) {
+                Button { chooseTask = true } label: {
+                    HStack(spacing: 6) {
+                        Text(taskName).lineLimit(1).truncationMode(.middle)
+                        Image(systemName: "play.fill").font(.system(size: 10))
+                    }.font(.system(size: 16, weight: .medium)).foregroundColor(Garden.red)
+                        .frame(height: 34).contentShape(Rectangle())
+                }.buttonStyle(.plain).help("选择任务").accessibilityLabel("选择任务，" + taskName)
+                    .popover(isPresented: $chooseTask, arrowEdge: .top) {
+                        CardTaskPicker(timer: timer, dismiss: { chooseTask = false }, create: {
+                            chooseTask = false
+                            DispatchQueue.main.async { add() }
+                        })
+                    }
+                Spacer(minLength: 0)
+                Button {
+                    guard timer.state.phase == .idle, timer.storageError == nil else { return }
+                    let mode: FocusTimingMode = minutes == 0 ? .countUp : (flexible ? .gentle : .fixed)
+                    timer.startWork(timingMode: mode, roundMinutes: minutes)
+                    didStart()
+                } label: {
+                    Text("开始").font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(Garden.onAccent).frame(width: 76, height: 33)
+                        .background(Capsule().fill(Garden.redFill)).contentShape(Capsule())
+                }.buttonStyle(.plain).fixedSize().accessibilityLabel("开始专注")
+                    .help("开始并打开专注视图")
+            }.padding(.horizontal, 24)
+            CardTimeScale(minutes: Binding(get: { minutes }, set: { overrideMinutes = $0 }),
+                          flexible: flexible, open: { chooseTime = true })
+                .popover(isPresented: $chooseTime, arrowEdge: .top) {
+                    timeOptions
+                }
+        }.padding(.top, 16).padding(.bottom, 11)
+            .disabled(timer.storageError != nil).opacity(timer.storageError == nil ? 1 : 0.55)
+            .onChange(of: timer.workIntervalLength) { _ in overrideMinutes = nil }
+            .onChange(of: timer.nextSessionTimingMode) { _ in overrideMinutes = nil; gentle = nil }
+    }
+
+    private var timeOptions: some View {
+        VStack(spacing: 14) {
+            HStack {
+                Text("本轮时长").font(.headline)
+                Spacer()
+                Button("完成") { chooseTime = false }.keyboardShortcut(.defaultAction)
+            }
+            Stepper(FocusRuler.label(minutes),
+                    value: Binding(get: { minutes }, set: { overrideMinutes = $0 }),
+                    in: 0...FocusRuler.maximum).monospacedDigit()
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 4)) {
+                ForEach([0, 5, 15, 25, 30, 45, 60, 90, 120, 150, 180, 240], id: \.self) { value in
+                    Button {
+                        overrideMinutes = value
+                        chooseTime = false
+                    } label: {
+                        Text(value == 0 ? "正计时" : "\(value) 分")
+                            .frame(maxWidth: .infinity, minHeight: 26)
+                            .foregroundColor(minutes == value ? Garden.onAccent : Garden.ink)
+                            .background(minutes == value ? Garden.redFill : Garden.surface)
+                            .cornerRadius(6)
+                    }.buttonStyle(.plain)
+                }
+            }
+            HStack {
+                Toggle("到点后柔性顺延", isOn: Binding(get: { minutes > 0 && flexible }, set: { gentle = $0 }))
+                    .disabled(minutes == 0)
+                Spacer()
+                Button("恢复默认") { overrideMinutes = timer.workIntervalLength; gentle = false }
+            }
+        }.padding(16).frame(width: 310).background(Garden.paper).foregroundColor(Garden.ink)
+    }
+}
+
+private struct CardTaskPicker: View {
+    @ObservedObject var timer: TBTimer
+    let dismiss: () -> Void
+    let create: () -> Void
+    @State private var search = ""
+
+    var body: some View {
+        let tasks = TaskOrder.manual.sorted(timer.state.pendingTodos, seconds: [:])
+        let matches = tasks.filter { task in
+            search.isEmpty || timer.state.displayName(for: task).localizedCaseInsensitiveContains(search)
+        }
+        VStack(spacing: 12) {
+            HStack {
+                Button("清除") {
+                    timer.selectCurrentTodo(nil)
+                    timer.setEventName("")
+                    dismiss()
+                }
+                Spacer()
+                Text("选择任务").font(.headline)
+                Spacer()
+                Button("完成", action: dismiss).keyboardShortcut(.defaultAction)
+            }
+            if tasks.count > 6 {
+                TextField("搜索任务", text: $search).textFieldStyle(.roundedBorder)
+            }
+            Button(action: create) {
+                Label("新建任务…", systemImage: "plus.circle.fill")
+                    .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+            }.buttonStyle(.plain).foregroundColor(Garden.red)
+            if !matches.isEmpty {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(matches) { todo in
+                            let selected = timer.state.currentTodoID == todo.id
+                            Button {
+                                timer.selectCurrentTodo(todo.id)
+                                dismiss()
+                            } label: {
+                                HStack {
+                                    if todo.plan.pinned { Image(systemName: "pin.fill").font(.caption) }
+                                    Text(timer.state.displayName(for: todo)).lineLimit(1)
+                                    Spacer()
+                                    if selected { Image(systemName: "checkmark") }
+                                }.padding(.horizontal, 8).frame(height: 32)
+                                    .foregroundColor(selected ? Garden.red : Garden.ink)
+                                    .background(selected ? Garden.redFill.opacity(0.10) : Color.clear)
+                                    .cornerRadius(7).contentShape(Rectangle())
+                            }.buttonStyle(.plain).accessibilityValue(selected ? "已选中" : "")
+                        }
+                    }
+                }.frame(height: CGFloat(min(6, matches.count)) * 32)
+            } else if !search.isEmpty { Text("没有匹配的任务").foregroundColor(Garden.muted) }
+            Divider()
+            if timer.state.currentTodo != nil {
+                Button("自由专注") { timer.selectCurrentTodo(nil) }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                HStack {
+                    TextField("自由专注，可选填名称", text: Binding(get: { timer.eventName }, set: timer.setEventName))
+                        .textFieldStyle(.roundedBorder).onSubmit(dismiss)
+                    Menu(timer.state.draftTags.isEmpty ? "标签" : timer.state.draftTags.joined(separator: " ")) {
+                        FocusDraftTagMenuContent(timer: timer)
+                    }.frame(maxWidth: 94)
+                }
+            }
+        }.padding(16).frame(width: 320).background(Garden.paper).foregroundColor(Garden.ink)
+    }
+}
+
+private struct CardTimeScale: View {
+    @Binding var minutes: Int
+    let flexible: Bool
+    let open: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            TimelineView(.everyMinute) { context in
+                let end = context.date.addingTimeInterval(Double(minutes * 60))
+                HStack(spacing: 3) {
+                    Image(systemName: "flag").font(.system(size: 10))
+                    Text(end, style: .time).monospacedDigit()
+                }.font(.system(size: 12, weight: .medium)).fixedSize()
+            }.frame(height: 15)
+            ZStack {
+                Canvas { context, size in
+                    let mid = size.width / 2
+                    let half = Int(mid / FocusRuler.spacing)
+                    let y = size.height / 2
+                    for offset in -half...half {
+                        let tick = minutes + offset
+                        guard (0...FocusRuler.maximum).contains(tick) else { continue }
+                        let d: CGFloat = tick % 10 == 0 ? 3.5 : tick % 5 == 0 ? 2.7 : 1.9
+                        let rect = CGRect(x: mid + Double(offset) * FocusRuler.spacing - d/2,
+                                          y: y - d/2, width: d, height: d)
+                        context.fill(Path(ellipseIn: rect), with: .color(Garden.muted.opacity(tick % 5 == 0 ? 0.53 : 0.26)))
+                    }
+                    if minutes == 0 || minutes == FocusRuler.maximum {
+                        context.fill(Path(CGRect(x: minutes == 0 ? 0 : mid, y: y - 0.5, width: mid, height: 1)),
+                                     with: .color(Garden.line))
+                    }
+                }
+                Circle().fill(Garden.surface).frame(width: 15, height: 15)
+                Circle().strokeBorder(Garden.redFill, lineWidth: 2).frame(width: 12, height: 12)
+                Circle().fill(Garden.redFill).frame(width: 5, height: 5)
+            }.frame(height: 15)
+            Text((flexible && minutes > 0 ? "柔性 · " : "") + FocusRuler.label(minutes))
+                .font(.system(size: 12, weight: .medium)).monospacedDigit().frame(height: 16)
+        }.foregroundColor(Garden.red)
+            .overlay(RulerInput(minutes: $minutes, open: open))
+            .help("向左拖动增加时长，向右拖到零切换正计时。点按选择预设。")
+            .accessibilityRepresentation {
+                Slider(value: Binding(get: { Double(minutes) }, set: { minutes = Int($0) }),
+                       in: 0...Double(FocusRuler.maximum), step: 1) { Text("本轮时长") }
+                    .accessibilityValue(FocusRuler.label(minutes))
+                    .accessibilityAction(named: "选择时长") { open() }
+            }
+    }
+}
+
+/// Track the gesture in window coordinates. Only this strip receives scroll events.
+private struct RulerInput: NSViewRepresentable {
+    @Binding var minutes: Int
+    let open: () -> Void
+    func makeNSView(context: Context) -> Surface { Surface() }
+    func updateNSView(_ view: Surface, context: Context) {
+        view.value = $minutes
+        view.open = open
+        view.enabled = context.environment.isEnabled
+    }
+
+    final class Surface: NSView {
+        var value: Binding<Int> = .constant(0)
+        var open: () -> Void = {}
+        var enabled = true
+        private var anchor: (x: CGFloat, minutes: Int)?
+        private var didDrag = false
+        private var fractional = 0.0
+
+        override var acceptsFirstResponder: Bool { enabled }
+
+        override func resetCursorRects() {
+            if enabled { addCursorRect(bounds, cursor: .resizeLeftRight) }
+        }
+        override func mouseDown(with event: NSEvent) {
+            guard enabled else { return }
+            window?.makeFirstResponder(self)
+            anchor = (event.locationInWindow.x, value.wrappedValue)
+            didDrag = false
+        }
+        override func mouseDragged(with event: NSEvent) {
+            guard enabled, let anchor else { return }
+            let dx = event.locationInWindow.x - anchor.x
+            guard abs(dx) >= 3 || didDrag else { return }
+            didDrag = true
+            update(FocusRuler.minutes(from: anchor.minutes, translation: dx))
+        }
+        override func mouseUp(with event: NSEvent) {
+            guard enabled, anchor != nil else { return }
+            mouseDragged(with: event)
+            anchor = nil
+            if !didDrag { open() }
+        }
+        override func scrollWheel(with event: NSEvent) {
+            guard enabled else { return }
+            if event.phase == .began { fractional = 0 }
+            let x = event.scrollingDeltaX, y = event.scrollingDeltaY
+            let amount = abs(x) > abs(y) ? -x : y
+            fractional += event.hasPreciseScrollingDeltas ? amount / FocusRuler.spacing : amount
+            let step = Int(fractional)
+            fractional -= Double(step)
+            update(value.wrappedValue + step)
+        }
+        override func keyDown(with event: NSEvent) {
+            switch event.keyCode {
+            case 123, 125: update(value.wrappedValue - (event.modifierFlags.contains(.shift) ? 5 : 1))
+            case 124, 126: update(value.wrappedValue + (event.modifierFlags.contains(.shift) ? 5 : 1))
+            case 36, 49: open()
+            default: super.keyDown(with: event)
+            }
+        }
+        private func update(_ minutes: Int) {
+            let clamped = min(FocusRuler.maximum, max(0, minutes))
+            if enabled && clamped != value.wrappedValue { value.wrappedValue = clamped }
+        }
+    }
+}
