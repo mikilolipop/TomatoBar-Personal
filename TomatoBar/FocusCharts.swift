@@ -581,6 +581,8 @@ struct FocusChart: View {
 }
 
 struct ActivityPlot: View {
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @AppStorage("gentleAnimations") private var animate = true
     let summary: FocusSummary
     let period: FocusPeriod
     let select: (Date) -> Void
@@ -623,7 +625,10 @@ struct ActivityPlot: View {
 
     var body: some View {
         let data = values
-        let peak = max(1, ceil((data.max() ?? 0) / 3600))
+        let largest = data.max() ?? 0
+        let unit = largest > 0 && largest <= 1800 ? 60.0 : 3600.0
+        let peak = max(1, ceil(largest / unit))
+        let axis = String(Int(peak)) + (unit == 60 ? "分" : "h")
         VStack(spacing: 4) {
             GeometryReader { geo in
                 let height = max(1, geo.size.height - 24)
@@ -633,7 +638,7 @@ struct ActivityPlot: View {
                         Rectangle().fill(Garden.line).frame(width: geo.size.width - 30, height: 1)
                             .offset(y: height * Double(i) / 4)
                     }
-                    Text("\(Int(peak))h").position(x: geo.size.width - 12, y: 4)
+                    Text(axis).position(x: geo.size.width - 12, y: 4)
                     Text("0").position(x: geo.size.width - 12, y: height)
                     HStack(alignment: .bottom, spacing: 0) {
                         ForEach(data.indices, id: \.self) { i in
@@ -645,8 +650,11 @@ struct ActivityPlot: View {
                                     select(d)
                                 }
                             } label: {
-                                Rectangle().fill(Garden.redFill.opacity(0.82))
-                                    .frame(width: max(1, width * 0.68), height: amount == 0 ? 0 : max(2,height * amount / (peak * 3600)))
+                                RoundedRectangle(cornerRadius: 3)
+                                    .fill(LinearGradient(colors: [Garden.redFill, Garden.redFill.opacity(0.58)],
+                                                         startPoint: .top, endPoint: .bottom))
+                                    .frame(width: max(1, width * 0.68), height: amount == 0 ? 0 : max(2,height * amount / (peak * unit)))
+                                    .animation(reduced || !animate ? nil : .easeOut(duration: 0.24), value: amount / (peak * unit))
                                     .frame(width: width, height: height, alignment: .bottom)
                                     .contentShape(Rectangle())
                                     .overlay(alignment: .bottom) {

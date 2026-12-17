@@ -1074,6 +1074,12 @@ struct FocusState: Codable {
         return closed + max(0, effectiveEnd.timeIntervalSince(segStart))
     }
 
+    // The stop sheet gains a shortcut after one active minute. The direct
+    // checkmark remains available for deliberately saving a shorter session.
+    func offersEarlyFinish(at now: Date) -> Bool {
+        phase == .work && elapsedWorkSeconds(at: now) >= 60
+    }
+
     mutating func retargetWork(_ id: UUID?) {
         guard phase == .work, activeAssistantFocusID == nil else { return }
         let todo = validTodo(for: id)
@@ -1252,6 +1258,18 @@ struct FocusState: Codable {
         roundRecordID = nil
         restKind = kind
         begin(seconds: seconds, at: now)
+    }
+
+    /// Only the unchanged local completion that opened this break may be resumed.
+    /// A missing snapshot (including relaunch) falls back to the next-round screen.
+    mutating func returnFromBreak(to origin: FocusRecord?, at now: Date) {
+        guard phase == .rest else { return }
+        skipRest(at: now)
+        guard let origin, origin.completed, origin.source == .liveTimer,
+              origin.plannedSeconds != nil, origin.startedAt != nil, origin.endedAt != nil,
+              records.contains(origin) else { return }
+        roundRecordID = origin.id
+        undoExtension(origin, at: now)
     }
 
     /// Skip (the rest of) a break without ending the set: rounds, the carried task and

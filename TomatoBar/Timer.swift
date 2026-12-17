@@ -1,3 +1,4 @@
+import AVFoundation
 import KeyboardShortcuts
 import SwiftUI
 
@@ -172,6 +173,63 @@ final class WindowActivity: ObservableObject {
     @Published var paused = false
 }
 
+// Synthesized locally, with no microphone, files or network. One player per
+// timer so opening a second window cannot start another audio stream.
+enum FocusSound: String, CaseIterable {
+    case off = "关闭", white = "白噪声", brown = "棕噪声"
+
+    func buffer() -> AVAudioPCMBuffer? {
+        guard self != .off,
+              let format = AVAudioFormat(standardFormatWithSampleRate: 24000, channels: 1),
+              let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 192000),
+              let samples = pcm.floatChannelData?[0] else { return nil }
+        pcm.frameLength = pcm.frameCapacity
+        var seed: UInt32 = 0xD1357B
+        var low: Float = 0
+        let count = Int(pcm.frameLength)
+        // Warm the filter with the tail's samples for a continuous loop.
+        for i in 0..<count {
+            seed = seed &* 1664525 &+ 1013904223
+            samples[i] = Float(seed >> 8) / 8388608 - 1
+        }
+        if self == .brown {
+            for i in -1024..<count {
+                low = 0.98 * low + 0.12 * samples[(count + i) % count]
+                if i >= 0 { samples[i] = min(1, max(-1, low)) }
+            }
+        }
+        return pcm
+    }
+}
+
+private final class FocusAudio {
+    private let engine = AVAudioEngine()
+    private let node = AVAudioPlayerNode()
+
+    init?(_ sound: FocusSound) {
+        guard let buffer = sound.buffer() else { return nil }
+        engine.attach(node)
+        engine.connect(node, to: engine.mainMixerNode, format: buffer.format)
+        node.volume = 0.065
+        node.scheduleBuffer(buffer, at: nil, options: .loops)
+    }
+
+    func play() throws {
+        if !engine.isRunning { try engine.start() }
+        if !node.isPlaying { node.play() }
+    }
+
+    func pause() {
+        node.pause()
+        engine.pause()
+    }
+
+    deinit {
+        node.stop()
+        engine.stop()
+    }
+}
+
 final class TBTimer: ObservableObject {
     let history = FocusHistory()
     let windowActivity = WindowActivity()
@@ -192,10 +250,41 @@ final class TBTimer: ObservableObject {
     private var anchor: ClockSample?
     private(set) var pausedForClock = false
     private static let clockTolerance: TimeInterval = 2
-    @Published private(set) var storageError: String?
+    @Published private(set) var storageError: String? {
+        didSet { if storageError != nil { syncSound() } }
+    }
     @Published var quietFocus = false
+    @Published private(set) var sound: FocusSound = .off
+    @Published private(set) var soundFailed = false
+    private var audio: FocusAudio?
+
+    func selectSound(_ choice: FocusSound) {
+        guard choice == .off || (state.phase == .work && storageError == nil) else { return }
+        audio = nil
+        sound = choice
+        soundFailed = false
+        if choice != .off {
+            audio = FocusAudio(choice)
+            syncSound()
+        }
+    }
+
+    private func syncSound() {
+        guard state.phase == .work, storageError == nil else {
+            if sound != .off || soundFailed { selectSound(.off) }
+            return
+        }
+        guard sound != .off else { return }
+        if state.paused { audio?.pause(); return }
+        if let audio {
+            do { try audio.play(); return } catch { /* Keep the timer running silently. */ }
+        }
+        selectSound(.off)
+        soundFailed = true
+    }
     private var completionAnchor: ClockSample?
     private var repeatMinutes: Int?
+    private var breakOrigin: FocusRecord?
     var showingCompletion: Bool { state.phase == .workFinished && state.roundRecordID != nil }
     var canPickTask: Bool {
         state.phase == .idle || (state.phase == .work && state.activeAssistantFocusID == nil)
@@ -226,6 +315,8 @@ final class TBTimer: ObservableObject {
     }
     func takeBreak() {
         guard state.phase == .idle, storageError == nil else { return }
+        // An independent break belongs to the idle draft, never to a previous set.
+        repeatMinutes = nil
         resumeAfterBreak = false
         let seconds = Double(shortRestIntervalLength) * 60
         change { $0.takeBreak(seconds: seconds, at: $1) }
@@ -718,6 +809,14 @@ final class TBTimer: ObservableObject {
         updateStatus()
     }
 
+    func returnFromBreak() {
+        guard state.phase == .rest, storageError == nil else { return }
+        if independentBreak { skipRest(); return }
+        resumeAfterBreak = false
+        let origin = breakOrigin
+        change { $0.returnFromBreak(to: origin, at: $1) }
+    }
+
     func endBreakNow(startNext: Bool) {
         guard state.phase == .rest, storageError == nil else { return }
         guard startNext else { skipRest(); return }
@@ -736,6 +835,7 @@ final class TBTimer: ObservableObject {
         // hasUnsavedChanges still guards quitting until the record lands on disk.
         guard storageError == nil else { return }
         guard state.phase == .workFinished else { return }
+        breakOrigin = state.roundRecord
         repeatMinutes = showingCompletion ? Int(state.planned / 60) : nil
         let kind: FocusRestKind = isLongRestNext ? .long : .short
         let seconds = Double(max(1, restMinutes) * 60)
@@ -1197,6 +1297,10 @@ final class TBTimer: ObservableObject {
             loaded.recover()
             pausedForClock = false
             completionAnchor = nil
+            breakOrigin = nil
+            repeatMinutes = nil
+            independentBreak = false
+            resumeAfterBreak = false
             state = loaded
             // Same rule as init: a recovered selection owns the event field, so a name
             // left from the failed-load period cannot be recorded for that task.
@@ -1234,17 +1338,19 @@ final class TBTimer: ObservableObject {
     }
 
     private func syncTicker() {
+        syncSound()
         if !state.isTiming || state.paused || storageError != nil { quietFocus = false }
         if showingCompletion {
             // A minus action can return to an earlier completion. Never use
             // a post-pause or post-restart anchor to bridge the gap.
-            if let anchor, let end = state.roundRecord?.endedAt, anchor.wall <= end {
+            if breakOrigin == nil, let anchor, let end = state.roundRecord?.endedAt, anchor.wall <= end {
                 completionAnchor = anchor
             }
             anchor = nil
         } else if state.phase != .work || state.paused || state.roundRecordID == nil {
             completionAnchor = nil
         }
+        if state.phase != .rest { breakOrigin = nil }
         let shouldRun = !storageConflict && ((state.isTiming && !state.paused) || showingCompletion)
         if shouldRun {
             guard ticker == nil else { return }

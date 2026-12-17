@@ -2963,3 +2963,31 @@ do {
     check(repeating.todos.last?.plan.start == day(2024,2,29,10,5) && repeating.todos.last?.plan.due == day(2024,2,29,12,15), "repeat retains local clock components")
 }
 print("PASS: \(checks) total domain checks including calendar precision")
+
+do {
+    var session = FocusState()
+    session.startWork(name: "QA", seconds: 120, at: base)
+    check(!session.offersEarlyFinish(at: base.addingTimeInterval(36)), "short stop prompt has two choices")
+    session.pause(at: base.addingTimeInterval(36))
+    check(!session.offersEarlyFinish(at: base.addingTimeInterval(136)), "pause cannot unlock early finish")
+    session.resume(at: base.addingTimeInterval(136))
+    check(!session.offersEarlyFinish(at: base.addingTimeInterval(159.99)) &&
+          session.offersEarlyFinish(at: base.addingTimeInterval(160)), "one active minute unlocks the stop option")
+    session.tick(at: base.addingTimeInterval(220))
+    let saved = session.roundRecord!
+    session.startRest(seconds: 300, at: base.addingTimeInterval(220))
+    var stale = session
+    try stale.deleteRecord(id: saved.id)
+    stale.returnFromBreak(to: saved, at: base.addingTimeInterval(240))
+    check(stale.phase == .restFinished && stale.roundRecord == nil, "deleted completion is not revived")
+    session.pause(at: base.addingTimeInterval(230))
+    session.returnFromBreak(to: saved, at: base.addingTimeInterval(270))
+    check(session.phase == .workFinished && session.roundRecord == saved && !session.paused &&
+          session.deadline == nil && session.restKind == nil && session.rounds == 1, "restore completed round after break")
+    let restored = try JSONDecoder().decode(FocusState.self, from: JSONEncoder().encode(session))
+    check(restored.roundRecord == saved, "returned round is valid after reload")
+    session.extendRound(at: base.addingTimeInterval(280), continuous: false)
+    check(session.timeLeft(at: base.addingTimeInterval(280)) == 180 && session.records == [saved],
+          "return excludes break time and does not duplicate records")
+}
+print("PASS: \(checks) total domain checks including stop options and break return")

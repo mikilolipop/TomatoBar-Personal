@@ -1941,6 +1941,43 @@ do {
     check(actions.state.records.count == 2 && actions.state.records.first?.seconds == 69,
           "early finish during continuation merges the new seconds exactly once")
 
+    check(FocusSound.off.buffer() == nil, "sound defaults to silence without an audio buffer")
+    for type in [FocusSound.white, .brown] {
+        let buffer = type.buffer()!
+        let data = UnsafeBufferPointer(start: buffer.floatChannelData![0], count: Int(buffer.frameLength))
+        check(data.allSatisfy { $0.isFinite && abs($0) <= 1 } && data.contains { $0 != 0 },
+              "ambient loop has bounded nonzero samples")
+    }
+    let returning = makeTimer()
+    returning.selectSound(.white)
+    check(returning.sound == .off, "cannot start audio in idle")
+    returning.startWork(roundMinutes: 1)
+    advance(60)
+    returning.systemClockDidChange()
+    let savedBeforeBreak = returning.state.records
+    returning.startRest()
+    returning.resumeAfterBreak = true
+    advance(25)
+    returning.returnFromBreak()
+    returning.returnFromBreak()
+    check(returning.showingCompletion && !returning.resumeAfterBreak && returning.displayClock == "已完成",
+          "back cancels automatic start and severs the overtime anchor")
+    returning.extendRound()
+    check(returning.displayClock == "04:00" && returning.state.records == savedBeforeBreak,
+          "break never counts toward a restored countdown")
+    returning.discardFromDial()
+    returning.draftMinutes = 215
+    returning.takeBreak()
+    returning.returnFromBreak()
+    check(returning.state.phase == .idle && returning.draftMinutes == 215 && returning.state.records == savedBeforeBreak,
+          "independent break returns to the unchanged draft")
+
+    returning.takeBreak()
+    returning.endBreakNow(startNext: true)
+    check(returning.state.phase == .work && returning.state.planned == 215 * 60,
+          "independent play consumes today's draft, never the last completed round length")
+    returning.discardFromDial()
+
     let quiet = makeTimer()
     var interrupts = 0
     quiet.onAttention = { interrupts += 1 }

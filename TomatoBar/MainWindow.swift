@@ -78,9 +78,11 @@ struct MainWindowView: View {
     var body: some View {
         ZStack {
             workspace.disabled(expandedTimer || pickingTask).accessibilityHidden(expandedTimer || pickingTask)
+                .scaleEffect(expandedTimer && motion != nil ? 0.975 : 1)
             if expandedTimer {
                 ExpandedTimer(timer: timer, pick: { pickingTask = true }, close: { expandedTimer = false })
-                    .disabled(pickingTask).accessibilityHidden(pickingTask).transition(.move(edge: .bottom)).zIndex(1)
+                    .disabled(pickingTask).accessibilityHidden(pickingTask)
+                    .transition(.scale(scale: 0.9, anchor: UnitPoint(x: 0.38, y: 0.9)).combined(with: .opacity)).zIndex(1)
             }
             if pickingTask {
                 Color.black.opacity(0.24).onTapGesture { pickingTask = false }.zIndex(2)
@@ -89,7 +91,7 @@ struct MainWindowView: View {
                     editTask(nil)
                 }).clipShape(RoundedRectangle(cornerRadius: 16))
                     .shadow(color: .black.opacity(0.2), radius: 24, y: 10)
-                    .transition(.move(edge: .bottom).combined(with: .opacity)).zIndex(3)
+                    .transition(.scale(scale: 0.96).combined(with: .opacity)).zIndex(3)
             }
         }.clipped().animation(motion, value: expandedTimer).animation(motion, value: pickingTask)
             .background(Garden.paper).foregroundColor(Garden.ink).accentColor(Garden.redFill)
@@ -345,7 +347,7 @@ struct MainWindowView: View {
 
     private var activityPane: some View {
         ScrollView {
-          VStack(spacing: 17) {
+          VStack(spacing: 13) {
             HStack {
                 if page == .stats { tools }
                 Spacer()
@@ -382,7 +384,7 @@ struct MainWindowView: View {
             ActivityPlot(summary: summary, period: period) { target in
                 date = target
                 period = period == .year ? .month : .day
-            }.frame(height: 190)
+            }.frame(height: 168)
             if !historyTab && summary.totals.reportedSeconds > 0 {
                 FocusBreakdown(summary: summary, styles: timer.state.categoryStyles)
             }
@@ -1506,9 +1508,16 @@ private struct FocusBreakdown: View {
                 Text(focusDuration(TimeInterval(summary.totals.reportedSeconds))).font(.title3.bold())
                     .lineLimit(1).minimumScaleFactor(0.6).frame(width: 138)
             }
-        }.frame(height: 198).padding(.vertical, 8)
+        }.frame(height: 184).padding(.vertical, 4)
             .accessibilityElement(children: .combine)
-            .accessibilityValue(summary.categories.map { $0.name + " " + focusDuration(TimeInterval($0.reportedSeconds)) }.joined(separator: "，"))
+        ForEach(summary.categories) { category in
+            HStack(spacing: 7) {
+                Circle().fill(Garden.color(category.name, styles: styles)).frame(width: 8, height: 8)
+                Text(category.name).lineLimit(1)
+                Spacer()
+                Text(focusDuration(TimeInterval(category.reportedSeconds))).monospacedDigit().foregroundColor(Garden.muted)
+            }.font(.callout).padding(.horizontal, 8).accessibilityElement(children: .combine)
+        }
     }
 }
 

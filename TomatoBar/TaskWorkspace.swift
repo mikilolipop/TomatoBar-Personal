@@ -217,6 +217,38 @@ struct TaskEditor: View {
     }
 }
 
+private struct TaskTrack: View {
+    let seconds: TimeInterval
+    let goal: Int?
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @AppStorage("gentleAnimations") private var animate = true
+
+    var body: some View {
+        GeometryReader { geo in
+            let width = geo.size.width
+            ZStack(alignment: .leading) {
+                if let goal, goal > 0 {
+                    Capsule().fill(Garden.line)
+                    Capsule().fill(LinearGradient(colors: [Garden.redFill.opacity(0.48), Garden.redFill],
+                                                  startPoint: .leading, endPoint: .trailing))
+                        .frame(width: width * min(1, seconds / (Double(goal) * 60)))
+                } else {
+                    // An open-ended task has activity, but no percentage complete.
+                    Path { path in
+                        path.move(to: CGPoint(x: 1, y: 2))
+                        path.addLine(to: CGPoint(x: width, y: 2))
+                    }.stroke(Garden.muted.opacity(0.28), style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: [0.1, 5]))
+                    if seconds > 0 {
+                        Capsule().fill(LinearGradient(colors: [Garden.redFill.opacity(0.12), Garden.redFill],
+                                                      startPoint: .leading, endPoint: .trailing))
+                            .frame(width: min(width, 24))
+                    }
+                }
+            }.animation(reduced || !animate ? nil : .easeOut(duration: 0.28), value: seconds)
+        }.frame(height: 4).accessibilityHidden(true)
+    }
+}
+
 struct PlanRow: View {
     let todo: FocusTodo
     let seconds: TimeInterval
@@ -258,8 +290,12 @@ struct PlanRow: View {
                     HStack(spacing: 5) {
                         if todo.plan.pinned { Image(systemName: "pin.fill").font(.caption).foregroundColor(Garden.red) }
                         if todo.plan.priority != .none {
-                            Text(String(repeating: "!", count: todo.plan.priority.rawValue))
-                                .font(.headline).foregroundColor(Garden.red).accessibilityLabel(todo.plan.priority.label + "优先级")
+                            HStack(spacing: -3) {
+                                ForEach(0..<todo.plan.priority.rawValue, id: \.self) { _ in
+                                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .bold))
+                                }
+                            }.foregroundColor(Garden.red).accessibilityElement(children: .ignore)
+                                .accessibilityLabel(todo.plan.priority.label + "优先级")
                         }
                         Text(todo.title).font(.system(size: 16, weight: .semibold)).strikethrough(todo.isCompleted).lineLimit(1)
                         if !todo.plan.note.isEmpty { Image(systemName: "note.text").font(.caption).help(todo.plan.note) }
@@ -269,14 +305,7 @@ struct PlanRow: View {
                             .font(.caption.monospacedDigit()).foregroundColor(Garden.red).fixedSize()
                     }
                     if !detail.isEmpty && !todo.isCompleted { Text(detail).font(.caption).foregroundColor(Garden.muted).lineLimit(1) }
-                    if let goal = todo.plan.goalMinutes, goal > 0, !todo.isCompleted {
-                        GeometryReader { geo in
-                            let ratio = min(1, seconds / (Double(goal) * 60))
-                            Rectangle().fill(Garden.line).overlay(alignment: .leading) {
-                                Rectangle().fill(Garden.redFill).frame(width: geo.size.width * ratio)
-                            }
-                        }.frame(height: 4)
-                    }
+                    if !todo.isCompleted { TaskTrack(seconds: seconds, goal: todo.plan.goalMinutes) }
                 }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }.help("打开任务详情")
             Menu {
@@ -291,7 +320,7 @@ struct PlanRow: View {
             } label: { Image(systemName: "ellipsis").frame(width: 20, height: 20) }
                 .menuStyle(.borderlessButton).menuIndicator(.hidden).frame(width: 22)
                 .accessibilityLabel("任务操作").opacity(hovered ? 1 : 0.35)
-        }.buttonStyle(.plain).padding(12)
+        }.buttonStyle(.plain).padding(.horizontal, 10).padding(.vertical, 9)
             .background(selected ? Garden.red.opacity(0.08) : hovered ? Garden.rowHover : .clear)
             .cornerRadius(Garden.cornerSmall).onHover { hovered = $0 }
             .contextMenu {
@@ -324,21 +353,27 @@ struct PixelActivity: View {
                 Divider().frame(height: 28)
                 number(activity.streak(through: today), "连续天数")
             }
-            HStack(alignment: .bottom, spacing: 3) {
+            HStack(alignment: .bottom, spacing: 2) {
+                VStack(spacing: 2) {
+                    ForEach(0..<7, id: \.self) { row in
+                        Text(["", "二", "", "四", "", "六", "日"][row])
+                            .font(.system(size: 9)).foregroundColor(Garden.muted).frame(width: 12, height: 10)
+                    }
+                }.accessibilityHidden(true)
                 ForEach(0..<weeks, id: \.self) { week in
-                    VStack(spacing: 3) {
+                    VStack(spacing: 2) {
                         let start = day(week, 0)
                         let show = calendar.component(.day, from: start) <= 7 && week < weeks - 1
                         Text(show ? "\(calendar.component(.month, from: start))月" : " ")
                             .font(.system(size: 10)).foregroundColor(Garden.muted).fixedSize()
                             .frame(width: 10, alignment: .leading)
                         ForEach(0..<7, id: \.self) { weekday in
-                            square(day(week, weekday))
+                            square(day(week, weekday)).frame(width: 10, height: 10)
                         }
                     }
                 }
             }
-            .padding(.horizontal, 6)
+            .padding(.horizontal, 3)
         }
     }
     private func number(_ value: Int, _ label: String) -> some View {
@@ -360,9 +395,8 @@ struct PixelActivity: View {
         let color = seconds > 0 ? Garden.redFill.opacity(min(1, 0.27 + seconds / 14400)) : Garden.heatmapEmpty
         let title = day.formatted(.dateTime.year().month().day()) + " · " + focusDuration(seconds.rounded())
         return Button { pick(day) } label: {
-            Rectangle().fill(day > today ? Color.clear : color)
-                .aspectRatio(1, contentMode: .fit)
-                .overlay(Rectangle().stroke(calendar.isDate(day, inSameDayAs: date) ? Garden.ink : .clear, lineWidth: 1))
+            RoundedRectangle(cornerRadius: 2).fill(day > today ? Color.clear : color)
+                .overlay(RoundedRectangle(cornerRadius: 2).strokeBorder(calendar.isDate(day, inSameDayAs: date) ? Garden.ink : .clear, lineWidth: 1))
         }.buttonStyle(.plain).disabled(day > today).help(title).accessibilityLabel(title)
     }
 }
@@ -395,6 +429,35 @@ private struct DialTomy: View {
     }
 }
 
+// One small timeline for the decorative layer. No timer state or sound is
+// driven by these frames, and the two windows use the same animation clock.
+private struct DialAccents: View {
+    let resting: Bool
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 20)) { context in
+            let time = context.date.timeIntervalSinceReferenceDate
+            let cycle = resting ? 3.6 : 2.8
+            let phase = time.truncatingRemainder(dividingBy: cycle) / cycle
+            GeometryReader { box in
+                let side = box.size.width
+                if !resting {
+                    Circle().stroke(lineWidth: 1).scaleEffect(0.42 + phase * 0.58)
+                        .opacity(0.6 * (1 - phase))
+                }
+                ForEach(0..<3, id: \.self) { i in
+                    let step = (phase + Double(i) / 3).truncatingRemainder(dividingBy: 1)
+                    let sign = i == 1 ? 1.0 : -1.0
+                    Image(systemName: resting ? "circle" : (i == 2 ? "sparkle" : "music.note"))
+                        .font(.system(size: side * (resting ? 0.032 : 0.06), weight: .medium))
+                        .opacity(sin(.pi * step) * 0.84)
+                        .position(x: side * (0.5 + sign * (0.17 + 0.07 * sin(step * .pi))),
+                                  y: side * (0.44 - 0.31 * step))
+                }
+            }
+        }.padding(14).allowsHitTesting(false).accessibilityHidden(true)
+    }
+}
+
 struct PixelDial: View {
     @ObservedObject var timer: TBTimer
     let size: CGFloat
@@ -418,7 +481,8 @@ struct PixelDial: View {
             let dy = gesture.location.y - size / 2
             guard hypot(dx, dy) > size * 0.25 else { return }
             dragging = true
-            timer.draftMinutes = RoundDial.minutes(turn: atan2(dx, -dy) / (2 * .pi), near: timer.draftMinutes)
+            let minutes = RoundDial.minutes(turn: atan2(dx, -dy) / (2 * .pi), near: timer.draftMinutes)
+            if minutes != timer.draftMinutes { timer.draftMinutes = minutes }
         }.onEnded { _ in dragging = false }
     }
 
@@ -430,20 +494,17 @@ struct PixelDial: View {
                 Circle().stroke(style: StrokeStyle(lineWidth: 1.3, lineCap: .round, dash: [1, 5])).padding(14)
             } else if timer.state.needsAttention {
                 Circle().stroke(lineWidth: 1.2).padding(14)
-                if !reduced && animate {
-                    TimelineView(.animation(minimumInterval: 1.0 / 24)) { context in
-                        let amount = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 2.4) / 2.4
-                        Circle().stroke(lineWidth: 1).padding(14).scaleEffect(0.4 + amount * 0.6)
-                            .opacity(0.65 * (1 - amount))
-                    }
-                }
             } else {
                 Circle().stroke(Color.white.opacity(idle ? 0.19 : 0.045), lineWidth: 1).padding(14)
                 Circle().trim(from: 0, to: min(1, progress)).stroke(style: StrokeStyle(lineWidth: idle ? 2 : 1.4, lineCap: .round))
                     .rotationEffect(.degrees(-90)).padding(14)
-                if progress > 1 {
-                    Circle().trim(from: 0, to: progress.truncatingRemainder(dividingBy: 1))
-                        .stroke(Color.white.opacity(0.75), lineWidth: 4).rotationEffect(.degrees(-90)).padding(14)
+                if idle && progress > 1 {
+                    // Leave the thumb on the same radius even on the fourth turn.
+                    ForEach(1..<4, id: \.self) { lap in
+                        Circle().trim(from: 0, to: max(0, min(1, progress - CGFloat(lap))))
+                            .stroke(.white.opacity(0.78), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                            .rotationEffect(.degrees(-90)).padding(14 - CGFloat(lap) * 3.5)
+                    }
                 }
                 if !idle {
                     Circle().stroke(lineWidth: 1.4).frame(width: 6, height: 6)
@@ -460,6 +521,10 @@ struct PixelDial: View {
                     }
                 }
             }
+            if animate && !reduced && !timer.state.paused &&
+                (timer.state.phase == .rest || timer.state.phase == .workFinished) {
+                DialAccents(resting: timer.state.phase == .rest)
+            }
             if idle && mode != .countUp {
                 Circle().fill(Color.white).frame(width: 18, height: 18)
                     .overlay(Circle().strokeBorder(Color.black.opacity(0.12), lineWidth: 1))
@@ -467,6 +532,7 @@ struct PixelDial: View {
                     .scaleEffect(dragging ? 1.2 : 1)
                     .animation(reduced || !animate ? nil : .spring(response: 0.24, dampingFraction: 0.72), value: dragging)
                     .offset(x: radius * sin(angle), y: -radius * cos(angle))
+                    .shadow(color: .white.opacity(dragging ? 0.65 : 0.25), radius: dragging ? 8 : 4)
                 Color.clear.contentShape(Circle()).gesture(ringGesture)
                     .accessibilityElement().accessibilityLabel("转动时间盘")
                     .accessibilityValue(FocusRuler.label(timer.draftMinutes))
@@ -522,6 +588,7 @@ struct FocusStage<Trailing: View>: View {
     let compact: Bool
     let pick: () -> Void
     @Binding var confirming: Bool
+    @State private var offersEarlyFinish = false
     @ViewBuilder let trailing: () -> Trailing
     @AppStorage("focus24HourClock") private var use24 = true
     @AppStorage("gentleAnimations") private var animate = true
@@ -572,10 +639,18 @@ struct FocusStage<Trailing: View>: View {
 
     private var header: some View {
         HStack {
-            Button { timer.takeBreak() } label: {
-                Image(systemName: "cup.and.saucer").font(.title3).frame(width: 32,height: 32)
-            }.disabled(!idle || timer.storageError != nil).opacity(idle ? 1 : 0)
-                .help("现在休息").accessibilityLabel("现在休息")
+            if work || rest {
+                let label = timer.state.paused ? "继续" : "暂停"
+                Button { timer.togglePause() } label: {
+                    Image(systemName: timer.state.paused ? "play.circle.fill" : "pause.circle")
+                        .font(.title2).frame(width: 32, height: 32).contentShape(Rectangle())
+                }.help(label).accessibilityLabel(label)
+            } else {
+                Button { timer.takeBreak() } label: {
+                    Image(systemName: "cup.and.saucer").font(.title3).frame(width: 32,height: 32)
+                }.disabled(!idle).opacity(idle ? 1 : 0)
+                    .help("现在休息").accessibilityLabel("现在休息")
+            }
             Spacer(minLength: 4)
             if timer.canPickTask {
                 if let id = work ? timer.state.activeTodoID : timer.state.currentTodoID,
@@ -607,20 +682,50 @@ struct FocusStage<Trailing: View>: View {
         }.accessibilityLabel(name).help(name)
     }
 
+    private var soundMenu: some View {
+        let label = timer.soundFailed ? "无法播放，请重试" : timer.sound.rawValue
+        return Menu {
+            Picker("背景音", selection: Binding(get: { timer.sound }, set: timer.selectSound)) {
+                ForEach(FocusSound.allCases, id: \.self) { sound in
+                    Text(sound.rawValue).tag(sound)
+                }
+            }.pickerStyle(.inline)
+        } label: {
+            Image(systemName: "headphones")
+        }.menuStyle(.borderlessButton).menuIndicator(.hidden).frame(width: 40, height: 40)
+            .overlay {
+                // AppKit extracts the native menu image and drops any decoration
+                // inside the label. Draw the audio state on the control instead.
+                ZStack {
+                    paint
+                    Image(systemName: timer.soundFailed ? "exclamationmark.triangle" : "headphones")
+                        .font(.system(size: 23)).foregroundColor(ink)
+                    if timer.sound == .off && !timer.soundFailed {
+                        Capsule().fill(ink).frame(width: 30, height: 2).rotationEffect(.degrees(45))
+                    }
+                }.allowsHitTesting(false).accessibilityHidden(true)
+            }
+            .disabled(timer.storageError != nil)
+            .accessibilityLabel("背景音").accessibilityValue(label).help("背景音 · " + label)
+    }
+
     private var controls: some View {
         HStack(spacing: 30) {
             if work {
                 action("checkmark", "结束并记录") { timer.endWork() }.disabled(timer.storageError != nil)
-                action("stop.fill", "停止专注", primary: true) { confirming = true }
-                action(timer.state.paused ? "play.fill" : "pause.fill", timer.state.paused ? "继续" : "暂停") { timer.togglePause() }
+                action("stop.fill", "停止专注", primary: true) {
+                    // Freeze the layout so the cancel target never moves under the pointer.
+                    offersEarlyFinish = timer.state.offersEarlyFinish(at: timer.now)
+                    confirming = true
+                }
+                soundMenu
             } else if finished {
                 action("arrow.uturn.backward", "跳过休息") { timer.skipRest() }
                 action("cup.and.saucer.fill", "开始休息", primary: true) { timer.startRest() }
                 action("rectangle.portrait.and.arrow.right", "结束本组") { timer.stop() }
             } else if rest {
-                action(timer.state.paused ? "play.fill" : "pause.fill", timer.state.paused ? "继续休息" : "暂停休息") { timer.togglePause() }
-                action(timer.independentBreak ? "arrow.uturn.backward" : "play.fill",
-                       timer.independentBreak ? "返回" : "开始下一轮", primary: true) { timer.endBreakNow(startNext: !timer.independentBreak) }
+                action("arrow.uturn.backward", "返回") { timer.returnFromBreak() }
+                action("play.fill", "开始下一轮", primary: true) { timer.endBreakNow(startNext: true) }
                 action("rectangle.portrait.and.arrow.right", "结束本组") { timer.stop() }
             } else {
                 if !idle { Color.clear.frame(width: 40, height: 40) }
@@ -655,8 +760,10 @@ struct FocusStage<Trailing: View>: View {
                           weight: .light, design: .rounded))
             .monospacedDigit().lineLimit(1).minimumScaleFactor(0.56)
         if #available(macOS 14, *), motion != nil {
-            clock.contentTransition(.numericText(countsDown: work && !countUp || rest))
-                .animation(.easeOut(duration: 0.16), value: timer.displayClock)
+            let value = idle ? Double(timer.draftMinutes * 60) :
+                (countUp ? floor(timer.state.elapsedWorkSeconds(at: timer.now)) : ceil(timer.state.timeLeft(at: timer.now)))
+            clock.contentTransition(.numericText(value: value))
+                .animation(.easeOut(duration: idle ? 0.11 : 0.18), value: value)
         } else { clock }
     }
 
@@ -690,7 +797,7 @@ struct FocusStage<Trailing: View>: View {
     private var stopPrompt: some View {
         ZStack {
             Color.black.opacity(0.48).onTapGesture { confirming = false }
-            VStack(spacing: 13) {
+            VStack(spacing: 9) {
                 Text("停止专注？").font(.headline)
                 Divider()
                 Button(timer.state.roundRecordID == nil ? "放弃当前进度" : "仅放弃续时部分") {
@@ -698,28 +805,30 @@ struct FocusStage<Trailing: View>: View {
                     timer.discardFromDial()
                 }.foregroundColor(Garden.red)
                 Divider()
-                Button("提前完成") {
-                    confirming = false
-                    timer.endWork()
-                }.disabled(timer.storageError != nil)
-                Divider()
+                if offersEarlyFinish {
+                    Button("提前完成") {
+                        confirming = false
+                        timer.endWork()
+                    }.disabled(timer.storageError != nil)
+                    Divider()
+                }
                 Button("取消") { confirming = false }.keyboardShortcut(.cancelAction)
-            }.frame(width: 215).padding(18)
+            }.frame(width: compact ? 240 : 255).padding(.vertical, 14).padding(.horizontal, 16)
                 .foregroundColor(Garden.ink).background(Garden.paper, in: RoundedRectangle(cornerRadius: 16))
         }.buttonStyle(.plain)
     }
 
     var body: some View {
         VStack(spacing: compact ? 12 : 18) {
-            header.opacity(quiet ? 0 : 1).disabled(quiet || timer.storageError != nil).accessibilityHidden(quiet)
+            header.offset(y: quiet ? -10 : 0).opacity(quiet ? 0 : 1).disabled(quiet || timer.storageError != nil).accessibilityHidden(quiet)
             if !compact { Spacer(minLength: 0) }
             PixelDial(timer: timer, size: compact ? 212 : 272) {
                 guard timer.state.isTiming && !timer.state.paused && timer.storageError == nil else { return }
                 timer.quietFocus.toggle()
             }.help(idle ? "拖动表盘调整时长" : "点番茄切换极简模式")
-            details
+            details.offset(y: quiet ? -8 : 0)
             if !compact { Spacer(minLength: 0) }
-            controls.frame(height: 54).opacity(quiet ? 0 : 1).disabled(quiet).accessibilityHidden(quiet)
+            controls.frame(height: 54).offset(y: quiet ? 12 : 0).opacity(quiet ? 0 : 1).disabled(quiet).accessibilityHidden(quiet)
             if let error = timer.storageError {
                 Text(error).font(.caption).multilineTextAlignment(.center)
                 Button(timer.storageRetryTitle) { timer.retryStorage() }.buttonStyle(.bordered)
@@ -821,7 +930,7 @@ struct CardTaskPicker: View {
         let matches = tasks.filter { task in
             search.isEmpty || timer.state.displayName(for: task).localizedCaseInsensitiveContains(search)
         }
-        VStack(spacing: 12) {
+        VStack(spacing: 9) {
             HStack {
                 Button("清除") {
                     timer.pickForRound(nil)
@@ -832,6 +941,8 @@ struct CardTaskPicker: View {
                 Spacer()
                 Button("完成", action: dismiss).keyboardShortcut(.defaultAction)
             }
+            .buttonStyle(.plain).foregroundColor(Garden.red)
+            Divider()
             if tasks.count > 6 {
                 TextField("搜索任务", text: $search).textFieldStyle(.roundedBorder)
             }
@@ -851,21 +962,22 @@ struct CardTaskPicker: View {
                                 HStack {
                                     if todo.plan.pinned { Image(systemName: "pin.fill").font(.caption) }
                                     Text(timer.state.displayName(for: todo)).lineLimit(1)
+                                    if !todo.plan.note.isEmpty { Image(systemName: "note.text").font(.caption).help(todo.plan.note) }
                                     Spacer()
                                     let seconds = timer.history.activity.byTask[todo.id, default: 0]
                                     Text((seconds < 1 ? "0分钟" : focusDuration(seconds.rounded())) + " / " + (todo.plan.goalMinutes.map { FocusRuler.label($0) } ?? "∞"))
-                                        .font(.caption).foregroundColor(Garden.muted)
+                                        .font(.caption.monospacedDigit()).foregroundColor(Garden.muted).fixedSize()
                                     if selected { Image(systemName: "checkmark") }
-                                }.padding(.horizontal, 8).frame(height: 32)
+                                }.padding(.horizontal, 6).frame(height: 35)
                                     .foregroundColor(selected ? Garden.red : Garden.ink)
                                     .background(selected ? Garden.redFill.opacity(0.10) : Color.clear)
                                     .cornerRadius(7).contentShape(Rectangle())
                             }.buttonStyle(.plain).accessibilityValue(selected ? "已选中" : "")
+                            Divider()
                         }
                     }
-                }.frame(height: CGFloat(min(6, matches.count)) * 32)
+                }.frame(height: CGFloat(min(5, matches.count)) * 36)
             } else if !search.isEmpty { Text("没有匹配的任务").foregroundColor(Garden.muted) }
-            Spacer(minLength: 0)
             if timer.state.phase == .work {
                 Text("选择后将本轮归入该任务").font(.caption).foregroundColor(Garden.muted)
             } else if free {
@@ -878,7 +990,8 @@ struct CardTaskPicker: View {
                 Button("自由专注…") { timer.selectCurrentTodo(nil); free = true }.buttonStyle(.plain)
                     .font(.caption).foregroundColor(Garden.muted)
             }
-        }.padding(compact ? 12 : 18).frame(width: compact ? 314 : 370, height: 340).background(Garden.paper).foregroundColor(Garden.ink)
+        }.padding(compact ? 13 : 16).frame(width: compact ? 310 : 352)
+            .fixedSize(horizontal: false, vertical: true).background(Garden.paper).foregroundColor(Garden.ink)
             .onExitCommand(perform: dismiss)
             .disabled(!timer.canPickTask || timer.storageError != nil)
             .onChange(of: timer.state.phase) { _ in dismiss() }
@@ -886,6 +999,9 @@ struct CardTaskPicker: View {
 }
 
 private struct CardTimeScale: View {
+    @State private var dragOffset: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @AppStorage("gentleAnimations") private var animate = true
     @AppStorage("focus24HourClock") private var use24 = true
     @Binding var minutes: Int
 
@@ -907,7 +1023,7 @@ private struct CardTimeScale: View {
                         let tick = minutes + offset
                         guard (0...FocusRuler.maximum).contains(tick) else { continue }
                         let d: CGFloat = tick % 10 == 0 ? 3.5 : tick % 5 == 0 ? 2.7 : 1.9
-                        let rect = CGRect(x: mid + Double(offset) * FocusRuler.spacing - d/2,
+                        let rect = CGRect(x: mid + Double(offset) * FocusRuler.spacing - d/2 + dragOffset,
                                           y: y - d/2, width: d, height: d)
                         context.fill(Path(ellipseIn: rect), with: .color(Garden.muted.opacity(tick % 5 == 0 ? 0.53 : 0.26)))
                     }
@@ -916,6 +1032,8 @@ private struct CardTimeScale: View {
                                      with: .color(Garden.line))
                     }
                 }
+                LinearGradient(colors: [Garden.surface.opacity(0.9), .clear, .clear, Garden.surface.opacity(0.9)],
+                               startPoint: .leading, endPoint: .trailing)
                 Circle().fill(Garden.surface).frame(width: 15, height: 15)
                 Circle().strokeBorder(Garden.redFill, lineWidth: 2).frame(width: 12, height: 12)
                 Circle().fill(Garden.redFill).frame(width: 5, height: 5)
@@ -923,7 +1041,7 @@ private struct CardTimeScale: View {
             Text(FocusRuler.label(minutes))
                 .font(.system(size: 12, weight: .medium)).monospacedDigit().frame(height: 16)
         }.foregroundColor(Garden.red)
-            .overlay(RulerInput(minutes: $minutes))
+            .overlay(RulerInput(minutes: $minutes, dragOffset: $dragOffset, motion: animate && !reduced))
             .help("向左拖动增加时长，向右拖到零切换正计时。右键精确设置。")
             .accessibilityRepresentation {
                 Slider(value: Binding(get: { Double(minutes) }, set: { minutes = Int($0) }),
@@ -936,14 +1054,20 @@ private struct CardTimeScale: View {
 /// Track the gesture in window coordinates. Only this strip receives scroll events.
 private struct RulerInput: NSViewRepresentable {
     @Binding var minutes: Int
+    @Binding var dragOffset: CGFloat
+    let motion: Bool
     func makeNSView(context: Context) -> Surface { Surface() }
     func updateNSView(_ view: Surface, context: Context) {
         view.value = $minutes
+        view.offset = $dragOffset
+        view.motion = motion
         view.enabled = context.environment.isEnabled
     }
 
     final class Surface: NSView {
         var value: Binding<Int> = .constant(0)
+        var offset: Binding<CGFloat> = .constant(0)
+        var motion = false
         var enabled = true
         private var anchor: (x: CGFloat, minutes: Int)?
         private var didDrag = false
@@ -965,12 +1089,16 @@ private struct RulerInput: NSViewRepresentable {
             let dx = event.locationInWindow.x - anchor.x
             guard abs(dx) >= 3 || didDrag else { return }
             didDrag = true
-            update(FocusRuler.minutes(from: anchor.minutes, translation: dx))
+            let minute = FocusRuler.minutes(from: anchor.minutes, translation: dx)
+            update(minute)
+            let residual = dx + CGFloat(minute - anchor.minutes) * FocusRuler.spacing
+            offset.wrappedValue = abs(residual) <= FocusRuler.spacing / 2 ? residual : 0
         }
         override func mouseUp(with event: NSEvent) {
-            guard enabled, anchor != nil else { return }
+            guard anchor != nil else { return }
             mouseDragged(with: event)
             anchor = nil
+            withAnimation(motion ? .easeOut(duration: 0.12) : nil) { offset.wrappedValue = 0 }
         }
         override func scrollWheel(with event: NSEvent) {
             guard enabled else { return }
