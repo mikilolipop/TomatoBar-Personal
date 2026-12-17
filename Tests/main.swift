@@ -1664,47 +1664,58 @@ do {
         BridgeContract.formatISO8601UTC(date)
     }
 
-    // 1. Gentle Overtime (REQ-C1 + Decision 1A)
-    var gentle = FocusState()
     let gt0 = Date(timeIntervalSince1970: 1_900_000_000)
-    gentle.startWork(name: "推导定积分", seconds: 1500, tags: ["数学"], timingMode: .gentle, at: gt0)
-    check(gentle.timingMode == .gentle && !gentle.reachedTarget, "gentle start sets gentle mode for this session")
-    gentle.tick(at: gt0.addingTimeInterval(1500))
-    check(gentle.phase == .work && gentle.reachedTarget && gentle.deadline == nil && gentle.records.isEmpty,
-          "gentle crossing target stays in .work with reachedTarget=true and nil deadline")
-    check(gentle.overtimeSeconds(at: gt0.addingTimeInterval(1800)) == 300, "overtime accumulates after target")
-    gentle.pause(at: gt0.addingTimeInterval(1800)) // 30m focused
-    check(gentle.paused && gentle.reachedTarget && gentle.deadline == nil && gentle.elapsedWorkSeconds(at: gt0.addingTimeInterval(2040)) == 1800,
-          "pause after target freezes elapsed at 1800s and keeps reachedTarget")
-    gentle.resume(at: gt0.addingTimeInterval(2040)) // 4m pause excluded
-    check(!gentle.paused && gentle.deadline == nil && gentle.reachedTarget, "resuming gentle overtime keeps nil deadline")
-    gentle.finishGentleWork(at: gt0.addingTimeInterval(2460)) // +7m => 37m = 2220s total
-    check(gentle.phase == .workFinished && gentle.rounds == 1 && gentle.records.count == 1,
-          "finishGentleWork records 1 completed session and increments rounds")
-    let gRec = gentle.records[0]
-    check(gRec.seconds == 2220 && gRec.plannedSeconds == 1500 && gRec.completed && gRec.source == .liveTimer && gRec.precision == .timedSegments,
-          "gentle overtime excludes 4m pause (2220s actual vs 1500s planned)")
-    gentle.skipRest(at: gt0.addingTimeInterval(2470))
-    gentle.startWork(name: "下一轮默认", seconds: 1500, at: gt0.addingTimeInterval(2480))
-    check(gentle.timingMode == .fixed && !gentle.reachedTarget,
-          "Decision 1A: next startWork resets timingMode back to .fixed by default")
-
-    // stop() in gentle mode: completed=false before target, completed=true after target; recover() in overtime pauses at checkpoint
-    var gStop = FocusState()
-    gStop.startWork(name: "早停测试", seconds: 1500, timingMode: .gentle, at: gt0)
-    gStop.stop(at: gt0.addingTimeInterval(600))
-    check(gStop.records.count == 1 && !gStop.records[0].completed && gStop.records[0].seconds == 600,
-          "gentle stop before target records completed=false")
-    gStop.startWork(name: "超时后停止", seconds: 1500, timingMode: .gentle, at: gt0.addingTimeInterval(3000))
-    gStop.tick(at: gt0.addingTimeInterval(4500))
-    gStop.checkpoint = gt0.addingTimeInterval(4620)
-    var crashedGentle = gStop
-    crashedGentle.recover()
-    check(crashedGentle.paused && crashedGentle.reachedTarget && crashedGentle.elapsedWorkSeconds(at: gt0.addingTimeInterval(9000)) == 1620,
-          "recover() in gentle overtime pauses at checkpoint without counting offline time")
-    gStop.stop(at: gt0.addingTimeInterval(4700))
-    check(gStop.records[0].completed && gStop.records[0].seconds == 1700,
-          "stop() after reachedTarget records completed=true")
+    func at(_ seconds: Double) -> Date { gt0.addingTimeInterval(seconds) }
+    var round = FocusState()
+    round.startWork(name: "测试", seconds: 60, tags: ["示例"], at: gt0)
+    round.tick(at: at(61))
+    let saved = round.records[0]
+    check(round.phase == .workFinished && saved.seconds == 60, "target is booked without waiting time")
+    round.extendRound(at: at(85), continuous: true)
+    check(round.timeLeft(at: at(86)) == 214 && round.planned == 300 && round.records == [saved],
+          "one minute plus 25s -> same five minute target, no duplicate record")
+    var resumed = try JSONDecoder().decode(FocusState.self, from: JSONEncoder().encode(round))
+    resumed.recover()
+    check(resumed.paused && resumed.roundRecord == saved && resumed.elapsedWorkSeconds(at: at(999)) == 85,
+          "recovered continuation is paused at its saved checkpoint")
+    check((try? resumed.deleteRecord(id: saved.id)) == nil &&
+          (try? resumed.editRecord(id: saved.id, name: "new", tags: [])) == nil && resumed.records == [saved],
+          "a continuation protects the completed record from edits and deletion")
+    var broken = try JSONSerialization.jsonObject(with: JSONEncoder().encode(round)) as! [String: Any]
+    broken["roundRecordID"] = UUID().uuidString
+    let brokenData = try JSONSerialization.data(withJSONObject: broken)
+    check((try? JSONDecoder().decode(FocusState.self, from: brokenData)) == nil,
+          "a dangling continuation cannot silently create a second record")
+    var cancelled = round
+    cancelled.cancel(at: at(87))
+    check(cancelled.records == [saved] && cancelled.rounds == 1, "cancel only drops the extension")
+    round.adjustWork(byMinutes: -5, at: at(90))
+    check(round.phase == .workFinished && round.records == [saved] && round.planned == 60,
+          "subtracting the extension restores the original completion")
+    var disconnected = round
+    disconnected.extendRound(at: at(9000), continuous: false)
+    disconnected.tick(at: at(9240))
+    check(disconnected.records.count == 1 && disconnected.records[0].seconds == 300,
+          "no offline credit on continuation after a restart")
+    round.extendRound(at: at(93), continuous: true)
+    round.pause(at: at(100))
+    round.resume(at: at(200))
+    round.tick(at: at(400))
+    check(round.rounds == 1 && round.records.count == 1 && round.records[0].id == saved.id &&
+          round.records[0].seconds == 300 && round.records[0].endedAt == at(400),
+          "same identity, paused time excluded, one round")
+    var legacy = FocusState()
+    legacy.startWork(name: "旧版", seconds: 60, at: gt0)
+    legacy.checkpoint = at(83)
+    var json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(legacy)) as! [String: Any]
+    json["timingMode"] = "gentle"
+    json["reachedTarget"] = true
+    json["deadline"] = nil
+    var recovered = try JSONDecoder().decode(FocusState.self, from: JSONSerialization.data(withJSONObject: json))
+    recovered.recover()
+    check(recovered.phase == .workFinished && recovered.records.first?.seconds == 83, "legacy overtime stops at checkpoint")
+    let restored = try JSONDecoder().decode(FocusState.self, from: JSONEncoder().encode(recovered))
+    check(restored.records == recovered.records && restored.timingMode == .fixed, "legacy conversion is idempotent")
 
     // Fixed default still lands in .workFinished at deadline
     var fixedCheck = FocusState()
@@ -2729,7 +2740,6 @@ do {
           "count-up passes a default countdown duration without finishing")
     s.pause(at: t.addingTimeInterval(600))
     s.resume(at: t.addingTimeInterval(900))
-    s.setActiveTimingMode(.fixed, at: t.addingTimeInterval(901))
     check(s.deadline == nil && s.timingMode == .countUp, "resume cannot introduce a countdown deadline")
     s.checkpoint = t.addingTimeInterval(990)
     var copy = try JSONDecoder().decode(FocusState.self, from: JSONEncoder().encode(s))
@@ -2889,7 +2899,6 @@ do {
         var protected = FocusState()
         protected.startWork(name: "QA", seconds: 600, timingMode: mode,
                             assistantFocusID: mode == .fixed ? UUID() : nil, at: t)
-        if mode == .gentle { protected.tick(at: t.addingTimeInterval(601)) }
         check(!protected.canAdjustWork(byMinutes: 5, at: t.addingTimeInterval(60)),
               "exclude one-shot authorizations, overtime and count-up")
     }

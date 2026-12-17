@@ -122,7 +122,7 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
         // can explicitly open the reminder from the menu bar after signing in.
         if launchContext.shouldShowInitialWindows {
             showMainWindow()
-            if model.state.needsAttention { reminder.show(timer: model) }
+            if model.state.needsAttention && !model.showingCompletion { reminder.show(timer: model) }
         }
     }
     @objc private func willSleep() { model.pauseForLifecycle() }
@@ -146,7 +146,7 @@ class TBStatusItem: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopover
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         showMainWindow()
-        if model.state.needsAttention { reminder.show(timer: model) }
+        if model.state.needsAttention && !model.showingCompletion { reminder.show(timer: model) }
         return true
     }
     /// §6.2: Retained strictly for human shortcut invocation; excluded from Agent bridge contract

@@ -1261,7 +1261,7 @@ final class TomyPetController: NSObject, NSWindowDelegate {
 
     func applyCancelWorkDecision(confirmedCancel: Bool, wasPaused: Bool) {
         if confirmedCancel {
-            timer?.cancel()
+            timer?.discardFromDial()
         } else if !wasPaused, let timer = timer, timer.state.phase == .work, timer.state.paused {
             timer.togglePause()
         }

@@ -343,7 +343,12 @@ struct PixelActivity: View {
     }
     private func number(_ value: Int, _ label: String) -> some View {
         VStack(spacing: 5) {
-            Text("\(value)").font(.system(size: 22, weight: .semibold, design: .rounded))
+            HStack(spacing: 3) {
+                Text("\(value)").font(.system(size: 22, weight: .semibold, design: .rounded))
+                if label == "连续天数" && value > 0 {
+                    Image(systemName: "flame.fill").foregroundColor(Garden.red).accessibilityHidden(true)
+                }
+            }
             Text(label).font(.caption).foregroundColor(Garden.muted)
         }.frame(maxWidth: .infinity)
     }
@@ -395,6 +400,8 @@ struct PixelDial: View {
     let size: CGFloat
     let toggle: () -> Void
     @State private var dragging = false
+    @Environment(\.accessibilityReduceMotion) private var reduced
+    @AppStorage("gentleAnimations") private var animate = true
     private var idle: Bool { timer.state.phase == .idle }
     private var mode: FocusTimingMode { idle ? timer.nextSessionTimingMode : timer.state.timingMode }
     private var progress: CGFloat {
@@ -419,20 +426,38 @@ struct PixelDial: View {
         let radius = size / 2 - 14
         let angle = progress * 2 * .pi
         ZStack {
-            Circle().stroke(Color.white.opacity(0.19), lineWidth: 2).padding(14)
-            Circle().trim(from: 0, to: min(1, progress)).stroke(Color.white.opacity(0.85), lineWidth: 2)
-                .rotationEffect(.degrees(-90)).padding(14)
-            if progress > 1 {
-                Circle().trim(from: 0, to: progress.truncatingRemainder(dividingBy: 1))
-                    .stroke(Color.white.opacity(0.75), lineWidth: 4).rotationEffect(.degrees(-90)).padding(14)
-            }
-            Canvas { context, bounds in
-                context.translateBy(x: bounds.width / 2, y: bounds.height / 2)
-                for tick in 0..<60 {
-                    let major = tick % 5 == 0
-                    let rect = CGRect(x: -1, y: -radius + 6, width: major ? 3 : 1.5, height: major ? 7 : 3)
-                    context.fill(Path(rect), with: .color(.white.opacity(major ? 0.74 : 0.32)))
-                    context.rotate(by: .degrees(6))
+            if timer.state.phase == .rest {
+                Circle().stroke(style: StrokeStyle(lineWidth: 1.3, lineCap: .round, dash: [1, 5])).padding(14)
+            } else if timer.state.needsAttention {
+                Circle().stroke(lineWidth: 1.2).padding(14)
+                if !reduced && animate {
+                    TimelineView(.animation(minimumInterval: 1.0 / 24)) { context in
+                        let amount = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 2.4) / 2.4
+                        Circle().stroke(lineWidth: 1).padding(14).scaleEffect(0.4 + amount * 0.6)
+                            .opacity(0.65 * (1 - amount))
+                    }
+                }
+            } else {
+                Circle().stroke(Color.white.opacity(idle ? 0.19 : 0.045), lineWidth: 1).padding(14)
+                Circle().trim(from: 0, to: min(1, progress)).stroke(style: StrokeStyle(lineWidth: idle ? 2 : 1.4, lineCap: .round))
+                    .rotationEffect(.degrees(-90)).padding(14)
+                if progress > 1 {
+                    Circle().trim(from: 0, to: progress.truncatingRemainder(dividingBy: 1))
+                        .stroke(Color.white.opacity(0.75), lineWidth: 4).rotationEffect(.degrees(-90)).padding(14)
+                }
+                if !idle {
+                    Circle().stroke(lineWidth: 1.4).frame(width: 6, height: 6)
+                        .offset(x: radius * sin(angle), y: -radius * cos(angle))
+                } else {
+                    Canvas { context, bounds in
+                        context.translateBy(x: bounds.width / 2, y: bounds.height / 2)
+                        for tick in 0..<60 {
+                            let major = tick % 5 == 0
+                            let rect = CGRect(x: -1, y: -radius + 6, width: major ? 3 : 1.5, height: major ? 7 : 3)
+                            context.fill(Path(rect), with: .color(.white.opacity(major ? 0.74 : 0.32)))
+                            context.rotate(by: .degrees(6))
+                        }
+                    }
                 }
             }
             if idle && mode != .countUp {
@@ -440,6 +465,7 @@ struct PixelDial: View {
                     .overlay(Circle().strokeBorder(Color.black.opacity(0.12), lineWidth: 1))
                     .shadow(color: .black.opacity(0.22), radius: 4, y: 2)
                     .scaleEffect(dragging ? 1.2 : 1)
+                    .animation(reduced || !animate ? nil : .spring(response: 0.24, dampingFraction: 0.72), value: dragging)
                     .offset(x: radius * sin(angle), y: -radius * cos(angle))
                 Color.clear.contentShape(Circle()).gesture(ringGesture)
                     .accessibilityElement().accessibilityLabel("转动时间盘")
@@ -452,28 +478,25 @@ struct PixelDial: View {
                 DialTomy(phase: timer.state.phase, paused: timer.state.paused)
                     .frame(width: size * 0.36, height: size * 0.36)
                     .opacity(timer.state.paused ? 0.75 : 1)
-                    .onTapGesture { if !idle { toggle() } }
+                    .contentShape(Rectangle())
+                    .onTapGesture { if timer.state.isTiming { toggle() } }
+                    .accessibilityElement(children: .ignore).accessibilityLabel("切换极简模式")
+                    .accessibilityAction { toggle() }.accessibilityHidden(!timer.state.isTiming)
                 if idle {
                     Menu {
                         Button("倒计时") { timer.nextSessionTimingMode = .fixed }
                         Button("正计时") { timer.nextSessionTimingMode = .countUp }
-                        Button("柔性顺延") { timer.nextSessionTimingMode = .gentle }
                         Divider()
                         Button("恢复默认时长") { timer.resetDraftDuration() }
                     } label: {
-                        Text(mode == .countUp ? "正计时" : mode == .gentle ? "柔性顺延" : "倒计时")
+                        Text(mode == .countUp ? "正计时" : "倒计时")
                             .foregroundColor(.white)
                     }.menuStyle(.borderlessButton).fixedSize().padding(.horizontal, 12).padding(.vertical, 5)
                         .background(Color.white.opacity(0.16), in: Capsule())
                         .disabled(timer.storageError != nil)
-                } else if timer.state.phase == .work && mode != .countUp && !timer.state.reachedTarget && timer.state.activeAssistantFocusID == nil && !timer.pausedForClock {
-                    Menu {
-                        Button("倒计时") { timer.setActiveTimingMode(.fixed) }
-                        Button("柔性顺延") { timer.setActiveTimingMode(.gentle) }
-                    } label: {
-                        Text(timer.state.paused ? "已暂停" : mode == .gentle ? "柔性顺延" : "正在专注")
-                    }.menuStyle(.borderlessButton).fixedSize().environment(\.colorScheme, .dark)
-                } else {
+                } else if timer.showingCompletion {
+                    Text(timer.displayClock).font(.headline.monospacedDigit())
+                } else if timer.state.paused || timer.state.phase == .restFinished {
                     Text(timer.phaseLabel).font(.callout).multilineTextAlignment(.center)
                         .frame(maxWidth: size * 0.56)
                 }
@@ -482,134 +505,238 @@ struct PixelDial: View {
     }
 }
 
+private struct BreakToggleStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        Button { configuration.isOn.toggle() } label: {
+            HStack(spacing: 6) {
+                Image(systemName: configuration.isOn ? "checkmark.square.fill" : "square")
+                configuration.label
+            }.padding(.horizontal, 10).frame(minHeight: 26).contentShape(Rectangle())
+        }.buttonStyle(.plain)
+            .accessibilityValue(configuration.isOn ? "已开启" : "已关闭")
+    }
+}
+
 struct FocusStage<Trailing: View>: View {
     @ObservedObject var timer: TBTimer
     let compact: Bool
     let pick: () -> Void
-    let cancel: () -> Void
+    @Binding var confirming: Bool
     @ViewBuilder let trailing: () -> Trailing
-    @State private var quiet = false
     @AppStorage("focus24HourClock") private var use24 = true
+    @AppStorage("gentleAnimations") private var animate = true
     @Environment(\.accessibilityReduceMotion) private var reduced
     private var idle: Bool { timer.state.phase == .idle }
     private var rest: Bool { timer.state.phase == .rest }
-    private var quietMode: Bool {
-        quiet && timer.state.isTiming && !timer.state.paused && !timer.state.reachedTarget && timer.storageError == nil
+    private var work: Bool { timer.state.phase == .work }
+    private var finished: Bool { timer.state.phase == .workFinished }
+    private var quiet: Bool {
+        timer.quietFocus && timer.state.isTiming && !timer.state.paused && timer.storageError == nil
     }
+    private var motion: Animation? { reduced || !animate ? nil : .easeInOut(duration: 0.22) }
     private var countUp: Bool { (idle ? timer.nextSessionTimingMode : timer.state.timingMode) == .countUp }
     private var title: String {
         if rest { return "休息中，放轻松" }
-        let title = idle ? timer.eventName : timer.state.name
-        return title.isEmpty ? "专注" : title
+        if timer.state.phase == .restFinished { return "休息结束" }
+        let name = idle ? timer.eventName : timer.state.name
+        return name.isEmpty || name == "未命名专注" ? "专注" : name
     }
+    private var ink: Color { work ? Color(red: 1, green: 0.55, blue: 0.43) : .white }
     private var paint: Color {
-        rest || timer.state.phase == .restFinished ? Color(red: 0.19, green: 0.38, blue: 0.31)
-            : Color(red: 0.54, green: 0.18, blue: 0.145)
+        switch timer.state.phase {
+        case .work: return Color(red: 0.075, green: 0.051, blue: 0.052)
+        case .rest, .restFinished: return Color(red: 0.16, green: 0.39, blue: 0.30)
+        case .workFinished: return Color(red: 0.70, green: 0.23, blue: 0.16)
+        case .idle: return Color(red: 0.54, green: 0.18, blue: 0.145)
+        }
     }
-    private func adjust(_ delta: Int) -> some View {
-        let allowed = idle ? (delta < 0 ? timer.draftMinutes > 1 : timer.draftMinutes < FocusRuler.maximum)
-            : rest ? timer.state.canAdjustBreak(byMinutes: delta, at: timer.now)
+    private func adjust(_ sign: Int) -> some View {
+        let delta = sign * (rest ? 1 : 5)
+        let allowed = idle ? (sign < 0 ? timer.draftMinutes > 1 : timer.draftMinutes < FocusRuler.maximum)
+            : finished ? sign > 0 && timer.canExtend
+            : rest ? (sign < 0 && timer.canFinishBreak) || timer.state.canAdjustBreak(byMinutes: delta, at: timer.now)
             : timer.state.canAdjustWork(byMinutes: delta, at: timer.now)
         return Button {
             if idle { timer.draftMinutes = max(1, timer.draftMinutes + delta) }
+            else if finished { timer.extendRound() }
+            else if rest && sign < 0 && timer.canFinishBreak { timer.endBreakNow(startNext: timer.resumeAfterBreak) }
             else if rest { timer.adjustBreak(byMinutes: delta) }
             else { timer.adjustWork(byMinutes: delta) }
         } label: {
-            Image(systemName: delta < 0 ? "minus.circle.fill" : "plus.circle.fill").font(.title2)
-        }.accessibilityLabel(delta < 0 ? "减少 5 分钟" : "增加 5 分钟")
-            .disabled(!allowed || timer.storageError != nil).opacity(allowed ? 1 : 0.3)
+            Image(systemName: sign < 0 ? "minus.circle.fill" : "plus.circle.fill")
+                .font(.title2).frame(width: 32, height: 32).contentShape(Rectangle())
+        }.accessibilityLabel(finished && sign > 0 ? "继续本轮" : rest && sign < 0 && timer.canFinishBreak
+            ? "结束休息" : (sign < 0 ? "减少" : "增加") + String(abs(delta)) + " 分钟")
+            .disabled(!allowed || timer.storageError != nil).opacity(allowed ? 1 : 0.28)
     }
+
     private var header: some View {
         HStack {
             Button { timer.takeBreak() } label: {
                 Image(systemName: "cup.and.saucer").font(.title3).frame(width: 32,height: 32)
             }.disabled(!idle || timer.storageError != nil).opacity(idle ? 1 : 0)
                 .help("现在休息").accessibilityLabel("现在休息")
-            Spacer()
-            if idle {
+            Spacer(minLength: 4)
+            if timer.canPickTask {
+                if let id = work ? timer.state.activeTodoID : timer.state.currentTodoID,
+                   let todo = timer.state.todos.first(where: { $0.id == id }) {
+                    Button { timer.toggleTodo(id: id) } label: {
+                        Image(systemName: todo.isCompleted ? "checkmark.square.fill" : "square")
+                    }.accessibilityLabel(todo.isCompleted ? "重新打开任务" : "标记任务完成")
+                }
                 Button(action: pick) {
-                    HStack {
+                    HStack(spacing: 6) {
                         Text(title).lineLimit(1).truncationMode(.middle)
                         Image(systemName: "play.fill").font(.caption2)
                     }.font(.headline)
-                }.disabled(timer.storageError != nil)
+                }
             } else { Text(title).lineLimit(1).font(.headline) }
-            Spacer()
+            Spacer(minLength: 4)
             trailing().frame(width: 32,height: 32)
         }.padding(.horizontal, 12)
     }
+
+    private func action(_ icon: String, _ name: String, primary: Bool = false,
+                        perform: @escaping () -> Void) -> some View {
+        Button(action: perform) {
+            Image(systemName: icon).font(.system(size: primary ? 22 : 23, weight: .regular))
+                .frame(width: primary ? 54 : 40, height: primary ? 54 : 40)
+                .background(Circle().fill(primary && !work && !idle ? Color.white : .clear))
+                .foregroundColor(primary && !work && !idle ? paint : ink)
+                .overlay(Circle().stroke(lineWidth: primary ? 1.8 : 0)).contentShape(Circle())
+        }.accessibilityLabel(name).help(name)
+    }
+
     private var controls: some View {
         HStack(spacing: 30) {
-            if timer.state.isTiming {
-                Button {
-                    if rest { timer.skipRest() } else if timer.state.reachedTarget { timer.finishGentleWork() } else { timer.endWork() }
-                } label: {
-                    Image(systemName: rest ? "arrow.uturn.backward" : "checkmark.circle").font(.title)
-                }.help(rest ? "跳过休息" : "结束并记录").accessibilityLabel(rest ? "跳过休息" : "结束并记录")
-                    .disabled(timer.storageError != nil)
+            if work {
+                action("checkmark", "结束并记录") { timer.endWork() }.disabled(timer.storageError != nil)
+                action("stop.fill", "停止专注", primary: true) { confirming = true }
+                action(timer.state.paused ? "play.fill" : "pause.fill", timer.state.paused ? "继续" : "暂停") { timer.togglePause() }
+            } else if finished {
+                action("arrow.uturn.backward", "跳过休息") { timer.skipRest() }
+                action("cup.and.saucer.fill", "开始休息", primary: true) { timer.startRest() }
+                action("rectangle.portrait.and.arrow.right", "结束本组") { timer.stop() }
+            } else if rest {
+                action(timer.state.paused ? "play.fill" : "pause.fill", timer.state.paused ? "继续休息" : "暂停休息") { timer.togglePause() }
+                action(timer.independentBreak ? "arrow.uturn.backward" : "play.fill",
+                       timer.independentBreak ? "返回" : "开始下一轮", primary: true) { timer.endBreakNow(startNext: !timer.independentBreak) }
+                action("rectangle.portrait.and.arrow.right", "结束本组") { timer.stop() }
+            } else {
+                if !idle { Color.clear.frame(width: 40, height: 40) }
+                action("play.fill", idle ? "开始" : "开始下一轮", primary: true) { timer.startWork() }
+                if !idle { action("rectangle.portrait.and.arrow.right", "结束本组") { timer.stop() } }
             }
-            Button { timer.primaryAction() } label: {
-                Image(systemName: timer.state.needsAttention ? "bell.fill" : timer.state.isTiming && !timer.state.paused ? "pause.fill" : "play.fill")
-                    .font(.system(size: 23, weight: .medium)).frame(width: 54, height: 54)
-                    .overlay(Circle().stroke(.white, lineWidth: 2)).contentShape(Circle())
-            }.accessibilityLabel(timer.state.needsAttention ? "查看提醒" : idle ? "开始" : timer.state.paused ? "继续" : "暂停")
-                .disabled(idle && timer.storageError != nil)
-            if timer.state.isTiming {
-                Button {
-                    if rest { timer.stop() } else { cancel() }
-                } label: { Image(systemName: "rectangle.portrait.and.arrow.right").font(.title) }
-                    .help(rest ? "结束本组" : "取消专注").accessibilityLabel(rest ? "结束本组" : "取消专注")
-            }
-        }
+        }.disabled(timer.storageError != nil && !work)
     }
-    var body: some View {
-        VStack(spacing: compact ? 12 : 20) {
-            header
-            if !compact { Spacer(minLength: 0) }
-            PixelDial(timer: timer, size: compact ? 212 : 272) { quiet.toggle() }
-                .help(idle ? "拖动表盘调整时长" : "点番茄显示或隐藏控制")
-            VStack(spacing: 4) {
-                TimelineView(.everyMinute) { context in
-                    if !countUp && !timer.state.reachedTarget && !timer.state.needsAttention {
-                        let end = idle ? context.date.addingTimeInterval(Double(timer.draftMinutes * 60))
-                            : timer.state.deadline ?? context.date.addingTimeInterval(timer.state.remaining)
-                        HStack(spacing: 4) {
-                            Image(systemName: "flag")
-                            Text(finishTime(end, use24: use24)).monospacedDigit()
-                        }.foregroundColor(.white.opacity(0.8))
-                    }
-                }.frame(height: 18)
-                HStack(spacing: 12) {
-                    if !countUp { adjust(-5) }
-                    Text(timer.displayClock).font(.system(size: compact ? 42 : 56, weight: .light, design: .rounded))
-                        .monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
-                    if !countUp { adjust(5) }
+
+    private var today: some View {
+        Label("今天 · " + (timer.todaySeconds < 1 ? "0分钟" : focusDuration(timer.todaySeconds.rounded())), systemImage: "chart.bar.fill")
+            .font(.caption).padding(.horizontal, 10).padding(.vertical, 5)
+            .background(Color.white.opacity(0.12), in: Capsule())
+    }
+    private var timeRange: some View {
+        TimelineView(.everyMinute) { context in
+            if idle && !countUp {
+                Label(finishTime(context.date.addingTimeInterval(Double(timer.draftMinutes * 60)), use24: use24), systemImage: "flag")
+            } else if work || finished {
+                let start = timer.state.startedAt ?? timer.state.roundRecord?.startedAt
+                let end = finished ? timer.state.roundRecord?.endedAt : timer.state.deadline
+                if let start {
+                    Text(finishTime(start, use24: use24) + (end.map { " – " + finishTime($0, use24: use24) } ?? ""))
                 }
+            }
+        }.font(.callout.monospacedDigit()).opacity(0.8)
+    }
+
+    @ViewBuilder private var digits: some View {
+        let clock = Text(timer.displayClock)
+            .font(.system(size: quiet ? (compact ? 64 : 82) : (compact ? 46 : 60),
+                          weight: .light, design: .rounded))
+            .monospacedDigit().lineLimit(1).minimumScaleFactor(0.56)
+        if #available(macOS 14, *), motion != nil {
+            clock.contentTransition(.numericText(countsDown: work && !countUp || rest))
+                .animation(.easeOut(duration: 0.16), value: timer.displayClock)
+        } else { clock }
+    }
+
+    private var details: some View {
+        VStack(spacing: 6) {
+            if !quiet && !rest { timeRange.frame(height: 18) }
+            HStack(spacing: 10) {
+                let editable = !quiet && !countUp && (idle || rest || (work && timer.state.activeAssistantFocusID == nil) || timer.showingCompletion)
+                if editable { adjust(-1) }
+                if finished {
+                    VStack(spacing: 4) {
+                        Text(focusDuration(timer.state.roundRecord?.seconds ?? timer.state.planned)).font(.title2.bold())
+                        Text("这一轮完成了！").font(.headline)
+                    }.frame(minWidth: 140)
+                } else if timer.state.phase == .restFinished {
+                    Text("准备好下一轮了吗？").font(.title2)
+                } else { digits }
+                if editable { adjust(1) }
+            }
+            if !quiet {
                 if rest {
-                    Toggle("休息后自动专注", isOn: $timer.resumeAfterBreak)
-                } else {
-                    Label("今天 · " + (timer.todaySeconds < 1 ? "0分钟" : focusDuration(timer.todaySeconds.rounded())), systemImage: "chart.bar.fill")
-                        .font(.caption).padding(.horizontal, 10).padding(.vertical, 5)
-                        .background(Color.white.opacity(0.12), in: Capsule())
-                }
+                    Toggle("休息后自动专注", isOn: $timer.resumeAfterBreak).toggleStyle(BreakToggleStyle())
+                } else if work {
+                    Label(countUp ? "正计时" : FocusRuler.label(Int(timer.state.planned / 60)), systemImage: "hourglass")
+                        .font(.callout).opacity(0.85)
+                } else { today }
             }
+        }.frame(minHeight: compact ? 116 : 136)
+    }
+
+    private var stopPrompt: some View {
+        ZStack {
+            Color.black.opacity(0.48).onTapGesture { confirming = false }
+            VStack(spacing: 13) {
+                Text("停止专注？").font(.headline)
+                Divider()
+                Button(timer.state.roundRecordID == nil ? "放弃当前进度" : "仅放弃续时部分") {
+                    confirming = false
+                    timer.discardFromDial()
+                }.foregroundColor(Garden.red)
+                Divider()
+                Button("提前完成") {
+                    confirming = false
+                    timer.endWork()
+                }.disabled(timer.storageError != nil)
+                Divider()
+                Button("取消") { confirming = false }.keyboardShortcut(.cancelAction)
+            }.frame(width: 215).padding(18)
+                .foregroundColor(Garden.ink).background(Garden.paper, in: RoundedRectangle(cornerRadius: 16))
+        }.buttonStyle(.plain)
+    }
+
+    var body: some View {
+        VStack(spacing: compact ? 12 : 18) {
+            header.opacity(quiet ? 0 : 1).disabled(quiet || timer.storageError != nil).accessibilityHidden(quiet)
             if !compact { Spacer(minLength: 0) }
-            controls.opacity(quietMode ? 0 : 1).disabled(quietMode).accessibilityHidden(quietMode)
-            if let banner = timer.gentleTargetBanner {
-                Button(banner + "  ×") { timer.dismissGentleTargetBanner() }.font(.caption).lineLimit(2)
-            }
+            PixelDial(timer: timer, size: compact ? 212 : 272) {
+                guard timer.state.isTiming && !timer.state.paused && timer.storageError == nil else { return }
+                timer.quietFocus.toggle()
+            }.help(idle ? "拖动表盘调整时长" : "点番茄切换极简模式")
+            details
+            if !compact { Spacer(minLength: 0) }
+            controls.frame(height: 54).opacity(quiet ? 0 : 1).disabled(quiet).accessibilityHidden(quiet)
             if let error = timer.storageError {
                 Text(error).font(.caption).multilineTextAlignment(.center)
                 Button(timer.storageRetryTitle) { timer.retryStorage() }.buttonStyle(.bordered)
             }
         }.padding(.top, 10).padding(.bottom, compact ? 20 : 30)
             .frame(maxWidth: .infinity).background(paint)
-            .foregroundColor(.white).buttonStyle(.plain)
-            .animation(reduced ? nil : .easeInOut(duration: 0.23), value: rest)
-            .onChange(of: timer.state.phase) { _ in quiet = false }
-            .onChange(of: timer.state.paused) { _ in quiet = false }
+            .foregroundColor(ink).buttonStyle(.plain)
+            .disabled(confirming).accessibilityHidden(confirming)
+            .overlay { if confirming && work { stopPrompt } }
+            .animation(motion, value: timer.state.phase)
+            .animation(motion, value: quiet)
+            .animation(motion, value: confirming)
+            .onChange(of: timer.state.phase) { _ in confirming = false }
+            .onChange(of: timer.storageError) { _ in confirming = false }
     }
 }
+
 // MARK: - Main window focus launcher
 
 struct FocusLaunchCard: View {
@@ -660,7 +787,7 @@ struct FocusLaunchCard: View {
                 }.buttonStyle(.plain).fixedSize().accessibilityLabel("开始专注")
                     .help("开始并打开专注视图")
             }.padding(.horizontal, 24)
-            CardTimeScale(minutes: $timer.draftMinutes, flexible: timer.nextSessionTimingMode == .gentle)
+            CardTimeScale(minutes: $timer.draftMinutes)
                 .overlay {
                     if hovered {
                         HStack(spacing: 30) { adjust(-5); adjust(5) }.transition(.opacity)
@@ -669,7 +796,6 @@ struct FocusLaunchCard: View {
                 .contextMenu {
                     Button("精确设置…") { precise = true }
                     Button("正计时") { timer.nextSessionTimingMode = .countUp }
-                    Button("柔性顺延") { timer.nextSessionTimingMode = .gentle }
                     Button("恢复默认时长") { timer.resetDraftDuration() }
                 }
                 .popover(isPresented: $precise) {
@@ -686,6 +812,7 @@ struct CardTaskPicker: View {
     @ObservedObject var timer: TBTimer
     let dismiss: () -> Void
     let create: () -> Void
+    var compact = false
     @State private var search = ""
     @State private var free = false
 
@@ -697,9 +824,7 @@ struct CardTaskPicker: View {
         VStack(spacing: 12) {
             HStack {
                 Button("清除") {
-                    timer.selectCurrentTodo(nil)
-                    timer.setEventName("")
-                    timer.setDraftTags([])
+                    timer.pickForRound(nil)
                     dismiss()
                 }
                 Spacer()
@@ -718,9 +843,9 @@ struct CardTaskPicker: View {
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         ForEach(matches) { todo in
-                            let selected = timer.state.currentTodoID == todo.id
+                            let selected = (timer.state.phase == .work ? timer.state.activeTodoID : timer.state.currentTodoID) == todo.id
                             Button {
-                                timer.selectCurrentTodo(todo.id)
+                                timer.pickForRound(todo.id)
                                 dismiss()
                             } label: {
                                 HStack {
@@ -741,7 +866,9 @@ struct CardTaskPicker: View {
                 }.frame(height: CGFloat(min(6, matches.count)) * 32)
             } else if !search.isEmpty { Text("没有匹配的任务").foregroundColor(Garden.muted) }
             Spacer(minLength: 0)
-            if free {
+            if timer.state.phase == .work {
+                Text("选择后将本轮归入该任务").font(.caption).foregroundColor(Garden.muted)
+            } else if free {
                 HStack {
                     TextField("自由专注名称", text: Binding(get: { timer.eventName }, set: timer.setEventName))
                         .textFieldStyle(.roundedBorder).onSubmit(dismiss)
@@ -751,17 +878,16 @@ struct CardTaskPicker: View {
                 Button("自由专注…") { timer.selectCurrentTodo(nil); free = true }.buttonStyle(.plain)
                     .font(.caption).foregroundColor(Garden.muted)
             }
-        }.padding(18).frame(width: 370, height: 340).background(Garden.paper).foregroundColor(Garden.ink)
+        }.padding(compact ? 12 : 18).frame(width: compact ? 314 : 370, height: 340).background(Garden.paper).foregroundColor(Garden.ink)
             .onExitCommand(perform: dismiss)
-            .disabled(timer.state.phase != .idle || timer.storageError != nil)
-            .onChange(of: timer.state.phase) { if $0 != .idle { dismiss() } }
+            .disabled(!timer.canPickTask || timer.storageError != nil)
+            .onChange(of: timer.state.phase) { _ in dismiss() }
     }
 }
 
 private struct CardTimeScale: View {
     @AppStorage("focus24HourClock") private var use24 = true
     @Binding var minutes: Int
-    let flexible: Bool
 
     var body: some View {
         VStack(spacing: 0) {
@@ -794,7 +920,7 @@ private struct CardTimeScale: View {
                 Circle().strokeBorder(Garden.redFill, lineWidth: 2).frame(width: 12, height: 12)
                 Circle().fill(Garden.redFill).frame(width: 5, height: 5)
             }.frame(height: 15)
-            Text((flexible && minutes > 0 ? "柔性 · " : "") + FocusRuler.label(minutes))
+            Text(FocusRuler.label(minutes))
                 .font(.system(size: 12, weight: .medium)).monospacedDigit().frame(height: 16)
         }.foregroundColor(Garden.red)
             .overlay(RulerInput(minutes: $minutes))

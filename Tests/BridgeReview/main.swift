@@ -1790,9 +1790,9 @@ do {
     var utc = Calendar(identifier: .gregorian)
     utc.timeZone = TimeZone(secondsFromGMT: 0)!
     for seconds: TimeInterval in [172_800, -172_800] {
-        let store = FocusStore(url: scratch.appendingPathComponent("gentle-clock-\(Int(seconds))/sessions.json"))
+        let store = FocusStore(url: scratch.appendingPathComponent("countdown-clock-\(Int(seconds))/sessions.json"))
         let clockTimer = TBTimer(store: store)
-        clockTimer.startWork(timingMode: .gentle)
+        clockTimer.startWork()
         let checkpoint = clockTimer.state.checkpoint
         let newWallTime = checkpoint.addingTimeInterval(seconds)
         let elapsedAtCheckpoint = clockTimer.state.elapsedWorkSeconds(at: checkpoint)
@@ -1800,10 +1800,10 @@ do {
         check(clockTimer.now == newWallTime && clockTimer.state.phase == .work &&
               clockTimer.state.paused && !clockTimer.isTickerRunning &&
               clockTimer.history.calendarDay == utc.startOfDay(for: newWallTime),
-              "large clock jump across a day pauses active gentle work and updates the calendar")
+              "large clock jump across a day pauses active countdown and updates the calendar")
         let persisted = try store.load()
         check(persisted.paused && persisted.checkpoint == newWallTime && persisted.records.isEmpty &&
-              persisted.elapsedWorkSeconds(at: newWallTime) == elapsedAtCheckpoint && !persisted.reachedTarget,
+              persisted.elapsedWorkSeconds(at: newWallTime) == elapsedAtCheckpoint,
               "forward/backward clock jump never earns focus time or a completed round")
     }
     // Synchronized progress is a late callback, not a wall-clock discontinuity.
@@ -1907,18 +1907,116 @@ do {
     check(active.state.records.first?.seconds == 12 && active.state.records.first?.segments.count == 3,
           "resume starts a fresh segment; sleep and jump gaps are not credited")
 
-    let gentle = makeTimer()
-    gentle.startWork(timingMode: .gentle)
-    advance(1505)
-    gentle.systemClockDidChange()
-    check(gentle.state.reachedTarget && !gentle.state.paused && gentle.timeLeft == "+00:05", "gentle overtime continues")
-    advance(0, offset: -86400)
-    gentle.systemClockDidChange()
-    check(gentle.state.paused && gentle.timeLeft == "+00:05", "gentle jump preserves earned overtime")
-    gentle.togglePause()
-    advance(3)
-    gentle.finishGentleWork()
-    check(gentle.state.records.first?.seconds == 1508, "gentle overtime completes only on explicit finish")
+    let actions = makeTimer()
+    actions.startWork(roundMinutes: 7)
+    advance(12)
+    actions.togglePause()
+    advance(33)
+    actions.systemClockDidChange()
+    check(actions.state.paused && actions.displayClock == "06:48", "pause keeps the dial frozen")
+    actions.togglePause()
+    advance(4)
+    actions.discardFromDial()
+    check(actions.state.phase == .idle && actions.draftMinutes == 7 && actions.state.records.isEmpty,
+          "discard after resume returns to the same draft without a record")
+    actions.startWork()
+    advance(12)
+    actions.togglePause()
+    advance(33)
+    actions.togglePause()
+    advance(4)
+    actions.endWork()
+    actions.endWork()
+    check(actions.state.records.count == 1 && actions.state.records.first?.seconds == 16 &&
+          actions.state.records.first?.segments.count == 2, "early save once excludes the pause")
+    actions.startWork(roundMinutes: 1)
+    advance(60)
+    actions.endWork()
+    actions.endWork()
+    check(actions.showingCompletion && actions.state.records.count == 2 && actions.state.records.first?.seconds == 60,
+          "a late or repeated early-finish action must not clear a completed round")
+    actions.extendRound()
+    advance(9)
+    actions.endWork()
+    check(actions.state.records.count == 2 && actions.state.records.first?.seconds == 69,
+          "early finish during continuation merges the new seconds exactly once")
+
+    let quiet = makeTimer()
+    var interrupts = 0
+    quiet.onAttention = { interrupts += 1 }
+    quiet.startWork(roundMinutes: 1)
+    quiet.quietFocus = true
+    advance(60)
+    quiet.systemClockDidChange()
+    advance(25)
+    quiet.systemClockDidChange()
+    check(quiet.showingCompletion && !quiet.quietFocus && quiet.displayClock == "+00:25" &&
+          quiet.timeLeft == "+00:25" && interrupts == 0, "inline completion leaves both surfaces open")
+    quiet.extendRound()
+    advance(1)
+    quiet.systemClockDidChange()
+    check(quiet.displayClock == "03:34" && quiet.state.planned == 300, "same target and clock after +")
+    quiet.adjustWork(byMinutes: -5)
+    check(quiet.displayClock == "+00:26" && quiet.state.records.count == 1 && quiet.state.rounds == 1,
+          "undo does not double book")
+    quiet.startRest()
+    quiet.resumeAfterBreak = true
+    quiet.endBreakNow(startNext: true)
+    check(quiet.state.phase == .work && quiet.state.planned == 60 && !quiet.resumeAfterBreak, "repeat the one minute draft once")
+    check(interrupts == 0, "direct next round must not briefly interrupt with a rest reminder")
+    advance(60)
+    quiet.discardFromDial()
+    check(quiet.state.phase == .workFinished && quiet.state.records.count == 2, "deadline beats an open stop panel")
+    advance(0, offset: 3600)
+    quiet.systemClockDidChange()
+    quiet.extendRound()
+    check(quiet.displayClock == "04:00", "a wall jump cannot earn an extra hour")
+    quiet.discardFromDial()
+    check(quiet.state.records.count == 2 && quiet.state.records.first?.seconds == 60,
+          "discard extension preserves completed record")
+
+    let resumed = makeTimer()
+    resumed.startWork(roundMinutes: 1)
+    advance(65)
+    resumed.systemClockDidChange()
+    resumed.extendRound()
+    advance(5)
+    resumed.pauseForLifecycle()
+    advance(3600)
+    resumed.togglePause()
+    resumed.adjustWork(byMinutes: -5)
+    resumed.extendRound()
+    check(resumed.displayClock == "04:00" && resumed.state.planned == 300,
+          "undo after sleep cannot turn the sleep gap into credited overtime")
+    advance(240)
+    resumed.systemClockDidChange()
+    check(resumed.state.records.count == 1 && resumed.state.records[0].seconds == 300 &&
+          resumed.state.rounds == 1, "extension after a gap only merges validated segments")
+
+    let retarget = makeTimer()
+    for title in ["Alpha", "Beta"] {
+        check(retarget.saveTask(nil, title: title, tags: [title], plan: TaskPlan()) == nil, "seed two local tasks")
+    }
+    retarget.startWork(roundMinutes: 1)
+    let deadline = retarget.state.deadline
+    advance(9)
+    retarget.pickForRound(retarget.state.todos[0].id)
+    advance(10)
+    retarget.pickForRound(retarget.state.todos[1].id)
+    check(retarget.state.deadline == deadline && retarget.displayClock == "00:41", "task selection never pauses or restarts")
+    advance(41)
+    retarget.systemClockDidChange()
+    check(retarget.state.records.count == 1 && retarget.state.records[0].todoID == retarget.state.todos[1].id &&
+          retarget.state.records[0].tags == ["Beta"], "only the final selected task receives the completed round")
+    let assistant = makeTimer()
+    let token = UUID()
+    check(assistant.startAssistantFocus(id: token, minutes: 1, label: "Test") == .started, "assistant control fixture")
+    advance(60)
+    assistant.systemClockDidChange()
+    assistant.extendRound()
+    check(assistant.state.phase == .workFinished && !assistant.canExtend && assistant.state.records.first?.id == token,
+          "a one-shot assistant round cannot be extended")
+
 }
 
 // MARK: - Phase 4.2 Path B Local UX & TBTimer Bridge Tests
@@ -1930,38 +2028,23 @@ do {
     let p42Timer = TBTimer(store: p42Store)
     p42Timer.workIntervalLength = 25
 
-    // 1. TBTimer per-session gentle overtime (Decision 1A)
-    check(p42Timer.nextSessionTimingMode == .fixed, "TBTimer starts with .fixed nextSessionTimingMode")
-    p42Timer.nextSessionTimingMode = .gentle
-    p42Timer.startWork()
-    check(p42Timer.state.timingMode == .gentle && p42Timer.nextSessionTimingMode == .fixed,
-          "startWork consumes .gentle for active session and immediately resets nextSessionTimingMode to .fixed")
+    check(p42Timer.nextSessionTimingMode == .fixed, "TBTimer starts with a countdown")
+    p42Timer.startWork(timingMode: .countUp)
     p42Timer.stop()
-    check(p42Timer.state.phase == .idle && p42Timer.state.timingMode == .fixed && p42Timer.nextSessionTimingMode == .fixed,
-          "stop resets gentle state cleanly")
+    check(p42Timer.state.phase == .idle && p42Timer.nextSessionTimingMode == .fixed, "one-off count up")
     p42Timer.startWork()
-    check(p42Timer.state.timingMode == .fixed, "next startWork defaults strictly back to .fixed")
+    check(p42Timer.state.timingMode == .fixed, "countdown remains the default")
     p42Timer.cancel()
 
-    // Simulate active gentle overtime reaching target via state transition & finishGentleWork()
     var gSeed = FocusState()
     let gStart = Date().addingTimeInterval(-1900)
-    gSeed.startWork(name: "柔性桥梁测试", seconds: 1500, tags: ["数学"], timingMode: .gentle, at: gStart)
+    gSeed.startWork(name: "桥接测试", seconds: 1500, tags: ["数学"], at: gStart)
     gSeed.tick(at: gStart.addingTimeInterval(1500))
-    check(gSeed.reachedTarget && gSeed.phase == .work && gSeed.deadline == nil, "pre-condition: gentle overtime active")
-    let gStore = FocusStore(url: scratch.appendingPathComponent("phase4-2-gentle/sessions.json"))
+    gSeed.checkpoint = gStart.addingTimeInterval(1500)
+    let gStore = FocusStore(url: scratch.appendingPathComponent("phase4-2-complete/sessions.json"))
     try gStore.save(gSeed)
     let gTimer = TBTimer(store: gStore)
-    // Loaded running session recovers to paused at checkpoint while preserving reachedTarget
-    check(gTimer.state.timingMode == .gentle && gTimer.state.reachedTarget && gTimer.state.paused,
-          "TBTimer reload preserves gentle reachedTarget paused cleanly at checkpoint")
-    gTimer.togglePause()
-    var didRaiseAttention = false
-    gTimer.onAttention = { didRaiseAttention = true }
-    gTimer.finishGentleWork()
-    check(didRaiseAttention && gTimer.state.phase == .workFinished && gTimer.state.timingMode == .fixed &&
-          !gTimer.state.reachedTarget && gTimer.state.records.count == 1 && gTimer.state.records[0].completed,
-          "finishGentleWork persists completed record, raises onAttention, and resets timingMode to .fixed")
+    check(gTimer.showingCompletion && gTimer.state.records.count == 1, "inline completion survives reload")
     gTimer.skipRest()
 
     // 2. Manual durationOnly & exact timed backfill + reviewStats + todayCount isolation
@@ -3428,8 +3511,8 @@ do {
     check(local.state.activeTodoID == nil && local.state.timingMode == .countUp && local.state.deadline == nil,
           "zero launches open-ended, unassigned work")
     local.cancel()
-    local.startWork(timingMode: .gentle, roundMinutes: 17)
-    check(local.state.timingMode == .gentle && local.state.planned == 1020, "custom gentle launch")
+    local.startWork(roundMinutes: 17)
+    check(local.state.timingMode == .fixed && local.state.planned == 1020, "custom countdown")
     local.cancel()
     local.startWork()
     check(local.state.planned == Double(preset * 60) && local.state.timingMode == .fixed,
@@ -3444,15 +3527,14 @@ do {
     let preference = timer.workIntervalLength
     timer.draftMinutes = 65
     check(timer.displayClock == "1:05:00", "window preview shows hours")
-    timer.nextSessionTimingMode = .gentle
     timer.takeBreak()
     timer.resumeAfterBreak = true
     timer.skipRest()
-    check(timer.state.phase == .idle && timer.draftMinutes == 65 && timer.nextSessionTimingMode == .gentle,
+    check(timer.state.phase == .idle && timer.draftMinutes == 65 && timer.nextSessionTimingMode == .fixed,
           "back from independent break restores draft")
     check(!timer.resumeAfterBreak && timer.state.records.isEmpty, "skipping cannot auto-start")
     timer.primaryAction()
-    check(timer.state.planned == 3900 && timer.state.timingMode == .gentle, "shortcut reads draft")
+    check(timer.state.planned == 3900 && timer.state.timingMode == .fixed, "shortcut reads draft")
     check(timer.displayClock == "1:05:00", "launch retains the window clock format")
     timer.cancel()
     check(timer.draftMinutes == preference, "draft consumed once")

@@ -96,6 +96,10 @@ struct MainWindowView: View {
             .onReceive(NotificationCenter.default.publisher(for: .openFocusPreferences)) { _ in
                 settings = true
             }
+            .onChange(of: history.session.phase) { phase in
+                if phase == .work && timer.state.activeAssistantFocusID == nil { expandedTimer = true }
+            }
+            .onAppear { if timer.state.isTiming || timer.showingCompletion { expandedTimer = true } }
             .onChange(of: history.calendarDay) { newDay in
                 if page != .stats { date = newDay }
             }
@@ -379,6 +383,9 @@ struct MainWindowView: View {
                 date = target
                 period = period == .year ? .month : .day
             }.frame(height: 190)
+            if !historyTab && summary.totals.reportedSeconds > 0 {
+                FocusBreakdown(summary: summary, styles: timer.state.categoryStyles)
+            }
             if historyTab {
                 DisclosureGroup("分类与复盘", isExpanded: $details) {
                     summaryPanel
@@ -1474,6 +1481,37 @@ private struct RecordRowView: View {
     }
 }
 
+private struct FocusBreakdown: View {
+    let summary: FocusSummary
+    let styles: [String: String]
+
+    var body: some View {
+        ZStack {
+            Canvas { context, size in
+                let total = summary.seconds
+                guard total > 0 else { return }
+                let center = CGPoint(x: size.width / 2, y: size.height / 2)
+                var angle = -90.0
+                for category in summary.categories where category.seconds > 0 {
+                    let end = angle + category.seconds / total * 360
+                    var arc = Path()
+                    arc.addArc(center: center, radius: min(center.x, center.y) - 10,
+                               startAngle: .degrees(angle), endAngle: .degrees(end), clockwise: false)
+                    context.stroke(arc, with: .color(Garden.color(category.name, styles: styles)), lineWidth: 15)
+                    angle = end
+                }
+            }
+            VStack(spacing: 6) {
+                Text("总计").font(.caption).foregroundColor(Garden.muted)
+                Text(focusDuration(TimeInterval(summary.totals.reportedSeconds))).font(.title3.bold())
+                    .lineLimit(1).minimumScaleFactor(0.6).frame(width: 138)
+            }
+        }.frame(height: 198).padding(.vertical, 8)
+            .accessibilityElement(children: .combine)
+            .accessibilityValue(summary.categories.map { $0.name + " " + focusDuration(TimeInterval($0.reportedSeconds)) }.joined(separator: "，"))
+    }
+}
+
 struct TimerCard: View {
     @ObservedObject var timer: TBTimer
     @Binding var expanded: Bool
@@ -1512,11 +1550,11 @@ struct TimerCard: View {
                     Text(timer.phaseLabel).font(.caption).foregroundColor(Garden.muted)
                 }
                 Spacer(minLength: 0)
-                if timer.state.isTiming {
+                if timer.state.isTiming || timer.showingCompletion {
                     Text(timer.displayClock).font(.system(size: 25, weight: .semibold, design: .rounded).monospacedDigit())
                 }
-                Button(timer.state.isTiming ? (timer.state.paused ? "继续" : "暂停") : timer.state.needsAttention ? "查看提醒" : "开始") {
-                    timer.primaryAction()
+                Button(timer.state.isTiming ? (timer.state.paused ? "继续" : "暂停") : "查看本轮") {
+                    if timer.state.isTiming { timer.primaryAction() } else { expanded = true }
                 }.buttonStyle(GardenPrimaryButtonStyle()).frame(width: 92)
                     .disabled(Self.isPrimaryActionDisabled(phase: timer.state.phase, storageError: timer.storageError))
                 Button { expanded = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
@@ -1532,8 +1570,6 @@ struct TimerCard: View {
                     }
                     if timer.state.phase == .rest {
                         Button("跳过休息") { timer.skipRest() }.disabled(timer.storageError != nil)
-                    } else if timer.state.timingMode == .gentle && timer.state.reachedTarget {
-                        Button("完成专注") { timer.finishGentleWork() }.disabled(timer.storageError != nil)
                     } else {
                         Button(timer.state.timingMode == .countUp ? "完成专注" : "提前保存") { timer.endWork() }.disabled(timer.storageError != nil)
                     }
@@ -1548,28 +1584,12 @@ struct ExpandedTimer: View {
     let pick: () -> Void
     let close: () -> Void
     @State private var confirm = false
-    @State private var paused = false
-    @State private var returningFromBreak = false
-
     var body: some View {
-        FocusStage(timer: timer, compact: false, pick: pick, cancel: {
-            paused = timer.state.paused
-            confirm = timer.freezeForCancel()
-        }) {
+        FocusStage(timer: timer, compact: false, pick: pick, confirming: $confirm) {
             Button(action: close) { Image(systemName: "xmark").font(.title3) }
                 .accessibilityLabel("收起专注视图")
         }
-        .onExitCommand(perform: close)
-        .onAppear { returningFromBreak = timer.independentBreak }
-        .onChange(of: timer.independentBreak) { if $0 { returningFromBreak = true } }
-        .onChange(of: timer.state.phase) { phase in
-            if phase == .idle && !returningFromBreak && timer.storageError == nil { close() }
-            if phase != .rest { returningFromBreak = false }
-        }
-        .alert("取消这段专注？", isPresented: $confirm) {
-            Button("继续专注", role: .cancel) { if !paused && timer.state.paused { timer.togglePause() } }
-            Button("放弃这段", role: .destructive) { timer.cancel() }
-        } message: { Text(cancelFocusMessage(timer.state)) }
+        .onExitCommand { if confirm { confirm = false } else { close() } }
     }
 }
 

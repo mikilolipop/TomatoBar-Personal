@@ -209,11 +209,6 @@ struct TBPopoverView: View {
     @State private var showCancelConfirm = false
     @State private var pickingTask = false
     @State private var addingTask = false
-    // Opening the cancel dialog freezes the clock: otherwise the timer could hit zero
-    // behind the modal, addRecord fires, and 「放弃这段」 silently no-ops (phase is no
-    // longer .work) leaving exactly the record the user just tried to discard.
-    @State private var cancelWasPaused = false
-
     init(timer: TBTimer, sizingContext: PopoverSizingContext = PopoverSizingContext(), bridge: BridgeCoordinator? = nil) {
         self.timer = timer
         self.sizingContext = sizingContext
@@ -274,11 +269,16 @@ struct TBPopoverView: View {
         .onChange(of: showCancelConfirm) { _ in syncModalState() }
         .onChange(of: pickingTask) { _ in syncModalState() }
         .onChange(of: addingTask) { _ in syncModalState() }
-        .sheet(isPresented: $pickingTask) {
-            CardTaskPicker(timer: timer, dismiss: { pickingTask = false }, create: {
-                pickingTask = false
-                DispatchQueue.main.async { addingTask = true }
-            })
+        .disabled(pickingTask).accessibilityHidden(pickingTask)
+        .overlay {
+            if pickingTask {
+                Color.black.opacity(0.4).onTapGesture { pickingTask = false }
+                CardTaskPicker(timer: timer, dismiss: { pickingTask = false }, create: {
+                    pickingTask = false
+                    DispatchQueue.main.async { addingTask = true }
+                }, compact: true)
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+            }
         }
         .sheet(isPresented: $addingTask) {
             TaskEditor(timer: timer, original: nil, initialTitle: "", upcoming: false) { _ in addingTask = false }
@@ -286,6 +286,8 @@ struct TBPopoverView: View {
         .onChange(of: editingRecord != nil) { _ in syncModalState() }
         .onChange(of: showingBackfillSheet) { _ in syncModalState() }
         .onDisappear {
+            showCancelConfirm = false
+            pickingTask = false
             syncModalState()
             if editingRecord == nil && !showingBackfillSheet && !showCancelConfirm && !pickingTask && !addingTask {
                 route = .focus
@@ -296,11 +298,6 @@ struct TBPopoverView: View {
                 showingBackfillSheet = false
             }
         }
-        .alert("取消这段专注？", isPresented: $showCancelConfirm) {
-            Button("继续专注", role: .cancel) { if !cancelWasPaused { timer.togglePause() } }
-                .keyboardShortcut(.cancelAction)
-            Button("放弃这段", role: .destructive) { timer.cancel() }
-        } message: { Text(cancelFocusMessage(timer.state)) }
         // P16: the other window's edit or delete can empty out the tag this filter
         // points at. Re-check it whenever the shared record list changes, not only
         // after this view's own save.
@@ -308,10 +305,7 @@ struct TBPopoverView: View {
     }
 
     private var focusRouteView: some View {
-        FocusStage(timer: timer, compact: true, pick: { pickingTask = true }, cancel: {
-            cancelWasPaused = timer.state.paused
-            if timer.freezeForCancel() { showCancelConfirm = true }
-        }) {
+        FocusStage(timer: timer, compact: true, pick: { pickingTask = true }, confirming: $showCancelConfirm) {
             Menu {
                 Button("打开主窗口") { TBStatusItem.shared?.showMainWindow() }
                 Button("最近记录") { route = .records }
@@ -490,10 +484,9 @@ extension Notification.Name {
     static let openFocusPreferences = Notification.Name("TomatoBar.openFocusPreferences")
 }
 
-/// Shared by the popover and the expanded timer so cancelling always warns identically.
-/// Deliberately shows no elapsed time: the live focused-so-far figure would drift with
-/// pauses, and the point of the dialog is "nothing will be saved", not a measurement.
+/// The desktop pet freezes the timer while its native confirmation is visible.
 func cancelFocusMessage(_ state: FocusState) -> String {
+    if state.roundRecordID != nil { return "仅放弃续时部分，已经完成的专注记录会保留。" }
     let started = state.startedAt.map { "开始于 \($0.formatted(date: .abbreviated, time: .shortened))" } ?? ""
     return "「\(state.name)」\(started.isEmpty ? "" : "\n\(started)")\n\n取消后，这段专注将被丢弃，不会保存为记录。"
 }

@@ -193,7 +193,19 @@ final class TBTimer: ObservableObject {
     private(set) var pausedForClock = false
     private static let clockTolerance: TimeInterval = 2
     @Published private(set) var storageError: String?
-    /// Decision 1A: gentle overtime is per-session only and never persisted across launches or sessions.
+    @Published var quietFocus = false
+    private var completionAnchor: ClockSample?
+    private var repeatMinutes: Int?
+    var showingCompletion: Bool { state.phase == .workFinished && state.roundRecordID != nil }
+    var canPickTask: Bool {
+        state.phase == .idle || (state.phase == .work && state.activeAssistantFocusID == nil)
+    }
+    var canExtend: Bool {
+        storageError == nil && state.extensionTarget(at: now, continuous: completionAnchor != nil) != nil
+    }
+    var canFinishBreak: Bool {
+        state.phase == .rest && !state.paused && state.timeLeft(at: now) <= 60 && state.timeLeft(at: now) > 0
+    }
     @Published var nextSessionTimingMode: FocusTimingMode = .fixed
     // A local draft shared by the status item, workspace and focus view.
     @Published private var roundOverride: Int?
@@ -223,7 +235,6 @@ final class TBTimer: ObservableObject {
         guard storageError == nil, state.phase == .rest else { return }
         change { $0.adjustBreak(byMinutes: minutes, at: $1) }
     }
-    @Published private(set) var gentleTargetBanner: String?
     private let store: FocusStore
     private var ticker: Foundation.Timer?
     private var calendarObservers: [NSObjectProtocol] = []
@@ -308,7 +319,10 @@ final class TBTimer: ObservableObject {
     var displayClock: String {
         if state.phase == .idle { return RoundDial.clock(draftMinutes * 60) }
         if state.timingMode == .countUp { return RoundDial.clock(Int(state.elapsedWorkSeconds(at: now))) }
-        if state.reachedTarget { return "+" + RoundDial.clock(Int(state.overtimeSeconds(at: now))) }
+        if showingCompletion, let end = state.roundRecord?.endedAt {
+            guard completionAnchor != nil else { return "已完成" }
+            return "+" + RoundDial.clock(Int(max(0, now.timeIntervalSince(end))))
+        }
         return RoundDial.clock(Int(ceil(state.timeLeft(at: now))))
     }
 
@@ -317,10 +331,7 @@ final class TBTimer: ObservableObject {
             let seconds = Int(state.elapsedWorkSeconds(at: now))
             return String(format: "%02d:%02d", seconds / 60, seconds % 60)
         }
-        if state.phase == .work && state.timingMode == .gentle && state.reachedTarget {
-            let over = Int(state.overtimeSeconds(at: now))
-            return String(format: "+%02d:%02d", over / 60, over % 60)
-        }
+        if showingCompletion { return displayClock }
         let seconds = Int(ceil(state.timeLeft(at: now)))
         return String(format: "%02d:%02d", seconds / 60, seconds % 60)
     }
@@ -328,9 +339,6 @@ final class TBTimer: ObservableObject {
         if pausedForClock { return "系统时间变化，已暂停，请确认后继续" }
         if state.phase == .work && state.timingMode == .countUp {
             return state.paused ? "正计时已暂停" : "正计时"
-        }
-        if state.phase == .work && state.timingMode == .gentle && state.reachedTarget {
-            return state.paused ? "柔性顺延已暂停" : "已达目标 · 顺延中"
         }
         switch state.phase {
         case .idle: return "准备开始"
@@ -389,6 +397,22 @@ final class TBTimer: ObservableObject {
         eventName = ""
     }
 
+    // Only the on-dial picker changes the active attribution. Selecting the
+    // next task elsewhere must not rewrite a running or an assistant session.
+    func pickForRound(_ id: UUID?) {
+        guard canPickTask, storageError == nil else { return }
+        if state.phase == .idle {
+            selectCurrentTodo(id)
+            if id == nil { setEventName(""); setDraftTags([]) }
+            return
+        }
+        if !state.paused { tick() }
+        guard state.phase == .work, !pausedForClock, storageError == nil else { return }
+        let error = commitAtomicMutation { snapshot, _ in snapshot.retargetWork(id) }
+        if error == nil { eventName = state.currentTodo.map { state.displayName(for: $0) } ?? "" }
+        else if storageError == nil { storageError = error }
+    }
+
     func selectCurrentTodo(_ id: UUID?) {
         guard storageError == nil else { return }
         let previousDisplay = state.currentTodo.map { state.displayName(for: $0) }
@@ -404,12 +428,14 @@ final class TBTimer: ObservableObject {
 
     func saveTask(_ original: FocusTodo?, title: String, tags: [String], plan: TaskPlan,
                   select: Bool = false) -> String? {
+        if select && state.phase == .work && !state.paused { tick() }
         let error = commitAtomicMutation { state, date in
             let id = try state.saveTask(original, title: title, tags: tags, plan: plan, at: date)
             if select && state.phase == .idle { state.selectCurrentTodo(id) }
+            else if select && state.phase == .work { state.retargetWork(id) }
         }
         if error == nil, let current = state.currentTodo,
-           current.id == original?.id || (select && state.phase == .idle) {
+           current.id == original?.id || (select && canPickTask) {
             eventName = state.displayName(for: current)
         }
         return error
@@ -591,6 +617,7 @@ final class TBTimer: ObservableObject {
 
     func primaryAction() {
         if state.isTiming { togglePause() }
+        else if showingCompletion { startRest() }
         else if state.needsAttention { onAttention?() }
         else { startWork() }
     }
@@ -598,13 +625,13 @@ final class TBTimer: ObservableObject {
     func startWork(timingMode: FocusTimingMode? = nil, roundMinutes: Int? = nil) {
         guard storageError == nil else { return }
         guard state.phase == .idle || state.phase == .restFinished else { return }
-        let roundMinutes = roundMinutes ?? roundOverride
+        let roundMinutes = roundMinutes ?? (state.phase == .restFinished ? repeatMinutes : nil) ?? roundOverride
+        repeatMinutes = nil
         roundOverride = nil
         independentBreak = false
         resumeAfterBreak = false
         let effectiveMode = timingMode ?? nextSessionTimingMode
         nextSessionTimingMode = .fixed
-        gentleTargetBanner = nil
         let todoID: UUID?
         if let current = state.currentTodo {
             todoID = current.id
@@ -639,7 +666,6 @@ final class TBTimer: ObservableObject {
             state.startWork(name: label, seconds: Double(minutes * 60), tags: [],
                             timingMode: .fixed, assistantFocusID: id, at: date)
         }) == nil else { return .storageUnavailable }
-        gentleTargetBanner = nil
         syncTicker()
         updateStatus()
         return .started
@@ -678,19 +704,29 @@ final class TBTimer: ObservableObject {
         change { $0.adjustWork(byMinutes: minutes, at: $1) }
     }
 
-    func setActiveTimingMode(_ mode: FocusTimingMode) {
-        guard storageError == nil, state.phase == .work, !state.reachedTarget else { return }
-        change { $0.setActiveTimingMode(mode, at: $1) }
+    func extendRound() {
+        guard showingCompletion, storageError == nil else { return }
+        let sample = clock()
+        refreshCompletion(sample)
+        let continuous = completionAnchor != nil
+        guard canExtend else { return }
+        let error = commitAtomicMutation(at: (now, sample.uptime)) { snapshot, date in
+            snapshot.extendRound(at: date, continuous: continuous)
+        }
+        if let error, storageError == nil { storageError = error }
+        syncTicker()
+        updateStatus()
     }
-    func finishGentleWork() {
-        guard storageError == nil else { return }
-        gentleTargetBanner = nil
-        nextSessionTimingMode = .fixed
-        change { $0.finishGentleWork(at: $1) }
+
+    func endBreakNow(startNext: Bool) {
+        guard state.phase == .rest, storageError == nil else { return }
+        guard startNext else { skipRest(); return }
+        // Use the same post-save transition as natural expiry. A separate
+        // skip followed by startWork would briefly bring the reminder forward.
+        resumeAfterBreak = true
+        change { $0.skipRest(at: $1) }
     }
-    func dismissGentleTargetBanner() {
-        gentleTargetBanner = nil
-    }
+
     func startRest() {
         // Same storageError gate as startWork: if the just-completed focus is still only
         // in memory, advancing into rest would let a crash bury it under a stale disk
@@ -699,18 +735,24 @@ final class TBTimer: ObservableObject {
         // completed record — it keeps it in memory and retries the write, and
         // hasUnsavedChanges still guards quitting until the record lands on disk.
         guard storageError == nil else { return }
-        gentleTargetBanner = nil
+        guard state.phase == .workFinished else { return }
+        repeatMinutes = showingCompletion ? Int(state.planned / 60) : nil
         let kind: FocusRestKind = isLongRestNext ? .long : .short
         let seconds = Double(max(1, restMinutes) * 60)
         change { $0.startRest(seconds: seconds, kind: kind, at: $1) }
     }
     func endWork() {
-        if state.phase == .work && state.timingMode == .countUp {
-            guard storageError == nil else { return }
-            change { $0.finishCountUp(at: $1) }
-        } else { stop() }
+        guard state.phase == .work, storageError == nil else { return }
+        change { state, date in
+            // The deadline can pass while a confirmation is still on screen.
+            state.tick(at: date)
+            guard state.phase == .work else { return }
+            if state.timingMode == .countUp { state.finishCountUp(at: date) }
+            else { state.stop(at: date) }
+        }
     }
     func skipRest() {
+        if showingCompletion { repeatMinutes = Int(state.planned / 60) }
         resumeAfterBreak = false
         if independentBreak && state.phase == .rest {
             guard storageError == nil else { return }
@@ -719,7 +761,6 @@ final class TBTimer: ObservableObject {
             return
         }
         guard storageError == nil else { return }
-        gentleTargetBanner = nil
         change { $0.skipRest(at: $1) }
     }
     func togglePause() {
@@ -731,21 +772,37 @@ final class TBTimer: ObservableObject {
 
     /// Sleep and quit must not manufacture a write from an idle/paused snapshot.
     func pauseForLifecycle() {
+        defer { completionAnchor = nil }
         guard state.isTiming, !state.paused, !storageConflict else { return }
         pause()
     }
     func stop() {
         independentBreak = false
         resumeAfterBreak = false
-        gentleTargetBanner = nil
         nextSessionTimingMode = .fixed
         change { $0.stop(at: $1) }
     }
     // Not gated on storageError like startWork: cancelling only leaves the running state,
     // so it must work even when the disk is unwritable (persist() handles the failure).
+    func discardFromDial() {
+        guard state.phase == .work else { return }
+        let mode = state.timingMode
+        let local = state.activeAssistantFocusID == nil
+        let minutes = Int(state.planned / 60)
+        change { state, date in
+            state.tick(at: date)
+            if state.phase == .work { state.cancel(at: date) }
+        }
+        guard state.phase == .idle else { return }
+        if local {
+            nextSessionTimingMode = mode
+            roundOverride = mode == .fixed ? minutes : nil
+        }
+        if storageError == nil { onWorkCancelled?() }
+    }
+
     func cancel() {
         let wasWork = (state.phase == .work)
-        gentleTargetBanner = nil
         nextSessionTimingMode = .fixed
         change { $0.cancel(at: $1) }
         if wasWork && state.phase == .idle {
@@ -831,12 +888,13 @@ final class TBTimer: ObservableObject {
     }
 
     private func commitAtomicMutation(
+        at instant: ClockSample? = nil,
         lockedMessage: String = "记录未能读取或存储锁定，暂时无法保存。",
         saveFailMessage: String = "保存失败，修改尚未写入。请检查磁盘空间后重试。",
         _ mutate: (inout FocusState, Date) throws -> Void
     ) -> String? {
         guard !loadFailed, storageError == nil else { return lockedMessage }
-        let sample = clock()
+        let sample = instant ?? clock()
         let freshNow = sample.wall
         var updated = state
         do {
@@ -1138,6 +1196,7 @@ final class TBTimer: ObservableObject {
             var loaded = try store.load()
             loaded.recover()
             pausedForClock = false
+            completionAnchor = nil
             state = loaded
             // Same rule as init: a recovered selection owns the event field, so a name
             // left from the failed-load period cannot be recorded for that task.
@@ -1175,7 +1234,18 @@ final class TBTimer: ObservableObject {
     }
 
     private func syncTicker() {
-        let shouldRun = !storageConflict && state.isTiming && !state.paused
+        if !state.isTiming || state.paused || storageError != nil { quietFocus = false }
+        if showingCompletion {
+            // A minus action can return to an earlier completion. Never use
+            // a post-pause or post-restart anchor to bridge the gap.
+            if let anchor, let end = state.roundRecord?.endedAt, anchor.wall <= end {
+                completionAnchor = anchor
+            }
+            anchor = nil
+        } else if state.phase != .work || state.paused || state.roundRecordID == nil {
+            completionAnchor = nil
+        }
+        let shouldRun = !storageConflict && ((state.isTiming && !state.paused) || showingCompletion)
         if shouldRun {
             guard ticker == nil else { return }
             let timer = Foundation.Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
@@ -1201,7 +1271,7 @@ final class TBTimer: ObservableObject {
 
     func systemClockDidChange(at date: Date? = nil, calendar: Calendar = .current) {
         guard !storageConflict else { return }
-        if state.isTiming && !state.paused {
+        if (state.isTiming && !state.paused) || showingCompletion {
             tick(at: date, calendar: calendar)
         } else {
             let wall = date ?? clock().wall
@@ -1223,7 +1293,6 @@ final class TBTimer: ObservableObject {
             // tick, or let the same button press immediately resume the session.
             state.pause(at: now)
             pausedForClock = state.paused
-            gentleTargetBanner = nil
             now = sample.wall
             persist()
             syncTicker()
@@ -1264,13 +1333,35 @@ final class TBTimer: ObservableObject {
         if previous == .work, state.phase == .workFinished, automaticRest,
            storageError == nil, !assistantRound {
             startRest()
-        } else {
+        } else if !showingCompletion || storageError != nil {
             onAttention?()
         }
     }
 
+    private func refreshCompletion(_ sample: ClockSample) {
+        if let origin = completionAnchor {
+            let elapsed = sample.uptime - origin.uptime
+            if elapsed < 0 || abs(sample.wall.timeIntervalSince(origin.wall) - elapsed) >= Self.clockTolerance {
+                completionAnchor = nil
+            }
+        }
+        if let origin = completionAnchor {
+            now = origin.wall.addingTimeInterval(sample.uptime - origin.uptime)
+        } else {
+            now = sample.wall
+        }
+        history.updateCalendar(at: sample.wall)
+        updateStatus()
+    }
+
     private func tick(at date: Date? = nil, calendar: Calendar = .current) {
         guard !storageConflict else { return }
+        if showingCompletion {
+            var sample = clock()
+            if let date { sample.wall = date }
+            refreshCompletion(sample)
+            return
+        }
         guard state.isTiming && !state.paused else {
             refreshCalendarIfNeeded(at: date, calendar: calendar)
             syncTicker()
@@ -1281,14 +1372,9 @@ final class TBTimer: ObservableObject {
         guard let instant = validatedTime(sample, calendar: calendar) else { return }
         let previous = state.phase
         let assistantRound = state.activeAssistantFocusID != nil
-        let wasReached = state.reachedTarget
         now = instant
         state.tick(at: now)
-        let reachedNow = !wasReached && state.reachedTarget
-        if reachedNow {
-            gentleTargetBanner = "已达 \(Int(state.planned / 60)) 分钟目标，正在顺延记录中，随时可点击「完成专注」"
-        }
-        if previous != state.phase || reachedNow ||
+        if previous != state.phase ||
             (now.timeIntervalSince(lastSave) >= 5 && now.timeIntervalSince(lastFailedSave) >= 30) {
             persist()
         }
@@ -1338,6 +1424,7 @@ final class TBTimer: ObservableObject {
 
     var statusTitle: String? {
         if storageConflict { return "记录冲突" }
+        if showingCompletion && storageError == nil { return showTimerInMenuBar ? displayClock : nil }
         if state.needsAttention { return "请确认" }
         if state.isTiming && showTimerInMenuBar { return timeLeft }
         return nil

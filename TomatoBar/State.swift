@@ -2,7 +2,7 @@ import Foundation
 
 enum FocusPhase: String, Codable { case idle, work, rest, workFinished, restFinished }
 enum FocusRestKind: String, Codable, Equatable { case short, long }
-enum FocusTimingMode: String, Codable, Equatable, CaseIterable { case fixed, gentle, countUp }
+enum FocusTimingMode: String, Codable, Equatable, CaseIterable { case fixed, countUp }
 enum FocusRecordSource: String, Codable, Equatable {
     case liveTimer, manualLocal, museAssistedConfirmed, chatGPTAssistedConfirmed, geminiAssistedConfirmed
 
@@ -567,16 +567,21 @@ struct FocusState: Codable {
     var appliedSnapshotVersions: [String: Int] = [:]
     var appliedRequestLedger: [String: AppliedRequestRecord] = [:]
     var reflections: [FocusReflection] = []
-    /// Decision 1A: fixed is always default; gentle applies to the active session only.
     var timingMode: FocusTimingMode = .fixed
-    var reachedTarget: Bool = false
+    // Keep the completed base on disk until a continuation replaces it in place.
+    private(set) var roundRecordID: UUID?
+    var roundRecord: FocusRecord? {
+        guard let id = roundRecordID else { return nil }
+        return records.first { $0.id == id }
+    }
+    private enum LegacyKeys: String, CodingKey { case reachedTarget }
 
     private enum CodingKeys: String, CodingKey {
         case phase, paused, name, startedAt, segmentStart, deadline, remaining, planned,
              segments, rounds, records, todos, projects, activeTodoID, seriesTodoID, currentTodoID,
              draftTags, activeTags, checkpoint, categoryStyles, restKind,
              schemaVersion, localStateRevision, appliedSnapshotVersions, appliedRequestLedger,
-             reflections, timingMode, reachedTarget, activeAssistantFocusID
+             reflections, timingMode, roundRecordID, activeAssistantFocusID
         case activeMuseExportExcluded = "activeSessionExcludesMuse"
     }
 
@@ -633,8 +638,30 @@ struct FocusState: Codable {
         appliedSnapshotVersions = try v.decodeIfPresent([String: Int].self, forKey: .appliedSnapshotVersions) ?? [:]
         appliedRequestLedger = try v.decodeIfPresent([String: AppliedRequestRecord].self, forKey: .appliedRequestLedger) ?? [:]
         reflections = try v.decodeIfPresent([FocusReflection].self, forKey: .reflections) ?? []
-        timingMode = try v.decodeIfPresent(FocusTimingMode.self, forKey: .timingMode) ?? .fixed
-        reachedTarget = try v.decodeIfPresent(Bool.self, forKey: .reachedTarget) ?? false
+        roundRecordID = try v.decodeIfPresent(UUID.self, forKey: .roundRecordID)
+        let mode = try v.decodeIfPresent(String.self, forKey: .timingMode)
+        // An extension can replace a saved record. Refuse a stale or mismatched
+        // link before recovery has a chance to save to that identity.
+        if roundRecordID != nil {
+            guard mode == FocusTimingMode.fixed.rawValue, activeAssistantFocusID == nil,
+                  let base = roundRecord, base.source == .liveTimer, base.completed,
+                  base.startedAt != nil, base.endedAt != nil, let original = base.plannedSeconds,
+                  (phase == .workFinished && planned == original) ||
+                  (phase == .work && startedAt == base.startedAt && planned > original &&
+                   segments.starts(with: base.segments)) else {
+                throw DecodingError.dataCorruptedError(forKey: .roundRecordID, in: v,
+                                                       debugDescription: "Invalid countdown continuation")
+            }
+        }
+        if mode == "gentle" {
+            let legacy = try decoder.container(keyedBy: LegacyKeys.self)
+            if phase == .work, try legacy.decodeIfPresent(Bool.self, forKey: .reachedTarget) == true {
+                // Preserve earned overtime without crediting any time offline.
+                finishOpenWork(at: checkpoint)
+            }
+        } else {
+            timingMode = try v.decodeIfPresent(FocusTimingMode.self, forKey: .timingMode) ?? .fixed
+        }
     }
 
     /// Every tag the user has ever typed: records, task tags and the free-focus draft.
@@ -929,6 +956,7 @@ struct FocusState: Codable {
                              expected: FocusRecord? = nil,
                              at updatedAt: Date? = nil) throws {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard phase != .work || roundRecordID != id else { throw RecordEditError.extending }
         guard !trimmed.isEmpty else { throw RecordEditError.emptyName }
         guard let index = records.firstIndex(where: { $0.id == id }) else { throw RecordEditError.missingRecord }
         if let expected = expected {
@@ -1026,6 +1054,8 @@ struct FocusState: Codable {
     /// round count and rest schedule are untouched by construction rather than by
     /// remembering to restore them.
     mutating func deleteRecord(id: UUID) throws {
+        guard phase != .work || roundRecordID != id else { throw RecordEditError.extending }
+        if roundRecordID == id { roundRecordID = nil }
         guard let index = records.firstIndex(where: { $0.id == id }) else { throw RecordEditError.missingRecord }
         records.remove(at: index)
         localStateRevision += 1
@@ -1044,15 +1074,62 @@ struct FocusState: Codable {
         return closed + max(0, effectiveEnd.timeIntervalSince(segStart))
     }
 
-    func overtimeSeconds(at now: Date) -> TimeInterval {
-        guard phase == .work, timingMode == .gentle, reachedTarget else { return 0 }
-        return max(0, elapsedWorkSeconds(at: now) - planned)
+    mutating func retargetWork(_ id: UUID?) {
+        guard phase == .work, activeAssistantFocusID == nil else { return }
+        let todo = validTodo(for: id)
+        guard id == nil || todo != nil else { return }
+        selectCurrentTodo(id)
+        activeTodoID = id
+        name = todo.map { displayName(for: $0) } ?? "未命名专注"
+        var tags = todo?.tags ?? []
+        if tags.isEmpty, let pid = todo?.projectID { tags = project(for: pid)?.tags ?? [] }
+        activeTags = canonicalizedTags(tags)
+        if todo?.source.isManualAssistantOnly == true { activeSessionExcludesMuse = true }
+    }
+
+    // Only explicit continuation of an uninterrupted countdown credits the overrun.
+    func extensionTarget(at now: Date, continuous: Bool) -> TimeInterval? {
+        guard phase == .workFinished, let base = roundRecord, let end = base.endedAt,
+              base.completed, let original = base.plannedSeconds, now >= end else { return nil }
+        let elapsed = base.seconds + (continuous ? now.timeIntervalSince(end) : 0)
+        let next = (floor(max(original, elapsed) / 300) + 1) * 300
+        return next <= Double(FocusRuler.maximum * 60) ? next : nil
+    }
+
+    mutating func extendRound(at now: Date, continuous: Bool) {
+        guard let target = extensionTarget(at: now, continuous: continuous),
+              let base = roundRecord, let end = base.endedAt else { return }
+        phase = .work
+        name = base.name
+        activeTodoID = base.todoID
+        activeTags = base.tags
+        activeSessionExcludesMuse = base.excludeFromMuseExport
+        startedAt = base.startedAt
+        segments = base.segments
+        begin(seconds: target - base.seconds, at: continuous ? end : now)
+        planned = target
+        checkpoint = now
+    }
+
+    private mutating func undoExtension(_ base: FocusRecord, at now: Date) {
+        phase = .workFinished
+        name = base.name
+        planned = base.plannedSeconds ?? base.seconds
+        paused = false
+        remaining = 0
+        deadline = nil
+        startedAt = nil
+        segments = []
+        segmentStart = nil
+        activeTodoID = nil
+        activeTags = []
+        activeSessionExcludesMuse = false
+        checkpoint = now
     }
 
     /// `tags == nil` means "use the linked task's tags". Free focus passes its draft tags
     /// explicitly. Spelling is canonicalized against existing record tags, matching
     /// editRecord, so starting with 「学习」 never forks a second 「学习」 category.
-    /// `timingMode` defaults to `.fixed` (Decision 1A: gentle is strictly per-session).
     mutating func startWork(name: String, seconds: TimeInterval, todoID: UUID? = nil,
                             tags: [String]? = nil, timingMode: FocusTimingMode = .fixed,
                             assistantFocusID: UUID? = nil, at now: Date) {
@@ -1085,7 +1162,7 @@ struct FocusState: Codable {
         activeSessionExcludesMuse = assistantFocusID != nil || todo?.source.isManualAssistantOnly == true
         phase = .work
         self.timingMode = timingMode
-        reachedTarget = false
+        roundRecordID = nil
         restKind = nil
         startedAt = now
         segments = []
@@ -1099,10 +1176,11 @@ struct FocusState: Codable {
 
     // Adjust this round only. Neither the active segment nor saved seconds move.
     func canAdjustWork(byMinutes minutes: Int, at now: Date) -> Bool {
-        guard phase == .work, timingMode != .countUp, !reachedTarget,
+        guard phase == .work, timingMode != .countUp,
               activeAssistantFocusID == nil, minutes == 5 || minutes == -5 else { return false }
         let delta = Double(minutes * 60)
         let left = timeLeft(at: now)
+        if minutes < 0, let base = roundRecord, planned + delta <= (base.plannedSeconds ?? 0) { return left > 0 }
         // Extended rounds from the task card can still be shortened above three hours.
         let maximum = planned > 10800 ? Double(FocusRuler.maximum * 60) : 10800
         return left > 0 && left + delta > 0 && (60...maximum).contains(planned + delta)
@@ -1113,25 +1191,14 @@ struct FocusState: Codable {
         tick(at: now)
         guard canAdjustWork(byMinutes: minutes, at: now) else { return }
         let delta = Double(minutes * 60)
+        if minutes < 0, let base = roundRecord, planned + delta <= (base.plannedSeconds ?? 0) {
+            undoExtension(base, at: now)
+            return
+        }
         remaining = timeLeft(at: now) + delta
         planned += delta
         if !paused { deadline = now.addingTimeInterval(remaining) }
         checkpoint = now
-    }
-
-    mutating func setActiveTimingMode(_ mode: FocusTimingMode, at now: Date) {
-        guard phase == .work, !reachedTarget, timingMode != .countUp, mode != .countUp, activeAssistantFocusID == nil else { return }
-        timingMode = mode
-        if !paused {
-            tick(at: now)
-        }
-    }
-
-    mutating func finishGentleWork(at now: Date) {
-        guard phase == .work, timingMode == .gentle else { return }
-        if !paused { tick(at: now) }
-        guard reachedTarget else { return }
-        finishOpenWork(at: now)
     }
 
     mutating func finishCountUp(at now: Date) {
@@ -1145,7 +1212,7 @@ struct FocusState: Codable {
         rounds += 1
         phase = .workFinished
         timingMode = .fixed
-        reachedTarget = false
+        roundRecordID = nil
         remaining = 0
         deadline = nil
         paused = false
@@ -1156,7 +1223,7 @@ struct FocusState: Codable {
         guard phase == .idle else { return }
         phase = .rest
         timingMode = .fixed
-        reachedTarget = false
+        roundRecordID = nil
         restKind = .short
         begin(seconds: min(3600, max(60, seconds)), at: now)
     }
@@ -1182,7 +1249,7 @@ struct FocusState: Codable {
         guard phase == .workFinished else { return }
         phase = .rest
         timingMode = .fixed
-        reachedTarget = false
+        roundRecordID = nil
         restKind = kind
         begin(seconds: seconds, at: now)
     }
@@ -1195,7 +1262,7 @@ struct FocusState: Codable {
         guard phase == .rest || phase == .workFinished else { return }
         phase = .restFinished
         timingMode = .fixed
-        reachedTarget = false
+        roundRecordID = nil
         restKind = nil
         deadline = nil
         segmentStart = nil
@@ -1216,18 +1283,12 @@ struct FocusState: Codable {
     mutating func tick(at now: Date) {
         guard isTiming, !paused, let end = deadline, now >= end else { return }
         if phase == .work {
-            if timingMode == .gentle {
-                reachedTarget = true
-                remaining = 0
-                deadline = nil
-                return
-            }
             closeSegment(at: end)
+            let extending = roundRecordID != nil
             addRecord(completed: true, at: end)
-            rounds += 1
+            if !extending { rounds += 1 }
             phase = .workFinished
             timingMode = .fixed
-            reachedTarget = false
         } else {
             phase = .restFinished
             restKind = nil
@@ -1240,7 +1301,7 @@ struct FocusState: Codable {
     mutating func pause(at now: Date) {
         tick(at: now)
         guard isTiming, !paused else { return }
-        remaining = (phase == .work && timingMode == .gentle && reachedTarget) ? 0 : timeLeft(at: now)
+        remaining = timeLeft(at: now)
         closeSegment(at: now)
         deadline = nil
         paused = true
@@ -1248,7 +1309,7 @@ struct FocusState: Codable {
 
     mutating func resume(at now: Date) {
         guard isTiming, paused else { return }
-        if phase == .work && (timingMode == .countUp || (timingMode == .gentle && reachedTarget)) {
+        if phase == .work && timingMode == .countUp {
             deadline = nil
             remaining = 0
             segmentStart = now
@@ -1263,11 +1324,11 @@ struct FocusState: Codable {
         tick(at: now)
         if phase == .work {
             closeSegment(at: now)
-            addRecord(completed: timingMode == .gentle && reachedTarget, at: now)
+            addRecord(completed: roundRecordID != nil, at: now)
         }
         phase = .idle
         timingMode = .fixed
-        reachedTarget = false
+        roundRecordID = nil
         restKind = nil
         deadline = nil
         segmentStart = nil
@@ -1289,7 +1350,7 @@ struct FocusState: Codable {
         guard phase == .work else { return }
         phase = .idle
         timingMode = .fixed
-        reachedTarget = false
+        roundRecordID = nil
         restKind = nil
         startedAt = nil
         segments = []
@@ -1320,12 +1381,20 @@ struct FocusState: Codable {
     private mutating func addRecord(completed: Bool, at now: Date) {
         guard let start = startedAt else { return }
         let projectID = activeTodoID.flatMap { id in todos.first { $0.id == id }?.projectID }
-        records.insert(FocusRecord(id: activeAssistantFocusID ?? UUID(), name: name, startedAt: start, endedAt: now,
+        let base = roundRecord
+        let record = FocusRecord(id: activeAssistantFocusID ?? base?.id ?? UUID(), name: name, startedAt: start, endedAt: now,
                                    plannedSeconds: timingMode == .countUp ? nil : planned, completed: completed, segments: segments,
                                    tags: activeTags, todoID: activeTodoID, projectID: projectID,
-                                   createdAt: now, source: .liveTimer, precision: .timedSegments,
+                                   createdAt: base?.createdAt ?? now, updatedAt: base?.updatedAt,
+                                   source: .liveTimer, precision: .timedSegments,
                                    excludeFromMuseExport: activeSessionExcludesMuse,
-                                   isEstimated: false, occurredDayKey: nil, timeZoneIdentifier: nil), at: 0)
+                                   isEstimated: false, occurredDayKey: nil, timeZoneIdentifier: nil)
+        if let base, let index = records.firstIndex(where: { $0.id == base.id }) {
+            records[index] = record
+        } else {
+            records.insert(record, at: 0)
+        }
+        roundRecordID = completed && timingMode == .fixed && activeAssistantFocusID == nil ? record.id : nil
         startedAt = nil
         segments = []
         activeTodoID = nil
@@ -1546,11 +1615,12 @@ struct FocusState: Codable {
 }
 
 enum RecordEditError: LocalizedError {
-    case emptyName, missingRecord, concurrentEdit
+    case emptyName, missingRecord, concurrentEdit, extending
     var errorDescription: String? {
         switch self {
         case .emptyName: return "事件名称不能为空。"
         case .missingRecord: return "这条记录已不存在，请重新打开记录列表。"
+        case .extending: return "本轮专注仍在继续，请在结束后修改记录。"
         case .concurrentEdit: return "这条记录刚在另一个窗口被修改。请关闭编辑器并重新打开，以免覆盖对方的修改。"
         }
     }
